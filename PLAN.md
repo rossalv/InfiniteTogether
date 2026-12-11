@@ -1,0 +1,142 @@
+# InfiniteTogether — 2-player co-op for BioShock Infinite: Legacy Edition
+
+Long-term reverse-engineering project. Host-authoritative co-op, modelled on
+"BioShock Together" (BioShock Remastered). The first playable milestone is the
+**Clash in the Clouds** arena DLC (`DLC\DLCA`), not the main campaign.
+
+---
+
+## 1. Phase 0 findings (verified on disk, 2026-12-11)
+
+### Install
+| Item | Value |
+|---|---|
+| Path | `C:\Program Files (x86)\Steam\steamapps\common\BioShock Infinite` |
+| Steam app / build | 8870, buildid **26635214** ("BioShock Infinite: Legacy Edition") |
+| Exe | `Binaries\Win32\BioShockInfinite.exe`, 20,787,480 bytes |
+| **SHA-256** | `BFE69D104A1D83CB25EEE33155D31F57321D0CDDFB6E6DEFCDC533488CA876C4` |
+| Version.ini | Branch=Master, Config=Shipping, **Changelist=29795**, BuildTime "Thu Nov 12 19:43:41 PST 2026" |
+| PE timestamp | 2026-11-13 03:00:22 UTC |
+| Build tag (`.2k` section) | `2K_2E7D4BC7008BC63E82A220C9500EAE67.20261113_034344_6717148` |
+| PDB path | `L:\jenkins\workspace\Bioshock3_CI_Nightly\Binaries\Win32\ShippingPC-XGame.pdb` (no PDB shipped) |
+
+### Bitness and toolchain
+- **Still 32-bit.** Machine `0x14C` (x86), PE32, ImageBase `0x400000`, Large Address Aware.
+- **ASLR is on** (`DYNAMIC_BASE`) and so is NX. CFG is *not* enabled: there is a `.gfids` section, but the `GUARD_CF` flag is off. Every address must be taken relative to the module base. Never hardcode VAs.
+- **Rebuilt with a modern MSVC** (linker 14.x, imports `MSVCP140`/`VCRUNTIME140`/UCRT). The 2013 build used an older CRT, so code generation differs throughout. **Every pre-2026 offset and byte pattern should be treated as invalid.**
+- ⇒ Our DLL is **Win32 (x86)**, built with MSVC v143, `/MT`.
+
+### Rendering
+- `d3d9.dll` is imported statically (`Direct3DCreate9`, `D3DPERF_*`).
+- `d3d11.dll` (`D3D11CreateDevice`) and `dxgi.dll` (`CreateDXGIFactory/1`) are **delay-loaded**.
+- `BaseEngine.ini`: `AllowD3D10=True`, `AllowD3D11=True`. On modern hardware the **DX11 path is the expected renderer**, and DX9 is the fallback.
+- ⇒ Hook `IDXGISwapChain::Present` (vtable index 8) using a dummy device and swapchain. Add a D3D9 `EndScene`/`Present` fallback later, only if needed.
+
+### Proxy DLL choice
+Static imports that load from the game folder and are not KnownDLLs:
+`DINPUT8.dll` (only `DirectInput8Create`), `XINPUT1_3.dll` (ordinals 2, 3), `d3d9.dll`, `d3dx9_43`, `d3dx11_43`.
+- **Chosen: `dinput8.dll`.** It has one trivial export, loads at process start before the engine initializes, and is the de facto standard.
+  - Conflict risk: ReShade and Ultimate ASI Loader may also want `dinput8.dll`. Mitigation: if `dinput8_chain.dll` exists, forward to it; otherwise forward to the system `dinput8.dll`.
+- Install = copy one file into `Binaries\Win32`. Uninstall = delete it. **No original file is modified.**
+
+### Other DLLs and online code
+- `Binaries\Win32`: Apex/APEX Clothing, PhysX3, binkw32, nvtt, steam_api, steamclient. **No new 2K/telemetry DLL ships.**
+- `2kLauncherRemoved.txt`: the **2K Launcher was removed** in Legacy Edition. The game exe is launched directly.
+- The 2K services SDK ("2kcoretech", 2K Account linking, MQTT push, telemetry) is **statically linked into the exe**. This shows in strings such as `Link 2K Account button` and `TelemetryDNAInterface::*`, and in imports from `WS2_32`, `CRYPT32` and `ADVAPI32 Crypt*`. Per the rules, we **do not hook, patch, read or call any of it**.
+- **Injection detection:** I found no evidence of anti-tamper. The `.2k` section is only a 4 KB build watermark. The only debug-related import is `IsDebuggerPresent`, the stock UE3 crash path. There is no Toolhelp/EnumProcessModules usage and no integrity code in the imports. One string, `Incompatible anti-cheat`, sits in a block of 2K-SDK service error codes and looks like an error enum, not an active check. This is a static check only: runtime behaviour is confirmed in Phase 1, when the DLL first loads.
+
+### Content and package layout
+- Main game: `XGame\CookedPCConsole_FR\*.xxx` (1,396 packages) + `.tfc` texture caches + Wwise `.bnk/.pck` audio.
+- **Package format is unchanged:** tag `0x9E2A83C1`, **version 727 / licensee 75**, the same as the original release. UModel and UE Explorer should still read them.
+- Script packages (`Core.xxx`, `Engine.xxx`, `Startup.xxx`, and probably `XGame.xxx` and others) are **fully compressed**: the header is followed by block size `0x20000`. Decompress them before decompiling.
+- DLCs: `DLC\DLCA` = **Clash in the Clouds** (`DLCName="DLCA"`, `FirstMapName="DLCA_Master_P"`, SteamAppID 214930; maps `DLCA_HUB_P`, `DLCA_BW_P` Boardwalk, `DLCA_EMP_P` Emporia, `DLCA_TWN_P` Town, `DLCA_ZEP_P` Zeppelin, plus 15 wave packages each). `DLCB`/`DLCC` = Burial at Sea 1/2.
+- The exe still contains UnrealScript native-thunk names such as `AXPawnexec…` and `UXAIBehavior…`, plus leftover MP strings (`MPSuccessfulSubstantiation…`). These are useful anchors.
+
+### Steam beta branch
+**None.** Properties → Betas lists no branches (user-verified 2026-12-11).
+**Decision:** target Legacy Edition build 26635214.
+
+---
+
+## 2. Old vs. Legacy target
+
+**Recommendation: target Legacy Edition (build 26635214), and freeze a copy of it for development.**
+
+| | Pre-Legacy (2013 build) | Legacy Edition (2026) |
+|---|---|---|
+| Availability | Only if 2K published a beta branch (none known yet), or via `steamcmd download_depot` of an old manifest | Default; what every player has |
+| Existing knowledge | Old CE tables and offsets *might* apply | Nothing public yet; we derive everything |
+| Stability | Frozen forever | Can be patched again; the hash check flags it |
+| Extras | Needs the old 2K Launcher flow | Launcher removed, simpler startup |
+| Players | Co-op partners must also downgrade | Works for anyone who just installs |
+
+**Freezing a dev copy:** download the *current* Legacy depots into a separate folder with `steamcmd` (or copy the install). Develop against that copy, so a surprise Steam update can't break work in progress. The mod refuses or warns on a hash mismatch either way.
+
+---
+
+## 3. UE3 reverse-engineering approach for Infinite
+
+What has worked for UE3 games of this era:
+- **GNames** (`TArray<FNameEntry*>`) and **GObjects** (`TArray<UObject*>`). Find them via xrefs from known strings, or via the code of `FName::Init` / `UObject::StaticFindObject`, then turn that code into byte signatures.
+- **ProcessEvent** (`UObject::ProcessEvent(UFunction*, void* Params, void* Result)`) is a virtual on UObject. Hooking it gives every UnrealScript event and function call. It is the main "observe and inject" point in UE3 modding (Borderlands' `unrealsdk`, Rocket League SDKs, UE3SDKGenerator).
+- **SDK generators** (UE3SDKGenerator, TheFeckless-style) need the UObject, UField, UStruct and UProperty field offsets of *this* fork. Irrational heavily modified UE3, so stock offsets will be wrong.
+
+**Plan for Infinite (Phase 2):**
+1. Find GNames first. Entry 0 is `"None"`, followed by `"ByteProperty"`, `"IntProperty"` and so on. Scan `.data` for a `TArray` whose `Data[0]` points to an entry containing `"None"`, then confirm by cross-referencing it from code and building a signature.
+2. Find GObjects: a `TArray<UObject*>` in `.data` whose elements have a vtable in `.rdata` and a plausible FName index at a fixed offset.
+3. **Self-calibrate UObject layout** at runtime: probe offsets for `Name`, `Outer` and `Class` until `Class->Name == "Class"` for the `Core.Class` object. Log the result, then pin it as a constant once stable.
+4. Walk `UStruct::Children` and `UProperty::Offset` to find field offsets **by name through reflection** (e.g. `Pawn.Health`, `Actor.Location`). This avoids hardcoded struct offsets, which is the single most patch-resistant technique available.
+5. ProcessEvent: index into UObject's vtable, verified by hooking it and logging function names. Phase 3+ only.
+
+Offline tools that help: **x32dbg** (dynamic), **Ghidra/IDA** (static, 32-bit), **ReClass.NET** (layouts), **Cheat Engine** (quick value hunting), **UModel**/**UE Explorer** (decompile UnrealScript from the decompressed `.xxx` files to learn class and property names).
+
+---
+
+## 4. Architecture (target)
+
+```
+BioShockInfinite.exe (host)                 BioShockInfinite.exe (client)
+ └─ dinput8.dll (InfiniteTogether)           └─ dinput8.dll (InfiniteTogether)
+     ├─ core/    log, hash check, pattern scanner, MinHook wrapper
+     ├─ ui/      D3D11 Present hook + Dear ImGui overlay (F8)
+     ├─ ue/      GNames/GObjects, reflection walker, object helpers
+     ├─ game/    player/pawn access, puppet spawning, world-state capture/apply
+     └─ net/     ENet transport (direct IP), message protocol, snapshot interpolation
+```
+- **Host-authoritative.** The host runs all AI, damage, waves and story. The client is a "puppet Booker": it sends input, position, view rotation and actions (fire, vigor, skyline attach). It receives the host world state (enemy transforms and health, wave/round state, the host Booker as a puppet) and **does not simulate the AI on its own**. That requires suppressing or freezing client-side AI.
+- **Tick hook:** run all game access on the game thread (via ProcessEvent or a known Tick function). Never touch UObjects from the network thread. Use lock-free queues between threads.
+- **Network:** ENet over UDP, direct IP and port, 20–30 Hz snapshots with interpolation. Steam networking comes later (GameNetworkingSockets/Steam P2P), separately and only on request.
+
+## 5. Phase roadmap
+
+| Phase | Goal | Done when |
+|---|---|---|
+| 0 | Recon, plan, conventions | This file + CLAUDE.md ✔ |
+| 1 | dinput8 proxy, MinHook, D3D11 Present hook, ImGui overlay (F8), hash check, log console | Overlay visible in game, log file next to DLL, install/uninstall scripts |
+| 2 | GNames/GObjects pattern scans, object dump to text, local pawn: position, rotation, health, map | Live values in overlay match gameplay |
+| 3 | Two game instances exchange player transforms via ENet (no visual puppet yet) | Each overlay shows the other player's live position |
+| 4 | Spawn a visible puppet pawn for P2 on the host, and the host Booker on the client | Puppets move smoothly in CitC hub |
+| 5 | CitC combat: client inputs → host fires/damages; enemy state replicated to client; client AI suppressed | Both can fight one wave together |
+| 6 | Full CitC: waves, deaths/respawn, money, Elizabeth, skylines, arena transitions | A full arena completes in co-op |
+| 7+ | Main campaign: scripted-sequence teleports, level streaming, saves, Steam join | Long-term |
+
+## 6. Open questions
+1. ~~Steam Betas tab~~: none. Targeting Legacy.
+2. ~~Build toolchain~~: the user is installing VS 2022 Build Tools (C++ workload + CMake).
+3. Which renderer actually runs on your machine (DX11 assumed)? The first Phase 1 log will tell us.
+4. ~~Git~~: yes, repo initialized.
+5. Mouse input while the overlay is open: the game reads the mouse via DirectInput/raw input, so the camera may still move. We own `dinput8.dll`, so we can wrap `IDirectInputDevice8::GetDeviceState` later to block it.
+6. Where the user config and save files live (no `Documents\My Games\BioShock Infinite` found; possibly OneDrive Documents or Steam Cloud). This matters for Phase 7 save handling.
+
+## 7. Risks
+- **Future patches.** The exe was just rebuilt and may be patched again. Mitigation: signatures plus reflection-by-name, a hash check with an overlay warning, and a frozen dev copy.
+- **Modified engine.** Irrational rewrote large parts of UE3. Stock UE3 SDK layouts won't apply directly, so runtime calibration and documented signatures are needed.
+- **No engine networking for us.** UE3 replication exists, but Infinite was built single-player. We do not rely on it; we sync manually. Expect desync bugs (enemy dead on one screen, alive on the other).
+- **Elizabeth AI.** She is tied to the player (supplies, tears, lockpicks) and assumes a single Booker. In co-op she stays bound to the host's Booker, and the client sees a puppet Elizabeth.
+- **Skylines and skyhook.** These are special movement states with rail-following physics and melee executions. Puppet support needs rail ID + parameter sync rather than raw transforms. Expect this to be one of the hardest pieces.
+- **Scripted sequences and cinematics** (locked camera, forced walk, Kismet). Follow the BioShock Together model: teleport P2 to the host and freeze or hide P2 during the sequence.
+- **Level streaming.** Infinite streams sublevels aggressively. Both clients must have the same levels loaded, and the host drives streaming. CitC is a good start because its arenas are small and self-contained.
+- **Vigors and tears.** Many effects are client-visual and host-gameplay; each needs its own replication.
+- **Save games / checkpoints.** The host only. The client never saves a co-op session; guard against the client autosaving over its own single-player progress.
+- **Online code.** The 2K SDK lives inside the exe. Our hooks must never be placed in or call into it. The Present hook and ProcessEvent hook are engine-side.
+- **Other mods.** ReShade or ASI loaders may also use `dinput8.dll`; chain-loading handles this.

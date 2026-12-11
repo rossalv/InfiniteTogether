@@ -1,0 +1,48 @@
+# CLAUDE.md — InfiniteTogether conventions
+
+2-player host-authoritative co-op mod for **BioShock Infinite: Legacy Edition** (PC/Steam).
+Read `PLAN.md` first: it holds verified recon facts, the roadmap, open questions and risks.
+
+## Hard rules
+- **Never modify original game files.** The mod is a single added `Binaries\Win32\dinput8.dll` (plus its log and config). If an install step would overwrite an existing file, back it up to `<name>.infinitetogether.bak` first. `scripts/uninstall.ps1` must restore the folder exactly.
+- **Offline, single-player only.** Do not hook, patch, read, call or scan *for the purpose of using* any 2K Account, 2K services SDK ("2kcoretech"), telemetry, Steam online, DRM or anti-cheat code. When a signature lands inside such code, discard it.
+- **No hardcoded addresses.** Use pattern/signature scans relative to the module base (ASLR is on). Resolve struct fields **by name through UE reflection** wherever possible. Every signature gets a comment saying *what* it finds, *how* it was derived (string xref, function name), and the exe hash it was verified on.
+- **Hash check:** `kExpectedExeSha256` in `src/core/version.h` = the build the mod was verified on. On a mismatch, the overlay shows a red warning, and the log records both hashes. Continue only if every signature still resolves.
+- **Log everything** to `InfiniteTogether.log` next to the DLL (timestamped, thread-id, level). Never log secrets or account data.
+- Re-verify any old (pre-Dec-2026) offset, pattern or guide against the files on disk before using it.
+
+## Target facts (see PLAN.md §1)
+- Exe: 32-bit x86, PE32, LAA, ASLR, built with MSVC 14.x. SHA-256 `BFE69D104A1D83CB25EEE33155D31F57321D0CDDFB6E6DEFCDC533488CA876C4` (Steam build 26635214, CL 29795).
+- Renderer: D3D11 (delay-loaded), D3D9 fallback.
+- Packages: UE3 v727 / licensee 75, `.xxx` extension; script packages are fully compressed.
+
+## Build
+- **C++20, CMake ≥ 3.24, MSVC v143, Win32 (x86) only.** Configure with `cmake -S . -B build -G "Visual Studio 17 2022" -A Win32`.
+- On this machine: VS 2022 Community (MSVC 14.38) is installed. CMake is the pip package (`python -m pip install --user cmake`). Locate it with `python -c "import cmake,os;print(os.path.join(cmake.CMAKE_BIN_DIR,'cmake.exe'))"`, because it is not on PATH.
+- Static CRT (`/MT`), `/W4`, warnings matter. Release builds keep PDBs.
+- Third-party code via CMake `FetchContent` pinned to a **tag or commit**: MinHook, Dear ImGui (Win32 + DX11 backends), ENet (Phase 3+). No other dependencies without asking.
+- Output DLL name: `dinput8.dll`. It forwards `DirectInput8Create` (and the other standard exports) to `dinput8_chain.dll` if present, else to `%WINDIR%\SysWOW64\dinput8.dll`.
+
+## Layout
+```
+src/loader   proxy exports, DllMain → start init thread (no heavy work in DllMain)
+src/core     log, sha256, pattern scanner, hook manager (MinHook wrapper), version.h
+src/ui       D3D11 Present/ResizeBuffers hooks, WndProc hook, ImGui overlay (F8)
+src/ue       GNames/GObjects, FName, UObject helpers, reflection walker, dumpers
+src/game     player/pawn/world accessors (game-thread only)
+src/net      transport + protocol (Phase 3+)
+scripts      install.ps1 / uninstall.ps1 (take -GameDir)
+tools/recon  offline Python analysis scripts (python -I, read-only on game files)
+docs         RE notes: signatures.md (every signature + derivation), offsets.md
+```
+
+## Code style
+- `namespace it::<module>`. Files `snake_case.cpp/.h`, types `PascalCase`, functions `PascalCase`, locals `snake_case`, constants `kPascalCase`.
+- Everything that touches UObjects runs on the **game thread**. Network I/O runs on its own thread, and the two talk through queues.
+- Fail soft: if a signature or hook fails, log it, show it in the overlay, and disable the dependent feature. Never crash the game.
+- Read raw game memory defensively (`IsBadReadPtr` is banned; use SEH-wrapped readers in `core/safe_read.h`).
+
+## Workflow
+- Phases are in PLAN.md. Finish and report a phase before starting the next one, and update PLAN.md's findings and open questions as facts are verified.
+- Manual steps for the user (Cheat Engine, in-game checks) are written as exact numbered steps, and then you wait for the result.
+- Never launch the game or Steam on the user's behalf without asking.

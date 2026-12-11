@@ -1,0 +1,74 @@
+#include "core/log.h"
+
+#include <windows.h>
+
+#include <cstdarg>
+#include <cstdio>
+#include <deque>
+#include <mutex>
+#include <share.h>
+
+namespace it::core::log {
+namespace {
+
+constexpr size_t kMaxLines = 2000;
+
+std::mutex g_mutex;
+std::deque<Line> g_lines;
+FILE* g_file = nullptr;
+
+const char* LevelTag(Level l) {
+  switch (l) {
+    case Level::Debug: return "DBG";
+    case Level::Info: return "INF";
+    case Level::Warn: return "WRN";
+    case Level::Error: return "ERR";
+  }
+  return "???";
+}
+
+}  // namespace
+
+void Init(const std::wstring& path) {
+  std::lock_guard lock(g_mutex);
+  if (g_file) return;
+  g_file = _wfsopen(path.c_str(), L"w", _SH_DENYWR);
+  if (!g_file) return;
+  // Flush anything logged before the file was open.
+  for (const auto& l : g_lines) std::fprintf(g_file, "%s\n", l.text.c_str());
+  std::fflush(g_file);
+}
+
+void Write(Level level, const char* fmt, ...) {
+  char msg[2048];
+  va_list args;
+  va_start(args, fmt);
+  std::vsnprintf(msg, sizeof(msg), fmt, args);
+  va_end(args);
+
+  SYSTEMTIME t;
+  GetLocalTime(&t);
+  char line[2200];
+  std::snprintf(line, sizeof(line), "%02u:%02u:%02u.%03u [%s] [%5lu] %s", t.wHour, t.wMinute,
+                t.wSecond, t.wMilliseconds, LevelTag(level), GetCurrentThreadId(), msg);
+
+  std::lock_guard lock(g_mutex);
+  if (g_file) {
+    std::fprintf(g_file, "%s\n", line);
+    std::fflush(g_file);  // crash-safe: every line hits disk
+  }
+  g_lines.push_back({level, line});
+  if (g_lines.size() > kMaxLines) g_lines.pop_front();
+}
+
+void ForEach(const std::function<void(const Line&)>& fn) {
+  std::lock_guard lock(g_mutex);
+  for (const auto& l : g_lines) fn(l);
+}
+
+size_t Count() {
+  std::lock_guard lock(g_mutex);
+  return g_lines.size();
+}
+
+}  // namespace it::core::log

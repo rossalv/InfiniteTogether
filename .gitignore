@@ -1,0 +1,10 @@
+build/
+out/
+.vs/
+*.user
+*.log
+__pycache__/
+# never commit game files or dumps
+dumps/
+*.xxx
+*.exe
