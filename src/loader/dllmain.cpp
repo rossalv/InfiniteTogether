@@ -6,12 +6,19 @@
 #include "core/sha256.h"
 #include "core/version.h"
 #include "game/player.h"
+#include "net/net.h"
 #include "ui/d3d11_hook.h"
 #include "ui/overlay.h"
 
 namespace {
 
 using namespace it;
+
+void NetLog(int level, const char* msg) {
+  if (level >= 2) LOG_ERROR("[net] %s", msg);
+  else if (level == 1) LOG_WARN("[net] %s", msg);
+  else LOG_INFO("[net] %s", msg);
+}
 
 DWORD WINAPI InitThread(LPVOID) {
   core::log::Init(core::paths::SelfDir() + L"\\InfiniteTogether.log");
@@ -34,6 +41,10 @@ DWORD WINAPI InitThread(LPVOID) {
     LOG_WARN("Exe hash MISMATCH. Expected %s, got %s. The game was probably patched; "
              "signatures may fail.", core::kExpectedExeSha256, st.exe_hash.c_str());
   st.hash_done = true;
+
+  // Network thread (idle until Host/Join from the overlay). The peer must run the same exe.
+  net::SetLogger(&NetLog);
+  if (!net::Start({core::kModVersion, st.exe_hash})) LOG_ERROR("Net: failed to start");
 
   game::StartSampler();  // finds GNames/GObjects and samples the player (read-only)
 

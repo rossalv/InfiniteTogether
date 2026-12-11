@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <mutex>
 #include <unordered_map>
@@ -13,6 +14,7 @@
 #include "core/log.h"
 #include "core/paths.h"
 #include "core/safe_read.h"
+#include "net/net.h"
 #include "ue/mem.h"
 #include "ue/objects.h"
 #include "ue/reflection.h"
@@ -32,6 +34,7 @@ struct Cache {
   bool ok = false;
   uintptr_t pc_class = 0;
   Prop pawn, location, rotation;
+  Prop base;  // Actor.Base (optional; offset 0 = not found)
   uintptr_t pc = 0;
   uintptr_t pawn_class = 0;
   std::vector<Prop> stats;
@@ -63,6 +66,10 @@ bool SetupCache() {
     if (!warned) LOG_ERROR("Player: Controller.Pawn / Actor location / rotation not found");
     warned = true;
     return false;
+  }
+  if (!ue::reflection::FindProp(actor, "Base", c.base) || c.base.type != "ObjectProperty") {
+    LOG_WARN("Player: Actor.Base not found; positions are sent as world space");
+    c.base = {};
   }
   LOG_INFO("Player: Controller.Pawn @+0x%X (%s), Actor.%s @+0x%X, Actor.%s @+0x%X",
            c.pawn.offset, c.pawn.type.c_str(), c.location.name.c_str(), c.location.offset,
@@ -163,7 +170,44 @@ void Sample(PlayerSnapshot& s) {
   s.pawn_class_chain = ClassChain(pawn_class);
   core::SafeRead(pawn + c.location.offset, s.location);
   core::SafeRead(pawn + c.rotation.offset, s.rotation);
-  for (const auto& p : c.stats) s.stats.emplace_back(p.name, ReadValue(pawn, p));
+  if (c.base.offset >= 0) {
+    const uintptr_t base = ue::RPtr(pawn + c.base.offset);
+    if (obj::IsValid(base)) s.base = obj::NameOf(base);
+  }
+  for (const auto& p : c.stats) {
+    s.stats.emplace_back(p.name, ReadValue(pawn, p));
+    // Infinite: XHealth / XHealthMax (verified, PLAN.md section 1); stock: Health / HealthMax.
+    const std::string n = Lower(p.name);
+    float* dst = (n == "xhealth" || n == "health")         ? &s.health
+                 : (n == "xhealthmax" || n == "healthmax") ? &s.health_max
+                                                           : nullptr;
+    if (!dst) continue;
+    if (p.type == "FloatProperty") core::SafeRead(pawn + p.offset, *dst);
+    else if (p.type == "IntProperty") *dst = static_cast<float>(ue::RI32(pawn + p.offset));
+    if (dst == &s.health) s.has_health = true;
+  }
+}
+
+// Hands the local player to the network thread (it sends at 20 Hz while connected).
+void FeedNet(const PlayerSnapshot& s) {
+  static uint32_t seq = 0;
+  net::proto::State st;
+  st.seq = ++seq;
+  st.has_pawn = s.has_pawn;
+  st.map = s.map.substr(0, net::proto::kMaxStr);
+  if (s.has_pawn) {
+    st.base = s.base.substr(0, net::proto::kMaxStr);
+    for (int i = 0; i < 3; ++i) {
+      st.loc[i] = s.location[i];
+      st.rot[i] = s.rotation[i];
+    }
+    st.health = s.health;
+    st.health_max = s.health_max;
+    // The peer drops packets with non-finite floats; never send a torn/garbage read.
+    for (float* f : {&st.loc[0], &st.loc[1], &st.loc[2], &st.health, &st.health_max})
+      if (!std::isfinite(*f)) *f = 0;
+  }
+  net::SetLocalState(st);
 }
 
 void HandleDump(std::string& last_dump) {
@@ -205,6 +249,7 @@ DWORD WINAPI SamplerThread(LPVOID) {
       gt::Tick();
       HandleDump(last_dump);
       Sample(s);
+      FeedNet(s);
     }
     s.ue_ready = ue::Ready();
     s.ue_status = ue::Status();

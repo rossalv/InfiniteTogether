@@ -2,6 +2,8 @@
 
 #include <enet/enet.h>
 #include <windows.h>
+#include <iphlpapi.h>
+#include <ws2tcpip.h>
 
 #include <atomic>
 #include <cstdarg>
@@ -390,6 +392,35 @@ void SetLocalState(const proto::State& s) {
 Status GetStatus() {
   std::lock_guard lock(g_mutex);
   return g_status;
+}
+
+std::vector<LocalAddr> LocalIPv4() {
+  std::vector<LocalAddr> out;
+  ULONG size = 16 * 1024;
+  std::vector<unsigned char> buf;
+  ULONG rc = ERROR_BUFFER_OVERFLOW;
+  for (int i = 0; i < 3 && rc == ERROR_BUFFER_OVERFLOW; ++i) {
+    buf.resize(size);
+    rc = GetAdaptersAddresses(AF_INET,
+                              GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                                  GAA_FLAG_SKIP_DNS_SERVER,
+                              nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &size);
+  }
+  if (rc != NO_ERROR) return out;
+  for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()); a; a = a->Next) {
+    if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+    char name[128] = {};
+    WideCharToMultiByte(CP_UTF8, 0, a->FriendlyName, -1, name, sizeof(name) - 1, nullptr, nullptr);
+    for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
+      if (u->Address.lpSockaddr->sa_family != AF_INET) continue;
+      const auto* sin = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
+      char ip[INET_ADDRSTRLEN] = {};
+      inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip));
+      const uint32_t h = ntohl(sin->sin_addr.s_addr);
+      out.push_back({ip, name, (h & 0xFFC00000u) == 0x64400000u});  // 100.64.0.0/10
+    }
+  }
+  return out;
 }
 
 }  // namespace it::net

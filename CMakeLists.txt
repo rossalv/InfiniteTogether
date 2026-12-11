@@ -84,7 +84,7 @@ add_library(itnet STATIC
 target_include_directories(itnet PUBLIC src)
 target_compile_definitions(itnet PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(itnet PRIVATE /W4 /permissive- /utf-8 /Zi)
-target_link_libraries(itnet PUBLIC enet)
+target_link_libraries(itnet PUBLIC enet iphlpapi)
 
 add_executable(fakepeer tools/fakepeer/main.cpp)
 target_compile_definitions(fakepeer PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)

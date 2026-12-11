@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "net/protocol.h"
 
@@ -50,5 +51,14 @@ struct Status {
   uint32_t remote_age_ms = 0;  // since the last remote state arrived
 };
 Status GetStatus();
+
+// This PC's IPv4 addresses on adapters that are up (loopback excluded), for the host to read
+// out. tailscale = inside 100.64.0.0/10 (Tailscale's CGNAT range).
+struct LocalAddr {
+  std::string ip;
+  std::string adapter;
+  bool tailscale = false;
+};
+std::vector<LocalAddr> LocalIPv4();
 
 }  // namespace it::net

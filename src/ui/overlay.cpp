@@ -3,10 +3,15 @@
 #include <imgui.h>
 #include <windows.h>
 
+#include <cstdio>
+#include <cmath>
+#include <vector>
+
 #include "core/log.h"
 #include "core/version.h"
 #include "game/game_thread.h"
 #include "game/player.h"
+#include "net/net.h"
 
 namespace it::ui {
 namespace {
@@ -116,6 +121,97 @@ void DrawPlayerTab() {
   if (!s.last_dump.empty()) ImGui::Text("Last: %s", s.last_dump.c_str());
 }
 
+constexpr ImVec4 kGreen{0.4f, 1.f, 0.4f, 1.f}, kYellow{1.f, 0.8f, 0.3f, 1.f},
+    kRed{1.f, 0.35f, 0.35f, 1.f};
+
+void DrawAddresses() {
+  static std::vector<net::LocalAddr> addrs;
+  static double next_refresh = 0;
+  if (ImGui::GetTime() >= next_refresh) {  // cheap, but no need to query every frame
+    addrs = net::LocalIPv4();
+    next_refresh = ImGui::GetTime() + 5.0;
+  }
+  ImGui::TextUnformatted("This PC's addresses (give one to the other player):");
+  if (addrs.empty()) ImGui::TextUnformatted("  (none found)");
+  for (const auto& a : addrs) {
+    if (a.tailscale)
+      ImGui::TextColored(kGreen, "  %-15s  %s   <- Tailscale: use this for internet play",
+                         a.ip.c_str(), a.adapter.c_str());
+    else if (a.adapter.find("Tailscale") != std::string::npos)
+      ImGui::TextColored(kYellow, "  %-15s  %s   <- no 100.x address: is Tailscale signed in?",
+                         a.ip.c_str(), a.adapter.c_str());
+    else
+      ImGui::Text("  %-15s  %s", a.ip.c_str(), a.adapter.c_str());
+  }
+}
+
+void DrawNetTab() {
+  static char host_buf[128] = "127.0.0.1";
+  static int port = net::kDefaultPort;
+  const net::Status st = net::GetStatus();
+  const bool idle = st.phase == net::Phase::Idle || st.phase == net::Phase::Error;
+
+  const ImVec4 col = st.phase == net::Phase::Connected ? kGreen
+                     : st.phase == net::Phase::Error   ? kRed
+                     : st.phase == net::Phase::Idle    ? ImVec4{0.9f, 0.9f, 0.9f, 1.f}
+                                                       : kYellow;
+  ImGui::TextColored(col, "State: %s", net::PhaseName(st.phase));
+  if (!st.detail.empty()) ImGui::TextWrapped("%s", st.detail.c_str());
+  ImGui::Separator();
+
+  ImGui::BeginDisabled(!idle);
+  ImGui::SetNextItemWidth(220);
+  ImGui::InputText("Host IP or name", host_buf, sizeof(host_buf));
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(90);
+  if (ImGui::InputInt("Port", &port, 0)) port = port < 1 ? 1 : (port > 65535 ? 65535 : port);
+  if (ImGui::Button("Host")) net::Host(static_cast<uint16_t>(port));
+  ImGui::SameLine();
+  if (ImGui::Button("Join") && host_buf[0]) net::Join(host_buf, static_cast<uint16_t>(port));
+  ImGui::EndDisabled();
+  ImGui::SameLine();
+  ImGui::BeginDisabled(idle);
+  if (ImGui::Button("Disconnect")) net::Disconnect();
+  ImGui::EndDisabled();
+  ImGui::TextDisabled("Host listens on all interfaces (Windows may ask to allow the game "
+                      "through the firewall once).");
+  ImGui::Separator();
+
+  if (st.phase == net::Phase::Connected || st.phase == net::Phase::Handshake) {
+    ImGui::Text("Peer: %s  mod %s", st.peer.c_str(),
+                st.peer_mod_version.empty() ? "?" : st.peer_mod_version.c_str());
+    ImGui::Text("Ping: %u ms   state packets sent %u / received %u", st.ping_ms, st.sent,
+                st.received);
+  }
+  if (st.phase == net::Phase::Connected) {
+    if (!st.has_remote) {
+      ImGui::TextUnformatted("Other player: (no state yet)");
+    } else {
+      const auto& r = st.remote;
+      ImGui::TextColored(st.remote_age_ms > 1000 ? kYellow : kGreen,
+                         "Other player (seq %u, %u ms ago):", r.seq, st.remote_age_ms);
+      ImGui::Text("  Map:  %s", r.map.empty() ? "(none)" : r.map.c_str());
+      if (!r.has_pawn) {
+        ImGui::TextUnformatted("  Pawn: (none - menu or loading)");
+      } else {
+        ImGui::Text("  Base: %s", r.base.empty() ? "(world)" : r.base.c_str());
+        ImGui::Text("  Position: X %10.1f  Y %10.1f  Z %10.1f", r.loc[0], r.loc[1], r.loc[2]);
+        ImGui::Text("  Rotation: Pitch %6.1f  Yaw %6.1f  Roll %6.1f", ToDegrees(r.rot[0]),
+                    ToDegrees(r.rot[1]), ToDegrees(r.rot[2]));
+        ImGui::Text("  Health: %.0f / %.0f", r.health, r.health_max);
+      }
+      const game::PlayerSnapshot me = game::GetSnapshot();
+      if (me.has_pawn && r.has_pawn && me.map == r.map && me.base == r.base) {
+        const float dx = r.loc[0] - me.location[0], dy = r.loc[1] - me.location[1],
+                    dz = r.loc[2] - me.location[2];
+        ImGui::Text("  Distance to you: %.0f units", std::sqrt(dx * dx + dy * dy + dz * dz));
+      }
+    }
+  }
+  ImGui::Separator();
+  DrawAddresses();
+}
+
 void DrawLogTab() {
   ImGui::Text("Log (%zu lines)", core::log::Count());
   ImGui::SameLine();
@@ -160,6 +256,10 @@ void Draw() {
     if (ImGui::BeginTabBar("##tabs")) {
       if (ImGui::BeginTabItem("Player")) {
         DrawPlayerTab();
+        ImGui::EndTabItem();
+      }
+      if (ImGui::BeginTabItem("Net")) {
+        DrawNetTab();
         ImGui::EndTabItem();
       }
       if (ImGui::BeginTabItem("Log")) {

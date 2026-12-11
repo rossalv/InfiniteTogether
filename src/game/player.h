@@ -16,6 +16,9 @@ struct PlayerSnapshot {
   std::string pawn_class_chain;  // e.g. "XPlayerPawn > XPawn > GamePawn > Pawn > Actor"
   float location[3] = {};
   int rotation[3] = {};  // pitch, yaw, roll in UE units (65536 = 360 deg)
+  std::string base;  // name of Actor.Base (what the pawn stands on), "" = none/world
+  bool has_health = false;
+  float health = 0, health_max = 0;
   std::vector<std::pair<std::string, std::string>> stats;  // health-like properties
   std::string last_dump;                                   // result of the last dump request
 };
