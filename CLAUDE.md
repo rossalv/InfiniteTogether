@@ -18,7 +18,7 @@ Read `PLAN.md` first: it holds verified recon facts, the roadmap, open questions
 
 ## Build
 - **C++20, CMake ≥ 3.24, MSVC v143, Win32 (x86) only.** Configure with `cmake -S . -B build -G "Visual Studio 17 2022" -A Win32`.
-- On this machine: VS 2022 Community (MSVC 14.38) is installed. CMake is the pip package (`python -m pip install --user cmake`). Locate it with `python -c "import cmake,os;print(os.path.join(cmake.CMAKE_BIN_DIR,'cmake.exe'))"`, because it is not on PATH.
+- On this machine: VS 2022 Community (MSVC 14.38) and CMake 4.4 (`C:\Program Files\CMake\bin\cmake.exe`, via winget) are installed. The user has approved installing dev tools the project needs.
 - Static CRT (`/MT`), `/W4`, warnings matter. Release builds keep PDBs.
 - Third-party code via CMake `FetchContent` pinned to a **tag or commit**: MinHook, Dear ImGui (Win32 + DX11 backends), ENet (Phase 3+). No other dependencies without asking.
 - Output DLL name: `dinput8.dll`. It forwards `DirectInput8Create` (and the other standard exports) to `dinput8_chain.dll` if present, else to `%WINDIR%\SysWOW64\dinput8.dll`.
