@@ -20,7 +20,7 @@ namespace {
 namespace obj = ue::objects;
 using ue::reflection::Prop;
 
-enum class Req { None, Spawn, Nudge, Remove, Walk, WalkOverride };
+enum class Req { None, Spawn, Nudge, Remove, Walk, ProbeMe };
 
 std::mutex g_mu;  // guards the fields below
 Req g_req = Req::None;
@@ -28,6 +28,10 @@ SpawnSpec g_req_spec;
 Status g_status;
 std::atomic<uintptr_t> g_actor{0};
 std::atomic<uintptr_t> g_actor_cls{0};  // class of g_actor, for Alive()
+std::atomic<uintptr_t> g_controller{0};  // controller we gave the puppet (or 0)
+std::atomic<uintptr_t> g_controller_cls{0};
+WalkMode g_req_walk = WalkMode::Teleport;
+int g_probe_me_ticks = 0;  // sampler ticks left for RequestProbeMe (sampler thread only)
 
 struct Vec { float x, y, z; };
 struct Rot { int32_t pitch, yaw, roll; };
@@ -54,7 +58,9 @@ struct Resolved {
   Prop pawn_cyl, cyl_height;  // Pawn.CylinderComponent, CylinderComponent.CollisionHeight
   Prop pawn_mesh, pawn_controller, physics;  // Pawn.Mesh, Pawn.Controller, Actor.Physics
   Prop attach_set;                           // XPawn.AttachmentSetArchetype (optional)
-  Prop velocity;                              // Actor.Velocity
+  Prop velocity, accel;                       // Actor.Velocity, Actor.Acceleration
+  Prop accel_rate;                            // Pawn.AccelRate
+  const call::Function* spawn_controller = nullptr;  // Pawn.SpawnDefaultController
   // Animation inputs (XPawn), for the walk experiment; offsets inside the structs below.
   Prop anim_speed;     // XPawn.ReplicatedAnimatedSpeed (XReplicatedAnimatedSpeed)
   Prop anim_speed_val; // XReplicatedAnimatedSpeed.AnimatedSpeedOverride (bool flag is at +0)
@@ -98,7 +104,10 @@ bool Resolve() {
                           ue::reflection::FindProp(pawn_cls, "Mesh", r.pawn_mesh) &&
                           ue::reflection::FindProp(pawn_cls, "Controller", r.pawn_controller) &&
                           ue::reflection::FindProp(actor_cls, "Physics", r.physics) &&
-                          ue::reflection::FindProp(actor_cls, "Velocity", r.velocity);
+                          ue::reflection::FindProp(actor_cls, "Velocity", r.velocity) &&
+                          ue::reflection::FindProp(actor_cls, "Acceleration", r.accel) &&
+                          ue::reflection::FindProp(pawn_cls, "AccelRate", r.accel_rate);
+  r.spawn_controller = call::Describe("Engine.Pawn.SpawnDefaultController");
   if (!pawn_props) LOG_WARN("Puppet: Pawn.Mesh/Controller or Actor.Physics not found");
   if (const uintptr_t xpawn = obj::FindByPath("XCore.XPawn", "Class")) {
     ue::reflection::FindProp(xpawn, "AttachmentSetArchetype", r.attach_set);
@@ -168,6 +177,7 @@ void DoSpawn(const PlayerSnapshot& s, const SpawnSpec& spec) {
          s.location[1] + static_cast<float>(200.0 * std::sin(yaw)), s.location[2]};
   const Rot face{0, (s.rotation[1] + 32768) & 0xFFFF, 0};
   const bool is_pawn = spec.pawn;
+  const bool want_controller = spec.pawn && spec.controller;
   const uintptr_t pc = s.pc, pawn = s.pawn;
   const int section = s.floating_section < 0 ? 0 : s.floating_section;
   gt::Post([=]() mutable {
@@ -224,6 +234,20 @@ void DoSpawn(const PlayerSnapshot& s, const SpawnSpec& spec) {
       }
     }
     std::string extra;
+    if (is_pawn && want_controller) {
+      if (!r.spawn_controller) {
+        extra += "; SpawnDefaultController not found";
+      } else {
+        call::Params c(*r.spawn_controller);
+        extra += call::Invoke(actor, c) ? "; SpawnDefaultController called"
+                                         : "; SpawnDefaultController refused";
+        const uintptr_t ctl = ue::RPtr(actor + static_cast<uintptr_t>(r.pawn_controller.offset));
+        if (obj::IsValid(ctl)) {
+          g_controller_cls = obj::ClassOf(ctl);
+          g_controller = ctl;
+        }
+      }
+    }
     if (is_pawn) {
       const uintptr_t controller = ue::RPtr(actor + static_cast<uintptr_t>(r.pawn_controller.offset));
       uint8_t physics = 0;
@@ -272,7 +296,7 @@ void DoNudge(const PlayerSnapshot& s) {
 // One step of the walk test; re-posts itself for the next frame until the time is up.
 struct Walk {
   uintptr_t actor;
-  bool override_speed;
+  WalkMode mode;
   bool probed;
   bool turned;      // second half walks back
   Vec dir;          // unit, horizontal
@@ -295,15 +319,21 @@ std::string AnimProbe(uintptr_t actor) {
       core::SafeRead(actor + static_cast<uintptr_t>(outer.offset + inner.offset), v);
     return v;
   };
-  Vec vel{}, post{};
+  Vec vel{}, post{}, acc{};
+  uint8_t physics = 0xFF;
+  if (r.accel.offset >= 0) core::SafeRead(actor + static_cast<uintptr_t>(r.accel.offset), acc);
+  if (r.physics.offset >= 0) core::SafeRead(actor + static_cast<uintptr_t>(r.physics.offset), physics);
+  const uintptr_t ctl = r.pawn_controller.offset >= 0
+                            ? ue::RPtr(actor + static_cast<uintptr_t>(r.pawn_controller.offset)) : 0;
   if (r.velocity.offset >= 0) core::SafeRead(actor + static_cast<uintptr_t>(r.velocity.offset), vel);
   if (r.post_vel.offset >= 0) core::SafeRead(actor + static_cast<uintptr_t>(r.post_vel.offset), post);
-  char buf[256];
+  char buf[384];
   std::snprintf(buf, sizeof(buf),
                 "SpeedCP %.2f, SpeedWeight %.2f, speed override %.0f, Velocity (%.0f, %.0f, %.0f), "
-                "post-physics (%.0f, %.0f, %.0f)",
+                "post-physics (%.0f, %.0f, %.0f), Accel (%.0f, %.0f), physics %u, controller %s",
                 f(r.blend, r.blend_cp), f(r.blend, r.blend_w), f(r.anim_speed, r.anim_speed_val),
-                vel.x, vel.y, vel.z, post.x, post.y, post.z);
+                vel.x, vel.y, vel.z, post.x, post.y, post.z, acc.x, acc.y, physics,
+                ctl ? "yes" : "none");
   return buf;
 }
 
@@ -330,7 +360,8 @@ void WalkStep(Walk w) {
   }
   if (total >= 4.0) {
     core::SafeWrite(w.actor + vel_off, Vec{0, 0, 0});
-    if (w.override_speed && r.anim_speed.offset >= 0) {
+    if (r.accel.offset >= 0) core::SafeWrite(w.actor + static_cast<uintptr_t>(r.accel.offset), Vec{0, 0, 0});
+    if (w.mode == WalkMode::TeleportOverride && r.anim_speed.offset >= 0) {
       core::SafeWrite(w.actor + static_cast<uintptr_t>(r.anim_speed.offset), uint32_t{0});
       core::SafeWrite(w.actor + static_cast<uintptr_t>(r.anim_speed.offset + r.anim_speed_val.offset), 0.f);
     }
@@ -342,13 +373,19 @@ void WalkStep(Walk w) {
     return SetLast(buf);
   }
   ++w.frames;
-  if (dt > 0.f && dt < 0.25f) {
+  if (w.mode == WalkMode::Accel) {
+    // Like player input: accelerate along dir; walking physics caps the speed at GroundSpeed.
+    float rate = 2048.f;
+    if (r.accel_rate.offset >= 0) core::SafeRead(w.actor + static_cast<uintptr_t>(r.accel_rate.offset), rate);
+    if (!(rate > 0.f && rate < 100000.f)) rate = 2048.f;
+    core::SafeWrite(w.actor + static_cast<uintptr_t>(r.accel.offset), Vec{w.dir.x * rate, w.dir.y * rate, 0});
+  } else if (dt > 0.f && dt < 0.25f) {
     const Vec at = GetVia<Vec>(r.get_floating, w.actor);
     call::Params l(*r.set_loc);
     l.SetAt(0, Vec{at.x + w.dir.x * kSpeed * dt, at.y + w.dir.y * kSpeed * dt, at.z});
     call::Invoke(w.actor, l);
     core::SafeWrite(w.actor + vel_off, Vec{w.dir.x * kSpeed, w.dir.y * kSpeed, 0});
-    if (w.override_speed && r.anim_speed.offset >= 0 && r.anim_speed_val.offset >= 0) {
+    if (w.mode == WalkMode::TeleportOverride && r.anim_speed.offset >= 0 && r.anim_speed_val.offset >= 0) {
       // bUseAnimatedSpeedOverride is the struct's only bool, so bit 0 of its first dword.
       core::SafeWrite(w.actor + static_cast<uintptr_t>(r.anim_speed.offset), uint32_t{1});
       core::SafeWrite(w.actor + static_cast<uintptr_t>(r.anim_speed.offset + r.anim_speed_val.offset), kSpeed);
@@ -357,7 +394,7 @@ void WalkStep(Walk w) {
   gt::Post([w] { WalkStep(w); });
 }
 
-void DoWalkTest(const PlayerSnapshot& s, bool override_speed) {
+void DoWalkTest(const PlayerSnapshot& s, WalkMode mode) {
   const uintptr_t actor = g_actor.load();
   if (!actor) return SetLast("nothing spawned");
   if (!s.has_pawn) return SetLast("no pawn");
@@ -369,7 +406,7 @@ void DoWalkTest(const PlayerSnapshot& s, bool override_speed) {
   const int32_t right_yaw = (s.rotation[1] + 16384) & 0xFFFF;
   gt::Post([=] {
     if (!Alive(actor)) return SetLast("walk test: actor gone");
-    if (r.velocity.offset < 0) return SetLast("walk test: no Velocity field");
+    if (r.velocity.offset < 0 || r.accel.offset < 0) return SetLast("walk test: no Velocity/Acceleration field");
     call::Params l(*r.set_loc);
     l.SetAt(0, start);
     call::Invoke(actor, l);
@@ -378,13 +415,14 @@ void DoWalkTest(const PlayerSnapshot& s, bool override_speed) {
     call::Invoke(actor, q);
     Walk w{};
     w.actor = actor;
-    w.override_speed = override_speed;
+    w.mode = mode;
     LOG_INFO("Puppet: walk probe at rest: %s", AnimProbe(actor).c_str());
     w.dir = Vec{-fwd.y, fwd.x, 0};  // fwd rotated +90 degrees (UE: +yaw turns right)
     w.start = GetVia<Vec>(r.get_floating, actor);
     QueryPerformanceCounter(&w.t0);
     w.last = w.t0;
-    SetLast("walk test running...");
+    static const char* const kModeNames[] = {"teleport", "teleport+speed", "accel"};
+    SetLast(std::string("walk test (") + kModeNames[static_cast<int>(mode)] + ") running...");
     WalkStep(w);
   });
 }
@@ -398,7 +436,12 @@ void DoRemove() {
     // Actor.Destroy is a numbered native in stock UE3; LifeSpan makes the engine destroy the
     // actor itself on its next tick (LifeSpanExpired -> Destroy).
     const bool ok = core::SafeWrite(actor + life_off, 0.001f);
-    SetLast(ok ? "remove: LifeSpan set, engine destroys it next tick" : "remove: write failed");
+    std::string ctl_state;
+    const uintptr_t ctl = g_controller.exchange(0);
+    if (ctl && obj::IsValid(ctl) && obj::ClassOf(ctl) == g_controller_cls.load())
+      ctl_state = core::SafeWrite(ctl + life_off, 0.001f) ? "; controller too" : "; controller write failed";
+    SetLast(std::string(ok ? "remove: LifeSpan set, engine destroys it next tick" : "remove: write failed") +
+            ctl_state);
   });
 }
 
@@ -413,9 +456,14 @@ void RequestNudge() {
   std::lock_guard lock(g_mu);
   g_req = Req::Nudge;
 }
-void RequestWalkTest(bool speed_override) {
+void RequestWalkTest(WalkMode mode) {
   std::lock_guard lock(g_mu);
-  g_req = speed_override ? Req::WalkOverride : Req::Walk;
+  g_req = Req::Walk;
+  g_req_walk = mode;
+}
+void RequestProbeMe() {
+  std::lock_guard lock(g_mu);
+  g_req = Req::ProbeMe;
 }
 void RequestRemove() {
   std::lock_guard lock(g_mu);
@@ -425,10 +473,12 @@ void RequestRemove() {
 void Tick(const PlayerSnapshot& s) {
   Req req;
   SpawnSpec spec;
+  WalkMode walk;
   {
     std::lock_guard lock(g_mu);
     req = g_req;
     spec = g_req_spec;
+    walk = g_req_walk;
     g_req = Req::None;
   }
   if (req != Req::None && Resolve()) {
@@ -436,13 +486,20 @@ void Tick(const PlayerSnapshot& s) {
       case Req::Spawn: DoSpawn(s, spec); break;
       case Req::Nudge: DoNudge(s); break;
       case Req::Remove: DoRemove(); break;
-      case Req::Walk: DoWalkTest(s, false); break;
-      case Req::WalkOverride: DoWalkTest(s, true); break;
+      case Req::Walk: DoWalkTest(s, walk); break;
+      case Req::ProbeMe: g_probe_me_ticks = 41; SetLast("probing your pawn for 4 s: walk now"); break;
       default: break;
     }
   }
+  // Sampler thread, ~10 Hz: guarded reads only.
+  if (g_probe_me_ticks > 0) {
+    --g_probe_me_ticks;
+    if (g_probe_me_ticks % 10 == 0 && s.has_pawn && obj::IsValid(s.pawn))
+      LOG_INFO("Puppet: probe of your pawn: %s", AnimProbe(s.pawn).c_str());
+  }
   uintptr_t actor = g_actor.load();
   if (actor && !Alive(actor)) {
+    g_controller = 0;
     uintptr_t expected = actor;
     if (g_actor.compare_exchange_strong(expected, 0)) SetLast("actor gone (map change or destroyed)");
     actor = 0;

@@ -126,6 +126,7 @@ Goal: a visible puppet for the other player on each PC, moving smoothly in the C
       - the Kismet-facing `XPawn.OnSetMovementType` / `OnSoftMoveAI`;
       - reading the player pawn's own SpeedBlendWeightParams while it walks, as a reference.
     - Test tools: the overlay buttons Walk / Walk+speed (`puppet::RequestWalkTest`) place the puppet 500 units ahead of the view and walk it right and back for 4 s. They log `walk probe` lines with SpeedCP, SpeedWeight, Velocity and post-physics velocity.
+  - **Next experiment, built but NOT yet run:** these tools are committed but not tested in the game yet, so not in the package. `SpawnSpec.controller` (overlay "with controller") calls `Pawn.SpawnDefaultController`, which gives the puppet its template's plain `Engine.AIController`. Then "Walk (accel)" only writes `Acceleration` (scaled to `AccelRate`) and lets walking physics move the puppet, like player input. "Probe me" logs the player's own animation inputs for 4 s, as a reference. Remove also expires the controller. To run it: spawn with the box ticked, then check the log for whether SpawnDefaultController is callable, whether any AI behaviour starts, and whether Walk (accel) moves the puppet with legs walking.
 - [ ] Step 4 – drive it from net state: snapshot interpolation (~100 ms buffer), FloatingSectionIndex/base, both directions; test with fakepeer walking circles.
 
 ## 2. Old vs. Legacy target

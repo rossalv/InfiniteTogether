@@ -183,6 +183,7 @@ void DrawPlayerTab() {
     ImGui::SetNextItemWidth(420);
     ImGui::BeginDisabled(!spec.pawn);
     ImGui::InputText("Head set", head_buf, sizeof(head_buf));
+    ImGui::Checkbox("with controller", &spec.controller);
     ImGui::EndDisabled();
     ImGui::BeginDisabled(!s.has_pawn || ps.alive);
     if (ImGui::Button("Spawn")) {
@@ -198,10 +199,15 @@ void DrawPlayerTab() {
     ImGui::SameLine();
     if (ImGui::Button("Remove")) game::puppet::RequestRemove();
     ImGui::SameLine();
-    if (ImGui::Button("Walk")) game::puppet::RequestWalkTest(false);
+    if (ImGui::Button("Walk")) game::puppet::RequestWalkTest(game::puppet::WalkMode::Teleport);
     ImGui::SameLine();
-    if (ImGui::Button("Walk+speed")) game::puppet::RequestWalkTest(true);
+    if (ImGui::Button("Walk+speed")) game::puppet::RequestWalkTest(game::puppet::WalkMode::TeleportOverride);
+    ImGui::SameLine();
+    if (ImGui::Button("Walk (accel)")) game::puppet::RequestWalkTest(game::puppet::WalkMode::Accel);
     ImGui::EndDisabled();
+    if (ImGui::Button("Probe me")) game::puppet::RequestProbeMe();
+    ImGui::SameLine();
+    ImGui::TextUnformatted("(logs your own animation inputs for 4 s: close the overlay and walk)");
     ImGui::TextWrapped("%s%s", ps.alive ? ps.actor.c_str() : "(none)",
                        ps.last.empty() ? "" : ("  |  " + ps.last).c_str());
   }

@@ -19,6 +19,9 @@ struct SpawnSpec {
   std::string pawn_template = "DLCA_Arc_Melee.DLCA_Melee_Pawn";             // Pawn kind
   std::string body_mesh = "DLCA_Toasty.DLCA_MaleBody_Toasty";               // both kinds
   std::string head_set = "DLCA_Arc_XActorAttachments.DLCA_MaleHead_Toasty_SET";  // Pawn kind
+  // Pawn kind: also call Pawn.SpawnDefaultController (the template's ControllerClass, plain
+  // Engine.AIController for DLCA_Melee_Pawn), so walking physics runs.
+  bool controller = false;
 };
 
 void RequestSpawn(const SpawnSpec& spec);  // ~200 units in front of the player, facing them
@@ -28,7 +31,14 @@ void RequestRemove();
 // right for 2 s and back for 2 s (moved every frame; Velocity written for the animation).
 // Setting Acceleration and letting walking physics move it does nothing without a controller
 // (0 units, verified), and physics zeroes our Velocity before the animation reads it.
-void RequestWalkTest(bool speed_override);
+enum class WalkMode {
+  Teleport,          // move every frame, write Velocity
+  TeleportOverride,  // + XPawn.ReplicatedAnimatedSpeed {bUseAnimatedSpeedOverride, speed}
+  Accel,             // only write Acceleration and let walking physics move it (needs a controller)
+};
+void RequestWalkTest(WalkMode mode);
+// Logs the animation inputs of the player's own pawn once a second for 4 s (walk with W).
+void RequestProbeMe();
 
 void Tick(const PlayerSnapshot& s);  // sampler thread
 
