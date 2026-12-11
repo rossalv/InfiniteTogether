@@ -94,7 +94,11 @@ Static imports that load from the game folder and are not KnownDLLs:
   - [x] 5c – verified 2026-12-11. In game: typing and clicking in the overlay (no crash); Join with spaces around the address (trimmed); Join `localhost` (name lookup); Disconnect → Join; the **game hosting** on all interfaces with fakepeer joining (no firewall prompt on this PC: Steam pre-created Allow rules for all profiles); a hash-mismatched joiner rejected while the host stays Hosting with the reason; a correct joiner accepted afterwards; ini remembered; the Tailscale-down hint. Scripts on a fake game folder under Windows PowerShell 5.1: 15/15 checks (plain and chained install, re-install, exact restore, interrupted install, ambiguous refusal, `.cmd` with spaces/parentheses, library discovery).
   - `Firewall.cmd` verified 2026-12-11 with the user's OK: self-elevates (UAC), adds the rule (inbound, Allow, UDP 7777, program = game exe, all profiles); `-Remove` deletes it and leaves Steam's own rules untouched. Its block-rule path (disable + re-enable) did not run: this PC has no Block rules for the game.
   - Not verified: the "answers from another address" case (needs a PC with two adapters on one subnet); the real two-PC sessions (5d).
-  - [ ] 5d – two-PC test by the user: LAN, then Tailscale. **Deferred by the user (2026-12-11)**: Phase 4 starts first. Tailscale is now connected on this PC (100.x.y.z, host); the friend joins via a shared machine (admin console > Machines > ⋯ > Share).
+  - [x] 5d – two-PC test by the user over the **internet via Tailscale: PASS (2026-12-11)**, package build `3D82B911…` on both PCs.
+    - This PC (100.x.y.z, host, Tailscale) was one end; the other PC came from 100.x.y.z, joiner.
+    - Net tab: Connected, ping 66 ms, state packets sent 225 / received 223, newest state 32 ms old. The other side's map (XEntry_P, title menu) showed up live.
+    - Not tested: LAN on its own. It's the same code path, and Tailscale was the harder case.
+    - Tailscale is shared through the admin console: Machines > ⋯ > Share.
 
 ### Phase 4 progress (resume here)
 Goal: a visible puppet for the other player on each PC, moving smoothly in the CitC hub.
