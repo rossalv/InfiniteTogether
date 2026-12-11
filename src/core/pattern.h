@@ -16,6 +16,12 @@ std::vector<uintptr_t> FindAll(HMODULE module, const char* signature, const char
 // The single match, or 0 if there are none or more than one (ambiguous = unsafe).
 uintptr_t FindUnique(HMODULE module, const char* signature, const char* section = ".text");
 
+// Matches `signature` everywhere in the section and reads the 4-byte absolute address at
+// `operand_offset` of each match. Returns that address only if EVERY match agrees (inlined
+// copies of the same code are fine), else 0.
+uintptr_t ResolveAbsOperand(HMODULE module, const char* signature, int operand_offset,
+                            const char* section = ".text");
+
 // Follows a rel32 displacement located at `at` (e.g. the operand of E8/E9): returns target.
 uintptr_t ResolveRel32(uintptr_t at);
 

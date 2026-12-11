@@ -69,6 +69,21 @@ uintptr_t FindUnique(HMODULE module, const char* signature, const char* section)
   return hits.size() == 1 ? hits[0] : 0;
 }
 
+uintptr_t ResolveAbsOperand(HMODULE module, const char* signature, int operand_offset,
+                            const char* section) {
+  const auto hits = FindAll(module, signature, section, 256);
+  uintptr_t addr = 0;
+  for (uintptr_t h : hits) {
+    uint32_t v;
+    std::memcpy(&v, reinterpret_cast<const void*>(h + operand_offset), sizeof(v));
+    if (!addr)
+      addr = v;
+    else if (addr != v)
+      return 0;  // inconsistent: signature is ambiguous
+  }
+  return addr;
+}
+
 uintptr_t ResolveRel32(uintptr_t at) {
   int32_t rel;
   std::memcpy(&rel, reinterpret_cast<const void*>(at), sizeof(rel));

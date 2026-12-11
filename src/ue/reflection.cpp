@@ -104,11 +104,19 @@ bool Calibrate() {
   l.struct_children = best_ch;
   l.field_next = best_nx;
 
-  // --- UProperty::Offset / ElementSize via Actor.Location / Actor.Rotation
-  const uintptr_t p_loc = FindChild(c_actor, "Location");
-  const uintptr_t p_rot = FindChild(c_actor, "Rotation");
+  // --- UProperty::Offset / ElementSize via Actor's location/rotation pair.
+  // Stock UE3 calls them Location/Rotation. Infinite (CL 29795) has no script-visible
+  // Location; it exposes XPrivateLocalLocation/XPrivateLocalRotation instead (verified live:
+  // Offset field +0x48, ElementSize +0x30, values 0x44/0x50).
+  uintptr_t p_loc = FindChild(c_actor, "Location");
+  uintptr_t p_rot = FindChild(c_actor, "Rotation");
   if (!p_loc || !p_rot) {
-    LOG_WARN("Reflection: Actor.Location/Rotation not found (%p %p)", (void*)p_loc, (void*)p_rot);
+    p_loc = FindChild(c_actor, "XPrivateLocalLocation");
+    p_rot = FindChild(c_actor, "XPrivateLocalRotation");
+  }
+  if (!p_loc || !p_rot) {
+    static int warned = 0;
+    if (warned++ < 3) LOG_WARN("Reflection: Actor.Location/Rotation not found (%p %p)", (void*)p_loc, (void*)p_rot);
     return false;
   }
   int candidates = 0;

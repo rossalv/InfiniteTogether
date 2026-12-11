@@ -65,6 +65,15 @@ Static imports that load from the game folder and are not KnownDLLs:
 - **Threads:** the init thread, the game thread (calls `DirectInput8Create` with version 0x800), and the render thread (calls Present) are all different. UObject work must be marshalled to the game thread.
 - The game uses DirectInput8, so the wrapper planned in open question 5 is viable for blocking input while the overlay is open.
 
+### Phase 2 runtime results (2026-12-11, test-driven by Claude via desktop control)
+- ✔ GNames and GObjects are found by byte signature (the structural scan remains as a fallback), and the UObject, UStruct and UProperty layouts self-calibrate. Values are in `docs/offsets.md`.
+- ✔ Live in Clash in the Clouds: map `DLCA_Master_P`, controller `XPlayerControllerSPChallenge`, pawn `XHuman`. Position and yaw update live while walking and turning. XHealth/XHealthMax read 1600/1600.
+- ✔ The dumps work: NameDump (62k), ObjectDump (~82k), ClassDump (3,110 classes with property offsets).
+- **The game turns ANY access violation into a fatal error,** even inside our `__try`, because its own first-chance handler runs first. All game-memory reads must be pre-validated (`core::IsReadable` uses VirtualQuery). SEH is not a safety net here.
+- **The UObject is only 0x28 bytes, and Actor has no script `Location`.** The engine exposes `XPrivateLocalLocation`/`Rotation` instead, which are probably relative to the floating section the actor rides on. This matters for Phase 3/4: positions must be synced together with the section/base they are relative to.
+- External read-only inspection with `tools/recon/live.py` (ReadProcessMemory) is crash-proof and avoids game restarts. Use it for future RE.
+- Not yet verified: a health change under damage (needs combat), and controller view pitch.
+
 ## 2. Old vs. Legacy target
 
 **Recommendation: target Legacy Edition (build 26635214), and freeze a copy of it for development.**
@@ -120,7 +129,7 @@ BioShockInfinite.exe (host)                 BioShockInfinite.exe (client)
 |---|---|---|
 | 0 | Recon, plan, conventions | This file + CLAUDE.md ✔ |
 | 1 | dinput8 proxy, MinHook, D3D11 Present hook, ImGui overlay (F8), hash check, log console | ✔ Done 2026-12-11 |
-| 2 | GNames/GObjects pattern scans, object dump to text, local pawn: position, rotation, health, map | Live values in overlay match gameplay |
+| 2 | GNames/GObjects pattern scans, object dump to text, local pawn: position, rotation, health, map | ✔ Done 2026-12-11 (damage → health change still to confirm) |
 | 3 | Two game instances exchange player transforms via ENet (no visual puppet yet) | Each overlay shows the other player's live position |
 | 4 | Spawn a visible puppet pawn for P2 on the host, and the host Booker on the client | Puppets move smoothly in CitC hub |
 | 5 | CitC combat: client inputs → host fires/damages; enemy state replicated to client; client AI suppressed | Both can fight one wave together |

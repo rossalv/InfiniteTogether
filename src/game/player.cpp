@@ -52,15 +52,19 @@ bool SetupCache() {
   c.pc_class = obj::FindByPath("Engine.PlayerController", "Class");
   const uintptr_t actor = obj::FindByPath("Engine.Actor", "Class");
   if (!c.pc_class || !actor) return false;
-  if (!ue::reflection::FindProp(c.pc_class, "Pawn", c.pawn) ||
-      !ue::reflection::FindProp(actor, "Location", c.location) ||
-      !ue::reflection::FindProp(actor, "Rotation", c.rotation)) {
-    if (!warned) LOG_ERROR("Player: Controller.Pawn / Actor.Location / Actor.Rotation not found");
+  // Infinite exposes Actor.XPrivateLocalLocation/Rotation instead of stock Location/Rotation.
+  const bool have_loc = ue::reflection::FindProp(actor, "Location", c.location) ||
+                        ue::reflection::FindProp(actor, "XPrivateLocalLocation", c.location);
+  const bool have_rot = ue::reflection::FindProp(actor, "Rotation", c.rotation) ||
+                        ue::reflection::FindProp(actor, "XPrivateLocalRotation", c.rotation);
+  if (!ue::reflection::FindProp(c.pc_class, "Pawn", c.pawn) || !have_loc || !have_rot) {
+    if (!warned) LOG_ERROR("Player: Controller.Pawn / Actor location / rotation not found");
     warned = true;
     return false;
   }
-  LOG_INFO("Player: Controller.Pawn @+0x%X (%s), Actor.Location @+0x%X, Actor.Rotation @+0x%X",
-           c.pawn.offset, c.pawn.type.c_str(), c.location.offset, c.rotation.offset);
+  LOG_INFO("Player: Controller.Pawn @+0x%X (%s), Actor.%s @+0x%X, Actor.%s @+0x%X",
+           c.pawn.offset, c.pawn.type.c_str(), c.location.name.c_str(), c.location.offset,
+           c.rotation.name.c_str(), c.rotation.offset);
   c.ok = true;
   return true;
 }

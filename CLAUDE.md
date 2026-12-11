@@ -47,4 +47,4 @@ docs         RE notes: signatures.md (every signature + derivation), offsets.md
 ## Workflow
 - Phases are in PLAN.md. Finish and report a phase before starting the next one, and update PLAN.md's findings and open questions as facts are verified.
 - Manual steps for the user (Cheat Engine, in-game checks) are written as exact numbered steps, and then you wait for the result.
-- Never launch the game or Steam on the user's behalf without asking.
+- The user has approved Claude launching the game for test runs (2026-12-11). Still close only game instances Claude started.

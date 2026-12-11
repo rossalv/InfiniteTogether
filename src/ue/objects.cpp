@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <cstdio>
 #include <cstring>
 #include <unordered_set>
 
@@ -29,11 +30,54 @@ constexpr int kMaxObjOffset = 0x100;  // search window for UObject fields
 // Signature-free invariants: every UObject starts with a vtable pointer into the exe's
 // .rdata, and stores its own array index (UObject::Index) at a fixed offset. So for the
 // real array, element k has the value k at that offset for all sampled k.
+// Validates a candidate GObjects global. Returns the UObject::Index offset, or -1.
+int Check(uintptr_t global, uint32_t* num_out) {
+  HMODULE exe = GetModuleHandleW(nullptr);
+  const auto rdata = core::pattern::Section(exe, ".rdata");
+  TArrayRaw a{};
+  if (!core::SafeRead(global, a) || a.num < 1000 || a.num > (1u << 22) || a.max < a.num ||
+      a.max > (1u << 23) || a.data < 0x10000)
+    return -1;
+  uint32_t ptrs[64];
+  if (!core::SafeCopy(ptrs, reinterpret_cast<const void*>(uintptr_t{a.data}), sizeof(ptrs)))
+    return -1;
+  int valid = 0;
+  for (uint32_t p : ptrs) {
+    uintptr_t vt = 0;
+    if (p && core::SafeRead(p, vt) && vt >= rdata.start && vt < rdata.start + rdata.size) ++valid;
+  }
+  if (valid < 48) return -1;
+
+  for (int off = 4; off < kMaxObjOffset; off += 4) {
+    int checked = 0;
+    bool ok = true;
+    for (int k = 0; k < 64 && ok; ++k) {
+      if (!ptrs[k]) continue;
+      int32_t v = -1;
+      ok = core::SafeRead(ptrs[k] + off, v) && v == k;
+      ++checked;
+    }
+    if (ok && checked >= 48) {
+      if (num_out) *num_out = a.num;
+      return off;
+    }
+  }
+  return -1;
+}
+
+void Adopt(uintptr_t global, int index_off, uint32_t num, const char* method) {
+  g_global = global;
+  L().obj_index = index_off;
+  LOG_INFO("GObjects found (%s): global @%p (RVA 0x%X), %u objects, UObject::Index at +0x%X",
+           method, reinterpret_cast<void*>(global),
+           static_cast<unsigned>(global - reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))),
+           num, index_off);
+}
+
 bool ScanData() {
   HMODULE exe = GetModuleHandleW(nullptr);
   const auto data = core::pattern::Section(exe, ".data");
-  const auto rdata = core::pattern::Section(exe, ".rdata");
-  if (!data.size || !rdata.size) return false;
+  if (!data.size) return false;
   std::vector<uint8_t> snap(data.size);
   if (!core::SafeCopy(snap.data(), reinterpret_cast<const void*>(data.start), data.size))
     return false;
@@ -41,55 +85,38 @@ bool ScanData() {
   uintptr_t best = 0;
   uint32_t best_num = 0;
   int best_index_off = -1;
-  int candidates = 0;
   for (size_t i = 0; i + sizeof(TArrayRaw) <= data.size; i += 4) {
     TArrayRaw a;
     std::memcpy(&a, &snap[i], sizeof(a));
     if (a.num < 1000 || a.num > (1u << 22) || a.max < a.num || a.max > (1u << 23) ||
         a.data < 0x10000)
       continue;
-    uint32_t ptrs[64];
-    if (!core::SafeCopy(ptrs, reinterpret_cast<const void*>(uintptr_t{a.data}), sizeof(ptrs)))
-      continue;
-    int valid = 0;
-    for (uint32_t p : ptrs) {
-      uintptr_t vt = 0;
-      if (p && core::SafeRead(p, vt) && vt >= rdata.start && vt < rdata.start + rdata.size) ++valid;
-    }
-    if (valid < 48) continue;
-
-    for (int off = 4; off < kMaxObjOffset; off += 4) {
-      int checked = 0;
-      bool ok = true;
-      for (int k = 0; k < 64 && ok; ++k) {
-        if (!ptrs[k]) continue;
-        int32_t v = -1;
-        ok = core::SafeRead(ptrs[k] + off, v) && v == k;
-        ++checked;
-      }
-      if (ok && checked >= 48) {
-        ++candidates;
-        LOG_DEBUG("GObjects candidate @%p num=%u index_off=0x%X",
-                  reinterpret_cast<void*>(data.start + i), a.num, off);
-        if (a.num > best_num) {
-          best = data.start + i;
-          best_num = a.num;
-          best_index_off = off;
-        }
-        break;
-      }
+    uint32_t num = 0;
+    const int off = Check(data.start + i, &num);
+    if (off >= 0 && num > best_num) {
+      best = data.start + i;
+      best_num = num;
+      best_index_off = off;
     }
   }
   if (!best) return false;
-  g_global = best;
-  L().obj_index = best_index_off;
-  LOG_INFO("GObjects found (.data structural scan): global @%p (RVA 0x%X), %u objects, "
-           "UObject::Index at +0x%X (%d candidate(s))",
-           reinterpret_cast<void*>(best),
-           static_cast<unsigned>(best - reinterpret_cast<uintptr_t>(exe)), best_num,
-           best_index_off, candidates);
+  Adopt(best, best_index_off, best_num, ".data structural scan");
   return true;
 }
+
+// Byte signatures (docs/signatures.md; verified with tools/recon/sigtest.py). Both match many
+// inlined copies; ResolveAbsOperand requires every copy to name the same global.
+struct Sig {
+  const char* name;
+  const char* pattern;
+  int operand;
+};
+constexpr Sig kSigs[] = {
+    // Index >= 0 && Index < GObjects.Num() && GObjects(Index)->ObjectFlags & ...
+    {"IndexCheck", "85 C9 78 ?? 3B 0D ?? ?? ?? ?? 7D ?? A1 ?? ?? ?? ?? 8B 04 88 F7 40 08", 13},
+    // GObjects(Index) = NULL when an object is destroyed
+    {"ClearSlot", "83 3D ?? ?? ?? ?? 00 75 ?? A1 ?? ?? ?? ?? 6A 01 C7 04 88 00 00 00 00", 10},
+};
 
 std::string RawName(uintptr_t obj, int name_off) {
   const int idx = RI32(obj + name_off);
@@ -101,6 +128,21 @@ std::string RawName(uintptr_t obj, int name_off) {
 
 bool Find() {
   if (g_global) return true;
+  HMODULE exe = GetModuleHandleW(nullptr);
+  for (const Sig& s : kSigs) {
+    const uintptr_t addr = core::pattern::ResolveAbsOperand(exe, s.pattern, s.operand);
+    if (!addr) {
+      LOG_WARN("GObjects signature %s: no consistent match", s.name);
+      continue;
+    }
+    uint32_t num = 0;
+    const int off = Check(addr, &num);
+    if (off < 0) continue;  // not populated yet, or the signature went stale
+    char method[64];
+    std::snprintf(method, sizeof(method), "signature %s", s.name);
+    Adopt(addr, off, num, method);
+    return true;
+  }
   return ScanData();
 }
 
@@ -191,22 +233,26 @@ bool Calibrate() {
   const std::unordered_set<uintptr_t> all(objs.begin(), objs.end());
   const int name_count = names::Count();
 
-  // --- Name: offset whose FName resolves to well-known Core names most often.
+  // --- Name: offset whose FName resolves to the most DISTINCT well-known class names.
+  // Counting distinct names (not hits) matters: small ints like 1 or 4 are common in other
+  // fields and resolve to hardcoded names ("ByteProperty", "FloatProperty"), which would
+  // otherwise outscore the real Name field. Verified live: Name is at +0x18 on CL 29795.
   static const std::unordered_set<std::string> kKnown = {
-      "Core", "Object", "Class", "Field", "Struct", "State", "Function", "Package", "Enum",
-      "Const", "Property", "ByteProperty", "IntProperty", "BoolProperty", "FloatProperty",
-      "ObjectProperty", "NameProperty", "StrProperty", "ArrayProperty", "StructProperty",
-      "Engine", "Actor", "Pawn", "Controller", "PlayerController"};
+      "Object", "Class", "Field", "Struct", "State", "Function", "Package", "Enum", "Const",
+      "Property", "TextBuffer", "System", "Subsystem", "Commandlet", "Interface", "Actor",
+      "Pawn", "Controller", "PlayerController", "Info", "GameInfo", "Level", "World"};
   int best_name = -1, best_score = 0;
   for (int o = 4; o < kMaxObjOffset; o += 4) {
     if (o == l.obj_index) continue;
-    int score = 0;
+    std::unordered_set<std::string> seen;
     for (size_t i = 0; i < sample; ++i) {
       if (!objs[i]) continue;
       const int idx = RI32(objs[i] + o);
       if (idx <= 0 || idx >= name_count) continue;
-      if (kKnown.count(names::Get(idx))) ++score;
+      std::string n = names::Get(idx);
+      if (kKnown.count(n)) seen.insert(std::move(n));
     }
+    const int score = static_cast<int>(seen.size());
     if (score > best_score) {
       best_score = score;
       best_name = o;
@@ -231,7 +277,7 @@ bool Calibrate() {
     }
     if (nonnull == 0 || in_set * 100 < nonnull * 95) continue;
     bool self_class = false;
-    for (size_t i = 0; i < sample && !self_class; ++i)
+    for (size_t i = 0; i < objs.size() && !self_class; ++i)
       if (objs[i] && RPtr(objs[i] + o) == objs[i] && RawName(objs[i], l.obj_name) == "Class")
         self_class = true;
     if (self_class) {
@@ -240,7 +286,8 @@ bool Calibrate() {
     }
   }
   if (best_class < 0) {
-    LOG_WARN("Calibrate: UObject::Class not found");
+    LOG_WARN("Calibrate: UObject::Class not found (Name was +0x%X, score %d)", l.obj_name,
+             best_score);
     return false;
   }
   l.obj_class = best_class;
@@ -249,7 +296,7 @@ bool Calibrate() {
   int best_outer = -1;
   for (int o = 4; o < kMaxObjOffset && best_outer < 0; o += 4) {
     if (o == l.obj_index || o == l.obj_name || o == l.obj_name + 4 || o == l.obj_class) continue;
-    for (size_t i = 0; i < sample; ++i) {
+    for (size_t i = 0; i < objs.size(); ++i) {
       const uintptr_t p = objs[i];
       if (!p || RawName(p, l.obj_name) != "Object") continue;
       if (RawName(RPtr(p + l.obj_class), l.obj_name) != "Class") continue;

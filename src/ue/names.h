@@ -7,6 +7,7 @@ namespace it::ue::names {
 
 // Locates GNames. Idempotent. Logs which method succeeded.
 bool Find();
+bool TryAt(uintptr_t global, const char* method);  // validate+adopt a candidate global
 bool Ready();
 uintptr_t Global();  // address of the TArray global inside the exe's .data
 int Count();
