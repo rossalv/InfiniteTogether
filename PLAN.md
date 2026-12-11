@@ -208,6 +208,10 @@ BioShockInfinite.exe (host)                 BioShockInfinite.exe (client)
 4. ~~Git~~: yes, repo initialized.
 5. ~~Mouse input while the overlay is open~~ **Solved 2026-12-11** (Phase 4 step 2): DirectInput `GetDeviceData` is blanked for the system mouse/keyboard while the overlay is open.
 6. Where the user config and save files live (no `Documents\My Games\BioShock Infinite` found; possibly OneDrive Documents or Steam Cloud). This matters for Phase 7 save handling.
+7. **Known bug (user, 2026-12-11): shooting the NPC puppet crashes the game.** The game shows "Fatal error!" with the stack `GetOutermost()` twice; the exe was on the second PC (`D:\SteamLibrary`), with the package build `3D82B911…`. It's game code walking an object's Outer chain through a null or invalid object.
+   - Likely cause: hit handling on a pawn that has no controller. Damage, hit reactions, AI perception or stats could each look up the instigator's or victim's controller. Another candidate is the head attachment built by `OnRestoreAttachmentsForDeadPawn` with fields left unset.
+   - First fix to try: make the puppet ignore hits, by clearing `Actor.bProjTarget` and `bBlocksBullets` on our instance (and `bGodMode` if it applies to pawns), so bullets pass through it. That's also what co-op wants: no friendly fire on the other player's stand-in. Damage to the real other player is decided by the host later.
+   - Then retest shooting it, with and without "with controller". If it still crashes, read the crashing frame's caller.
 
 ## 7. Risks
 - **Future patches.** The exe was just rebuilt and may be patched again. Mitigation: signatures plus reflection-by-name, a hash check with an overlay warning, and a frozen dev copy.
