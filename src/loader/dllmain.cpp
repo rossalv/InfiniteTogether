@@ -5,6 +5,7 @@
 #include "core/paths.h"
 #include "core/sha256.h"
 #include "core/version.h"
+#include "game/player.h"
 #include "ui/d3d11_hook.h"
 #include "ui/overlay.h"
 
@@ -33,6 +34,8 @@ DWORD WINAPI InitThread(LPVOID) {
     LOG_WARN("Exe hash MISMATCH. Expected %s, got %s. The game was probably patched; "
              "signatures may fail.", core::kExpectedExeSha256, st.exe_hash.c_str());
   st.hash_done = true;
+
+  game::StartSampler();  // finds GNames/GObjects and samples the player (read-only)
 
   if (!core::hooks::Init()) return 1;
   ui::d3d11::Install();  // waits for the game to load d3d11.dll

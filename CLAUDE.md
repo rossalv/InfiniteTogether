@@ -38,7 +38,9 @@ docs         RE notes: signatures.md (every signature + derivation), offsets.md
 
 ## Code style
 - `namespace it::<module>`. Files `snake_case.cpp/.h`, types `PascalCase`, functions `PascalCase`, locals `snake_case`, constants `kPascalCase`.
-- Everything that touches UObjects runs on the **game thread**. Network I/O runs on its own thread, and the two talk through queues.
+- **Calling** game code or **writing** UObject memory happens only on the **game thread** (via a game-thread hook such as ProcessEvent, from Phase 3).
+- **Read-only** sampling from other threads (the `game/player.cpp` sampler) is allowed, but only through SEH-guarded reads (`ue/mem.h`, `core/safe_read.h`) and only after `objects::IsValid()` checks.
+- Network I/O runs on its own thread, and the threads talk through queues.
 - Fail soft: if a signature or hook fails, log it, show it in the overlay, and disable the dependent feature. Never crash the game.
 - Read raw game memory defensively (`IsBadReadPtr` is banned; use SEH-wrapped readers in `core/safe_read.h`).
 

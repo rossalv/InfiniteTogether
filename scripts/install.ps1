@@ -41,7 +41,8 @@ if (Test-Path $pdb) { Copy-Item $pdb (Join-Path $bin 'dinput8.pdb') -Force }
 @{
   installedUtc = (Get-Date).ToUniversalTime().ToString('o')
   chained      = $chained
-  files        = @('dinput8.dll', 'dinput8.pdb', 'InfiniteTogether.log')
+  files        = @('dinput8.dll', 'dinput8.pdb', 'InfiniteTogether.log',
+                   'NameDump.txt', 'ObjectDump.txt', 'ClassDump.txt')
 } | ConvertTo-Json | Set-Content $manifestPath -Encoding utf8
 
 Write-Host "Installed to $bin"

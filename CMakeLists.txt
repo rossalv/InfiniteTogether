@@ -66,7 +66,12 @@ add_library(infinitetogether SHARED
   src/core/pattern.cpp
   src/core/safe_read.cpp
   src/ui/d3d11_hook.cpp
-  src/ui/overlay.cpp)
+  src/ui/overlay.cpp
+  src/ue/names.cpp
+  src/ue/objects.cpp
+  src/ue/reflection.cpp
+  src/ue/ue.cpp
+  src/game/player.cpp)
 
 set_target_properties(infinitetogether PROPERTIES OUTPUT_NAME dinput8)
 target_include_directories(infinitetogether PRIVATE src)

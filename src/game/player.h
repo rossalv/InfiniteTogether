@@ -1,0 +1,31 @@
+#pragma once
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace it::game {
+
+struct PlayerSnapshot {
+  std::string ue_status;
+  bool ue_ready = false;
+  bool has_pc = false;
+  bool has_pawn = false;
+  std::string map;
+  std::string pc_name;
+  std::string pawn_name;
+  std::string pawn_class_chain;  // e.g. "XPlayerPawn > XPawn > GamePawn > Pawn > Actor"
+  float location[3] = {};
+  int rotation[3] = {};  // pitch, yaw, roll in UE units (65536 = 360 deg)
+  std::vector<std::pair<std::string, std::string>> stats;  // health-like properties
+  std::string last_dump;                                   // result of the last dump request
+};
+
+enum class DumpKind { None = 0, Names, Objects, Classes };
+
+// Starts the background sampler thread: initializes UE access, then samples the local
+// player ~10x per second. Read-only, SEH-guarded memory access; it never calls game code.
+void StartSampler();
+PlayerSnapshot GetSnapshot();
+void RequestDump(DumpKind kind);
+
+}  // namespace it::game

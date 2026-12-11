@@ -4,6 +4,7 @@
 
 #include "core/log.h"
 #include "core/version.h"
+#include "game/player.h"
 
 namespace it::ui {
 namespace {
@@ -52,6 +53,66 @@ void DrawBadge() {
   ImGui::End();
 }
 
+float ToDegrees(int ue_rot) { return static_cast<float>(ue_rot & 0xFFFF) * (360.0f / 65536.0f); }
+
+void DrawPlayerTab() {
+  const game::PlayerSnapshot s = game::GetSnapshot();
+  ImGui::TextColored(s.ue_ready ? ImVec4{0.4f, 1.f, 0.4f, 1.f} : ImVec4{1.f, 0.8f, 0.3f, 1.f},
+                     "UE: %s", s.ue_status.c_str());
+  if (!s.ue_ready) return;
+
+  ImGui::Text("Map:   %s", s.has_pc ? s.map.c_str() : "(no player controller)");
+  if (s.has_pc) ImGui::TextWrapped("PC:    %s", s.pc_name.c_str());
+  if (!s.has_pawn) {
+    ImGui::TextUnformatted("Pawn:  (none - in a menu or loading?)");
+  } else {
+    ImGui::TextWrapped("Pawn:  %s", s.pawn_name.c_str());
+    ImGui::TextWrapped("Class: %s", s.pawn_class_chain.c_str());
+    ImGui::Text("Position: X %10.1f  Y %10.1f  Z %10.1f", s.location[0], s.location[1],
+                s.location[2]);
+    ImGui::Text("Rotation: Pitch %6.1f  Yaw %6.1f  Roll %6.1f  (raw %d %d %d)",
+                ToDegrees(s.rotation[0]), ToDegrees(s.rotation[1]), ToDegrees(s.rotation[2]),
+                s.rotation[0], s.rotation[1], s.rotation[2]);
+    if (s.stats.empty()) ImGui::TextUnformatted("Health: (no health-like properties on pawn)");
+    if (!s.stats.empty() && ImGui::BeginTable("##stats", 2, ImGuiTableFlags_BordersInnerV)) {
+      for (const auto& [name, value] : s.stats) {
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(name.c_str());
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(value.c_str());
+      }
+      ImGui::EndTable();
+    }
+  }
+
+  ImGui::Separator();
+  ImGui::TextUnformatted("Dumps (written next to dinput8.dll):");
+  if (ImGui::Button("Dump names")) game::RequestDump(game::DumpKind::Names);
+  ImGui::SameLine();
+  if (ImGui::Button("Dump objects")) game::RequestDump(game::DumpKind::Objects);
+  ImGui::SameLine();
+  if (ImGui::Button("Dump classes")) game::RequestDump(game::DumpKind::Classes);
+  if (!s.last_dump.empty()) ImGui::Text("Last: %s", s.last_dump.c_str());
+}
+
+void DrawLogTab() {
+  ImGui::Text("Log (%zu lines)", core::log::Count());
+  ImGui::SameLine();
+  ImGui::Checkbox("Auto-scroll", &g_autoscroll);
+  if (ImGui::BeginChild("##log", {0, 0}, ImGuiChildFlags_Borders,
+                        ImGuiWindowFlags_HorizontalScrollbar)) {
+    core::log::ForEach([](const core::log::Line& l) {
+      ImGui::PushStyleColor(ImGuiCol_Text, LevelColor(l.level));
+      ImGui::TextUnformatted(l.text.c_str());
+      ImGui::PopStyleColor();
+    });
+    if (g_autoscroll && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 20)
+      ImGui::SetScrollHereY(1.0f);
+  }
+  ImGui::EndChild();
+}
+
 }  // namespace
 
 Status& GetStatus() { return g_status; }
@@ -67,7 +128,7 @@ void Draw() {
     return;
   }
 
-  ImGui::SetNextWindowSize({640, 420}, ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowSize({720, 480}, ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowPos({20, 20}, ImGuiCond_FirstUseEver);
   if (ImGui::Begin("InfiniteTogether")) {
     ImGui::Text("Co-op mod loaded - %s %s", core::kModName, core::kModVersion);
@@ -76,20 +137,17 @@ void Draw() {
                 g_status.backbuffer_w, g_status.backbuffer_h, ImGui::GetIO().Framerate);
     ImGui::Separator();
 
-    ImGui::Text("Log (%zu lines)", core::log::Count());
-    ImGui::SameLine();
-    ImGui::Checkbox("Auto-scroll", &g_autoscroll);
-    if (ImGui::BeginChild("##log", {0, 0}, ImGuiChildFlags_Borders,
-                          ImGuiWindowFlags_HorizontalScrollbar)) {
-      core::log::ForEach([](const core::log::Line& l) {
-        ImGui::PushStyleColor(ImGuiCol_Text, LevelColor(l.level));
-        ImGui::TextUnformatted(l.text.c_str());
-        ImGui::PopStyleColor();
-      });
-      if (g_autoscroll && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 20)
-        ImGui::SetScrollHereY(1.0f);
+    if (ImGui::BeginTabBar("##tabs")) {
+      if (ImGui::BeginTabItem("Player")) {
+        DrawPlayerTab();
+        ImGui::EndTabItem();
+      }
+      if (ImGui::BeginTabItem("Log")) {
+        DrawLogTab();
+        ImGui::EndTabItem();
+      }
+      ImGui::EndTabBar();
     }
-    ImGui::EndChild();
   }
   ImGui::End();
 }

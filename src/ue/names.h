@@ -1,0 +1,15 @@
+#pragma once
+#include <cstdint>
+#include <string>
+
+// GNames: the global TArray<FNameEntry*> (FName::Names).
+namespace it::ue::names {
+
+// Locates GNames. Idempotent. Logs which method succeeded.
+bool Find();
+bool Ready();
+uintptr_t Global();  // address of the TArray global inside the exe's .data
+int Count();
+std::string Get(int index);  // "" if out of range / unreadable
+
+}  // namespace it::ue::names
