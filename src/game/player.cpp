@@ -155,12 +155,14 @@ void Sample(PlayerSnapshot& s) {
   }
   if (!c.pc) return;
   s.has_pc = true;
+  s.pc = c.pc;
   s.pc_name = obj::FullName(c.pc);
   s.map = obj::NameOf(obj::Outermost(c.pc));
 
   const uintptr_t pawn = ue::RPtr(c.pc + c.pawn.offset);
   if (!obj::IsValid(pawn)) return;
   s.has_pawn = true;
+  s.pawn = pawn;
   const uintptr_t pawn_class = obj::ClassOf(pawn);
   if (pawn_class != c.pawn_class) {
     c.pawn_class = pawn_class;

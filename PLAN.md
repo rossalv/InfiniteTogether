@@ -94,7 +94,17 @@ Static imports that load from the game folder and are not KnownDLLs:
   - [x] 5c – verified 2026-12-11. In game: typing and clicking in the overlay (no crash); Join with spaces around the address (trimmed); Join `localhost` (name lookup); Disconnect → Join; the **game hosting** on all interfaces with fakepeer joining (no firewall prompt on this PC: Steam pre-created Allow rules for all profiles); a hash-mismatched joiner rejected while the host stays Hosting with the reason; a correct joiner accepted afterwards; ini remembered; the Tailscale-down hint. Scripts on a fake game folder under Windows PowerShell 5.1: 15/15 checks (plain and chained install, re-install, exact restore, interrupted install, ambiguous refusal, `.cmd` with spaces/parentheses, library discovery).
   - `Firewall.cmd` verified 2026-12-11 with the user's OK: self-elevates (UAC), adds the rule (inbound, Allow, UDP 7777, program = game exe, all profiles); `-Remove` deletes it and leaves Steam's own rules untouched. Its block-rule path (disable + re-enable) did not run: this PC has no Block rules for the game.
   - Not verified: the "answers from another address" case (needs a PC with two adapters on one subnet); the real two-PC sessions (5d).
-  - [ ] 5d – two-PC test by the user: LAN, then Tailscale (this PC's Tailscale is not connected: 169.254.x only).
+  - [ ] 5d – two-PC test by the user: LAN, then Tailscale. **Deferred by the user (2026-12-11)**: Phase 4 starts first. Tailscale is now connected on this PC (100.x.y.z, host); the friend joins via a shared machine (admin console > Machines > ⋯ > Share).
+
+### Phase 4 progress (resume here)
+Goal: a visible puppet for the other player on each PC, moving smoothly in the CitC hub.
+- [x] Step 1 – calling UnrealScript from our code: `game/call.{h,cpp}`. `Describe("Pkg.Class.Func")` reflects the UFunction's children (params + offsets); `Params` sets/gets them by name; `Invoke` runs the ORIGINAL ProcessEvent on the game thread only, after `IsValid` checks; FString/TArray params are refused. Verified 2026-12-11 at the menu: `PC.IsLocalPlayerController()` = 1, `PC.IsBasedOn(PC)` = 1, `IsBasedOn(None)` = 0.
+  - **Numbered natives (`native(N)`, e.g. `Core.Object.Abs`) cannot be called this way**: their script stub does not load parameters, so the native sees zeros (Abs(-2.5) returned 0). Unnumbered natives and script functions work. Call numbered ones through GNatives later if ever needed.
+  - Infinite's `Actor.Spawn` (reflected): `SpawnClass@0, SpawnOwner@4, SpawnTag@8 (FName), SpawnLocation@0x10, SpawnRotation@0x1C, ActorTemplate@0x28, bNoCollisionFail@0x2C, FloatingSectionIndex@0x30 (Irrational addition), ReturnValue@0x34`.
+  - Observation: the drain point measured 364 depth-0 PlayerInput calls/s once at the menu (60/s before). The menu probably runs uncapped; re-check the rate in game before relying on "once per frame" for puppet updates.
+- [ ] Step 2 – spawn a test actor next to the player in the CitC hub; destroy it on disconnect / map change (pointers re-validated every frame).
+- [ ] Step 3 – puppet representation: which class/mesh (Booker is first-person only; an NPC body? XHuman? SkeletalMeshActor with a copied mesh?). Needs recon in the CitC hub.
+- [ ] Step 4 – drive it from net state: snapshot interpolation (~100 ms buffer), FloatingSectionIndex/base, both directions; test with fakepeer walking circles.
 
 ## 2. Old vs. Legacy target
 

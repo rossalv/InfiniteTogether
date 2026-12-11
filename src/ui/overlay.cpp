@@ -11,6 +11,7 @@
 #include "core/log.h"
 #include "core/paths.h"
 #include "core/version.h"
+#include "game/call.h"
 #include "game/game_thread.h"
 #include "game/player.h"
 #include "net/net.h"
@@ -109,6 +110,33 @@ void DrawPlayerTab() {
       game::gt::Post([] {
         LOG_INFO("Game-thread task ran: on game thread=%d, thread %lu",
                  game::gt::IsGameThread() ? 1 : 0, GetCurrentThreadId());
+      });
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Test script call") && s.pc) {
+      // Read-only queries on the controller via unnumbered natives (the kind Actor.Spawn is).
+      // Numbered natives such as Core.Object.Abs (native(186)) are NOT callable this way:
+      // their script stub does not load parameters, so they see zeros. Also logs the
+      // reflected signature of Actor.Spawn (Phase 4 step 2).
+      const uintptr_t pc = s.pc;
+      game::gt::Post([pc] {
+        namespace call = game::call;
+        call::Describe("Engine.Actor.Spawn");
+        uint32_t r1 = 7, r2 = 7, r3 = 7;
+        bool ok1 = false, ok2 = false, ok3 = false;
+        if (const call::Function* f = call::Describe("Engine.PlayerController.IsLocalPlayerController")) {
+          call::Params p(*f);
+          ok1 = call::Invoke(pc, p) && p.Get("ReturnValue", r1);
+        }
+        if (const call::Function* f = call::Describe("Engine.Actor.IsBasedOn")) {
+          call::Params p(*f);
+          ok2 = p.Set("TestActor", pc) && call::Invoke(pc, p) && p.Get("ReturnValue", r2);
+          call::Params q(*f);  // TestActor = None
+          ok3 = call::Invoke(pc, q) && q.Get("ReturnValue", r3);
+        }
+        LOG_INFO("Script calls on the controller: IsLocalPlayerController ok=%d ret=%u (expect 1), "
+                 "IsBasedOn(self) ok=%d ret=%u (expect 1), IsBasedOn(None) ok=%d ret=%u (expect 0)",
+                 ok1, r1 & 1, ok2, r2 & 1, ok3, r3 & 1);
       });
     }
   }

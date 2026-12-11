@@ -20,6 +20,10 @@ void Post(std::function<void()> task);
 
 bool IsGameThread();
 
+// Calls the ORIGINAL UObject::ProcessEvent (no detour bookkeeping). Game thread only, from a
+// Post() task; callers validate obj/function first (see game/call.h). False if not installed.
+bool CallProcessEvent(uintptr_t obj, uintptr_t function, void* parms);
+
 struct Stats {
   bool installed = false;
   std::string status;           // human-readable state / failure reason

@@ -130,6 +130,18 @@ void __fastcall ProcessEventDetour(void* self, void* /*edx*/, void* function, vo
   }
 }
 
+}  // namespace
+
+bool CallProcessEvent(uintptr_t obj, uintptr_t function, void* parms) {
+  if (!g_original || !IsGameThread()) return false;
+  ++t_depth;  // never let a nested outermost call drain the queue from inside a task
+  g_original(reinterpret_cast<void*>(obj), reinterpret_cast<void*>(function), parms, nullptr);
+  --t_depth;
+  return true;
+}
+
+namespace {
+
 // ---- resolution --------------------------------------------------------------------------
 
 constexpr int kMaxSlots = 160;

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -10,6 +11,7 @@ struct PlayerSnapshot {
   bool ue_ready = false;
   bool has_pc = false;
   bool has_pawn = false;
+  uintptr_t pc = 0, pawn = 0;  // raw pointers: re-validate (objects::IsValid) before use
   std::string map;
   std::string pc_name;
   std::string pawn_name;
