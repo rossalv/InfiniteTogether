@@ -58,6 +58,13 @@ Static imports that load from the game folder and are not KnownDLLs:
 
 ---
 
+### Phase 1 runtime results (2026-12-11, user-tested in main menu)
+- ✔ The proxy loads, the hash check passes, the D3D11 Present/ResizeBuffers hooks work, and the F8 overlay works. No warnings or errors.
+- **The renderer is D3D11** (d3d9.dll is loaded too, but unused for presenting). The backbuffer is 1920x1080, format 28 (`R8G8B8A8_UNORM`), windowed, 1 buffer.
+- **ASLR confirmed:** the exe was loaded at `0x00030000`, not its preferred `0x400000`.
+- **Threads:** the init thread, the game thread (calls `DirectInput8Create` with version 0x800), and the render thread (calls Present) are all different. UObject work must be marshalled to the game thread.
+- The game uses DirectInput8, so the wrapper planned in open question 5 is viable for blocking input while the overlay is open.
+
 ## 2. Old vs. Legacy target
 
 **Recommendation: target Legacy Edition (build 26635214), and freeze a copy of it for development.**
@@ -112,7 +119,7 @@ BioShockInfinite.exe (host)                 BioShockInfinite.exe (client)
 | Phase | Goal | Done when |
 |---|---|---|
 | 0 | Recon, plan, conventions | This file + CLAUDE.md ✔ |
-| 1 | dinput8 proxy, MinHook, D3D11 Present hook, ImGui overlay (F8), hash check, log console | Overlay visible in game, log file next to DLL, install/uninstall scripts |
+| 1 | dinput8 proxy, MinHook, D3D11 Present hook, ImGui overlay (F8), hash check, log console | ✔ Done 2026-12-11 |
 | 2 | GNames/GObjects pattern scans, object dump to text, local pawn: position, rotation, health, map | Live values in overlay match gameplay |
 | 3 | Two game instances exchange player transforms via ENet (no visual puppet yet) | Each overlay shows the other player's live position |
 | 4 | Spawn a visible puppet pawn for P2 on the host, and the host Booker on the client | Puppets move smoothly in CitC hub |
