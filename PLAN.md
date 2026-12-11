@@ -74,6 +74,14 @@ Static imports that load from the game folder and are not KnownDLLs:
 - External read-only inspection with `tools/recon/live.py` (ReadProcessMemory) is crash-proof and avoids game restarts. Use it for future RE.
 - Not yet verified: a health change under damage (needs combat), and controller view pitch.
 
+### Phase 3 progress (resume here)
+- [x] Step 1 – game-thread hook: `src/game/game_thread.cpp` hooks `UObject::ProcessEvent`, found by behaviour (no RTTI): the UObject vtable slot that calls the stack probe, ends with `ret 0Ch` and is overridden by an AActor function that calls it. CL 29795: slot 31, RVA 0x27A920 (`tools/recon/find_processevent.py`). `gt::Post()` runs tasks on the game thread after the outermost ProcessEvent returns.
+- [x] Step 2 – ultracode review (3 reviewers + 1 skeptic): 5 findings confirmed and fixed. The game thread is now the owner of the game window, not "first caller". Tasks drain once per frame after the outermost `PlayerInput`/`PlayerTick` (measured at runtime, 60/s at 60 fps), not at any depth-0 call. The call counter is a single-writer 32-bit counter. A failure while Engine.u is still loading is retried. The queue is capped at 1024. The derivation is in signatures.md. Verified live in the menu and after loading Clash in the Clouds: tasks run on the game thread, 0 calls from other threads.
+  - Lesson: the log may lag a little behind; don't diagnose a "hang" from the log alone (the process can be checked with `tools/recon/live.py`).
+- [ ] Step 3 – `src/net`: ENet (FetchContent, pinned tag) on its own thread; protocol with a hello (mod version + exe hash) and a 20 Hz state packet (location, rotation, floating section/base, map, health); queues to and from the game thread.
+- [ ] Step 4 – overlay Net tab (Host / Join IP:port, state, ping, the remote player's live data) + `tools/fakepeer` (a stand-alone fake player that walks in a circle) to test with one game.
+- [ ] Step 5 – package for the second PC; final test with two games (LAN first).
+
 ## 2. Old vs. Legacy target
 
 **Recommendation: target Legacy Edition (build 26635214), and freeze a copy of it for development.**

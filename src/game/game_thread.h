@@ -11,8 +11,11 @@ namespace it::game::gt {
 // leaves the feature disabled). Call from the sampler thread.
 bool Install();
 
-// Queues `task` to run on the game thread, right after the next outermost ProcessEvent call
-// returns. Tasks run in order; a task must be short and must not block.
+// Queues `task` to run on the game thread, once per frame, right after the per-frame drain
+// event (PlayerInput or PlayerTick, measured at runtime) returns at the outermost level. Tasks
+// run in order and must be short and non-blocking. They do NOT run during loading screens
+// (no per-frame events then). Pointers captured earlier may be stale: re-validate them inside
+// the task. The queue is capped (1024); excess tasks are dropped and logged.
 void Post(std::function<void()> task);
 
 bool IsGameThread();

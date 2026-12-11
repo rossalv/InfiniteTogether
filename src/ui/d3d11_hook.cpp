@@ -1,6 +1,8 @@
 #include "ui/d3d11_hook.h"
 
 #include <windows.h>
+
+#include <atomic>
 #include <d3d11.h>
 #include <dxgi.h>
 
@@ -34,6 +36,7 @@ ID3D11Device* g_device = nullptr;
 ID3D11DeviceContext* g_context = nullptr;
 ID3D11RenderTargetView* g_rtv = nullptr;
 HWND g_hwnd = nullptr;
+std::atomic<HWND> g_public_hwnd{nullptr};  // published copy of g_hwnd for other threads
 WNDPROC g_orig_wndproc = nullptr;
 bool g_ready = false;
 bool g_init_failed = false;
@@ -84,6 +87,7 @@ bool InitImGui(IDXGISwapChain* sc) {
   DXGI_SWAP_CHAIN_DESC desc{};
   sc->GetDesc(&desc);
   g_hwnd = desc.OutputWindow;
+  g_public_hwnd.store(g_hwnd, std::memory_order_release);
   g_swapchain = sc;
 
   ImGui::CreateContext();
@@ -230,5 +234,7 @@ bool Install() {
                                  reinterpret_cast<void**>(&g_present), "IDXGISwapChain::Present");
   return hooked;
 }
+
+HWND GameWindow() { return g_public_hwnd.load(std::memory_order_acquire); }
 
 }  // namespace it::ui::d3d11

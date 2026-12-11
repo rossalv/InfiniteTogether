@@ -15,7 +15,10 @@
 #include "core/log.h"
 #include "core/pattern.h"
 #include "core/safe_read.h"
+#include "ue/layout.h"
+#include "ue/names.h"
 #include "ue/objects.h"
+#include "ui/d3d11_hook.h"
 
 namespace it::game::gt {
 namespace {
@@ -27,27 +30,48 @@ namespace obj = ue::objects;
 using ProcessEventFn = void(__thiscall*)(void* self, void* function, void* parms, void* result);
 ProcessEventFn g_original = nullptr;
 
-std::atomic<uint32_t> g_game_tid{0};  // first thread that called ProcessEvent
-std::atomic<uint64_t> g_calls{0};
-std::atomic<uint64_t> g_foreign{0};
-std::atomic<uint64_t> g_tasks_run{0};
-std::atomic<bool> g_pending{false};  // fast check so the hot path never takes the lock
+// The game thread = the thread that owns the game window (UE3 runs its loop on the thread
+// that created the viewport window). Set by Tick() from the D3D11 hook's HWND, never from
+// "whoever calls first" (review finding #0). 0 = not known yet: the detour only passes through.
+std::atomic<uint32_t> g_game_tid{0};
 
+// Counted only on the game thread, so relaxed load+store (no lock prefix) is enough (#2).
+std::atomic<uint32_t> g_calls{0};
+std::atomic<uint32_t> g_foreign{0};  // calls on other threads while g_game_tid is known
+std::atomic<uint64_t> g_tasks_run{0};
+
+// Queue. Drained once per frame at the drain point below, never at arbitrary depth-0 calls (#1).
+constexpr size_t kMaxQueue = 1024;
+std::atomic<bool> g_pending{false};  // fast check so the hot path never takes the lock
 std::mutex g_queue_mutex;
 std::vector<std::function<void()>> g_queue;
+std::atomic<uint32_t> g_dropped{0};
 
-// First distinct UFunctions seen, logged once by Tick() as a sanity check that the hooked
-// function really is ProcessEvent. Written only by the game thread while g_seen_n < kSeen.
+// Drain point: a per-frame script event, called natively (depth 0) once per frame on the game
+// thread. Candidates are matched by FName (subclass overrides are distinct UFunctions with the
+// same name); Tick() measures each one's depth-0 rate and picks the first that looks per-frame.
+constexpr const char* kDrainCandidates[] = {"PlayerInput", "PlayerTick"};
+constexpr int kCand = 2;
+int g_name_off = -1;                       // UObject::Name offset (calibrated layout)
+int g_cand_name[kCand] = {-1, -1};         // FName index of each candidate (set before hooking)
+std::atomic<uint32_t> g_cand_calls[kCand];  // depth-0 calls, written by the game thread only
+std::atomic<int> g_drain_name{-1};          // chosen candidate's FName index, -1 = none yet
+
+// First distinct UFunctions seen on the game thread, logged once as a sanity check.
 constexpr int kSeen = 24;
 std::atomic<uintptr_t> g_seen[kSeen];
 std::atomic<int> g_seen_n{0};
 
-thread_local int t_depth = 0;  // ProcessEvent nesting on this thread
+thread_local int t_depth = 0;  // ProcessEvent nesting on this thread (game thread only)
 
 std::mutex g_stats_mutex;  // guards the non-atomic Stats fields
 Stats g_stats;
 
-// ---- the detour (hot path: called thousands of times per frame) -------------------------
+inline void Bump(std::atomic<uint32_t>& c) {  // single-writer increment, no lock prefix
+  c.store(c.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+
+// ---- the detour (hot path: thousands of calls per frame) ---------------------------------
 
 void RecordSeen(uintptr_t fn) {
   const int n = g_seen_n.load(std::memory_order_relaxed);
@@ -78,28 +102,29 @@ void Drain() {
 // __fastcall with a dummy EDX parameter has the same ABI as __thiscall.
 void __fastcall ProcessEventDetour(void* self, void* /*edx*/, void* function, void* parms,
                                    void* result) {
-  g_calls.fetch_add(1, std::memory_order_relaxed);
-  const uint32_t tid = GetCurrentThreadId();
-  uint32_t game = g_game_tid.load(std::memory_order_relaxed);
-  if (!game) {
-    g_game_tid.compare_exchange_strong(game, tid);
-    game = g_game_tid.load(std::memory_order_relaxed);
-  }
-  if (tid != game) {
-    g_foreign.fetch_add(1, std::memory_order_relaxed);
+  const uint32_t game = g_game_tid.load(std::memory_order_relaxed);
+  if (!game || GetCurrentThreadId() != game) {
+    if (game) Bump(g_foreign);  // racy across threads, diagnostic only
     g_original(self, function, parms, result);
     return;
   }
 
+  Bump(g_calls);
   RecordSeen(reinterpret_cast<uintptr_t>(function));
   ++t_depth;
   g_original(self, function, parms, result);
   --t_depth;
-  // Run queued work only at the outermost level, so tasks never interleave with a
-  // half-finished script call on this thread. Drain() posts can re-enter ProcessEvent;
-  // the depth counter keeps them from draining recursively.
-  if (t_depth == 0 && g_pending.load(std::memory_order_acquire)) {
-    ++t_depth;
+  if (t_depth != 0) return;
+
+  // Outermost call on the game thread. Read the UFunction's FName: `function` is a live
+  // UFunction the engine itself dereferenced at the start of ProcessEvent (FunctionFlags test),
+  // and nothing frees UObjects during the call, so this plain read cannot fault.
+  const int name = *reinterpret_cast<const int*>(static_cast<const char*>(function) + g_name_off);
+  for (int i = 0; i < kCand; ++i)
+    if (name == g_cand_name[i]) Bump(g_cand_calls[i]);
+  if (name == g_drain_name.load(std::memory_order_relaxed) &&
+      g_pending.load(std::memory_order_acquire)) {
+    ++t_depth;  // tasks that call ProcessEvent must not drain recursively
     Drain();
     --t_depth;
   }
@@ -168,14 +193,17 @@ void SetStatus(const char* fmt, ...) {
   g_stats.status = buf;
 }
 
+enum class Res { kOk, kRetry, kFatal };
+
 // Derivation (tools/recon/find_processevent.py, docs/signatures.md): no RTTI in this exe, so
 // ProcessEvent is identified by behaviour. It is the UObject vtable slot whose function
 //   (a) calls the MSVC stack probe (_alloca_probe: FFrame locals are sized at runtime),
 //   (b) returns with `ret 0Ch` (thiscall, 3 stack args: Function, Parms, Result),
 //   (c) is overridden in the AActor vtable by a function that calls the UObject one
 //       (UE3 AActor::ProcessEvent filters events, then calls Super).
-// Verified on CL 29795: exactly one match, slot 31 (+0x7C), RVA 0x27A920.
-uintptr_t Resolve(int& slot_out) {
+// Verified on exe SHA-256 BFE69D10...88CA876C4 (CL 29795): exactly one match, slot 31 (+0x7C),
+// RVA 0x27A920; the probe is unique at RVA 0xD90250.
+Res Resolve(uintptr_t& fn_out, int& slot_out) {
   HMODULE exe = GetModuleHandleW(nullptr);
   const auto sec = core::pattern::Section(exe, ".text");
   const Text text{sec.start, sec.size};
@@ -184,18 +212,18 @@ uintptr_t Resolve(int& slot_out) {
       exe, "51 8D 4C 24 04 2B C8 1B C0 F7 D0 23 C8 8B C4 25 00 F0 FF FF", ".text", 4);
   if (probes.size() != 1) {
     SetStatus("stack probe: %zu matches (need 1)", probes.size());
-    return 0;
+    return Res::kFatal;
   }
   const uintptr_t probe = probes[0];
 
+  // Engine.u may still be loading when ue::Ready() first turns true: retryable (#3).
   std::vector<uintptr_t> vobj, vact;
   if (!ReadVtable(obj::FindByPath("Core.Default__Object"), text, vobj) ||
       !ReadVtable(obj::FindByPath("Engine.Default__Actor"), text, vact)) {
-    SetStatus("Default__Object / Default__Actor vtable not readable");
-    return 0;
+    SetStatus("waiting for Default__Object / Default__Actor");
+    return Res::kRetry;
   }
 
-  uintptr_t found = 0;
   int matches = 0;
   for (size_t i = 0; i < vobj.size() && i < vact.size(); ++i) {
     const uintptr_t fo = vobj[i], fa = vact[i];
@@ -205,14 +233,44 @@ uintptr_t Resolve(int& slot_out) {
       continue;
     if (!Calls(text, fa).count(fo)) continue;
     ++matches;
-    found = fo;
+    fn_out = fo;
     slot_out = static_cast<int>(i);
   }
   if (matches != 1) {
     SetStatus("ProcessEvent: %d candidates (need exactly 1)", matches);
-    return 0;
+    return Res::kFatal;
   }
-  return found;
+  return Res::kOk;
+}
+
+int FindNameIndex(const char* s) {
+  const int n = ue::names::Count();
+  for (int i = 0; i < n; ++i)
+    if (ue::names::Get(i) == s) return i;
+  return -1;
+}
+
+void ArmGameThread() {
+  if (g_game_tid.load(std::memory_order_relaxed)) return;
+  HWND hwnd = ui::d3d11::GameWindow();
+  if (!hwnd) return;
+  const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
+  if (!tid) return;
+  g_game_tid.store(tid, std::memory_order_relaxed);
+  LOG_INFO("Game thread = owner of HWND %p: thread %lu", static_cast<void*>(hwnd), tid);
+}
+
+void PickDrainPoint(const uint32_t (&rate)[kCand]) {
+  if (g_drain_name.load(std::memory_order_relaxed) >= 0) return;
+  for (int i = 0; i < kCand; ++i) {
+    // Per-frame: at least ~15 fps, at most a few calls per frame at high frame rates.
+    if (g_cand_name[i] >= 0 && rate[i] >= 15 && rate[i] <= 500) {
+      g_drain_name.store(g_cand_name[i], std::memory_order_relaxed);
+      LOG_INFO("Game-thread drain point: %s (%u depth-0 calls/s)", kDrainCandidates[i], rate[i]);
+      SetStatus("active (drains on %s)", kDrainCandidates[i]);
+      return;
+    }
+  }
 }
 
 }  // namespace
@@ -222,23 +280,44 @@ bool Install() {
     std::lock_guard lock(g_stats_mutex);
     if (g_stats.installed) return true;
   }
-  static bool attempted = false;  // only the sampler thread calls Install()
-  if (attempted) return false;
-  attempted = true;
+  // Only the sampler thread calls Install(): plain statics are fine.
+  static bool fatal = false;
+  static int tries = 0;
+  static ULONGLONG next_try = 0;
+  if (fatal || GetTickCount64() < next_try) return false;
+  next_try = GetTickCount64() + 2000;
 
+  uintptr_t pe = 0;
   int slot = -1;
-  const uintptr_t pe = Resolve(slot);
-  if (!pe) {
-    LOG_ERROR("Game-thread hook disabled: %s", GetStats().status.c_str());
-    return false;
+  switch (Resolve(pe, slot)) {
+    case Res::kOk:
+      break;
+    case Res::kRetry:
+      if (++tries < 30) return false;
+      SetStatus("Default__Actor not found after %d tries", tries);
+      [[fallthrough]];
+    case Res::kFatal:
+      fatal = true;
+      LOG_ERROR("Game-thread hook disabled: %s", GetStats().status.c_str());
+      return false;
   }
   const auto rva = static_cast<unsigned>(pe - reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
   LOG_INFO("ProcessEvent: UObject vtable slot %d (+0x%X) @%p (RVA 0x%X)", slot, slot * 4,
            reinterpret_cast<void*>(pe), rva);
 
+  // Everything the detour reads must be set before the hook goes live.
+  g_name_off = ue::L().obj_name;
+  for (int i = 0; i < kCand; ++i) g_cand_name[i] = FindNameIndex(kDrainCandidates[i]);
+  if (g_name_off < 0) {
+    fatal = true;
+    SetStatus("UObject::Name offset unknown");
+    return false;
+  }
+
   if (!core::hooks::Init() ||
       !core::hooks::Install(reinterpret_cast<void*>(pe), reinterpret_cast<void*>(&ProcessEventDetour),
                             reinterpret_cast<void**>(&g_original), "UObject::ProcessEvent")) {
+    fatal = true;
     SetStatus("MinHook failed (see log)");
     return false;
   }
@@ -246,13 +325,17 @@ bool Install() {
   g_stats.installed = true;
   g_stats.vtable_slot = slot;
   g_stats.process_event = pe;
-  g_stats.status = "active";
+  g_stats.status = "active (waiting for a per-frame drain point)";
   return true;
 }
 
 void Post(std::function<void()> task) {
   {
     std::lock_guard lock(g_queue_mutex);
+    if (g_queue.size() >= kMaxQueue) {
+      g_dropped.fetch_add(1, std::memory_order_relaxed);
+      return;  // hook inactive or no drain point yet: never grow without bound
+    }
     g_queue.push_back(std::move(task));
   }
   g_pending.store(true, std::memory_order_release);
@@ -274,17 +357,35 @@ Stats GetStats() {
 
 void Tick() {
   static ULONGLONG last_ms = 0;
-  static uint64_t last_calls = 0;
+  static uint32_t last_calls = 0, last_cand[kCand] = {};
   static bool logged_seen = false;
+  static uint32_t last_dropped = 0;
+
+  ArmGameThread();
 
   const ULONGLONG now = GetTickCount64();
   if (now - last_ms >= 1000) {
-    const uint64_t c = g_calls.load(std::memory_order_relaxed);
-    const auto rate = last_ms ? static_cast<uint32_t>((c - last_calls) * 1000 / (now - last_ms)) : 0;
-    last_ms = now;
+    const auto dt = static_cast<uint32_t>(now - last_ms);
+    const uint32_t c = g_calls.load(std::memory_order_relaxed);
+    uint32_t rate[kCand] = {};
+    for (int i = 0; i < kCand; ++i) {
+      const uint32_t v = g_cand_calls[i].load(std::memory_order_relaxed);
+      rate[i] = last_ms ? (v - last_cand[i]) * 1000 / dt : 0;  // uint32 wrap-safe
+      last_cand[i] = v;
+    }
+    const uint32_t per_sec = last_ms ? (c - last_calls) * 1000 / dt : 0;
     last_calls = c;
+    const bool first = last_ms == 0;
+    last_ms = now;
+    if (!first && GetStats().installed) PickDrainPoint(rate);
     std::lock_guard lock(g_stats_mutex);
-    g_stats.calls_per_sec = rate;
+    g_stats.calls_per_sec = per_sec;
+  }
+
+  const uint32_t dropped = g_dropped.load(std::memory_order_relaxed);
+  if (dropped != last_dropped) {
+    LOG_WARN("Game-thread queue full: %u task(s) dropped so far", dropped);
+    last_dropped = dropped;
   }
 
   if (!logged_seen && g_seen_n.load(std::memory_order_acquire) >= kSeen) {

@@ -19,5 +19,17 @@ A signature is accepted when **every** match decodes the same absolute operand, 
 
 The DLL logs the raw xref sites of both globals on every start (`xref GNames …` lines), so new signatures can be derived quickly after a patch.
 
+## UObject::ProcessEvent (behavioural, no byte signature)
+No RTTI in this exe, so `game/game_thread.cpp` identifies ProcessEvent by behaviour at runtime (recon script: `tools/recon/find_processevent.py`, game must be running):
+
+| Step | Test | Result on CL 29795 |
+|---|---|---|
+| 1 | MSVC `_alloca_probe` = `51 8D 4C 24 04 2B C8 1B C0 F7 D0 23 C8 8B C4 25 00 F0 FF FF` (must be unique) | 1 match, RVA 0xD90250 |
+| 2 | UObject vtable (`Core.Default__Object`) slots whose function calls the probe | |
+| 3 | ...and ends with `C2 0C 00` (`ret 0Ch`: thiscall, Function/Parms/Result) | |
+| 4 | ...and the `Engine.Default__Actor` vtable overrides that slot with a function that calls it (AActor::ProcessEvent → Super) | exactly 1: slot 31 (+0x7C), RVA 0x27A920, body 0x2BE bytes |
+
+Verified live 2026-12-11: the first functions seen are script events (`XPlayerInput.PlayerInput`, `PlayerController.IsLookInputIgnored`, `GameInfo.Timer`…). The game thread is the owner of the swapchain's window. Queued tasks drain once per frame after the outermost `PlayerInput` or `PlayerTick` event; the mod picks whichever is measured at 15–500 depth-0 calls/s.
+
 ## Non-signature hooks
 - `IDXGISwapChain::Present` / `ResizeBuffers`: vtable slots 8 / 13 read from a throwaway D3D11 swapchain. These live in dxgi.dll, not the game exe.
