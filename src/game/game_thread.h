@@ -1,0 +1,35 @@
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <string>
+
+// Game-thread access via a hook on UObject::ProcessEvent (Phase 3).
+// Everything that CALLS game code or WRITES UObject memory must run through Post().
+namespace it::game::gt {
+
+// Resolves ProcessEvent and hooks it. Needs ue::Ready(). Idempotent; fails soft (logs and
+// leaves the feature disabled). Call from the sampler thread.
+bool Install();
+
+// Queues `task` to run on the game thread, right after the next outermost ProcessEvent call
+// returns. Tasks run in order; a task must be short and must not block.
+void Post(std::function<void()> task);
+
+bool IsGameThread();
+
+struct Stats {
+  bool installed = false;
+  std::string status;           // human-readable state / failure reason
+  int vtable_slot = -1;         // ProcessEvent slot in the UObject vtable
+  uintptr_t process_event = 0;  // absolute address
+  uint32_t game_thread_id = 0;
+  uint32_t calls_per_sec = 0;
+  uint64_t foreign_calls = 0;   // ProcessEvent calls seen on other threads (expected 0)
+  uint64_t tasks_run = 0;
+};
+Stats GetStats();
+
+// Called periodically by the sampler thread: updates calls/s and logs one-time diagnostics.
+void Tick();
+
+}  // namespace it::game::gt

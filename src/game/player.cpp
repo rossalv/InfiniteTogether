@@ -1,5 +1,7 @@
 #include "game/player.h"
 
+#include "game/game_thread.h"
+
 #include <windows.h>
 
 #include <atomic>
@@ -199,6 +201,8 @@ DWORD WINAPI SamplerThread(LPVOID) {
         next_init = now + 3000;
       }
     } else {
+      gt::Install();  // once; fails soft
+      gt::Tick();
       HandleDump(last_dump);
       Sample(s);
     }

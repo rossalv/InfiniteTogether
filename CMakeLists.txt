@@ -71,7 +71,8 @@ add_library(infinitetogether SHARED
   src/ue/objects.cpp
   src/ue/reflection.cpp
   src/ue/ue.cpp
-  src/game/player.cpp)
+  src/game/player.cpp
+    src/game/game_thread.cpp)
 
 set_target_properties(infinitetogether PROPERTIES OUTPUT_NAME dinput8)
 target_include_directories(infinitetogether PRIVATE src)

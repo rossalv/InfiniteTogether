@@ -1,9 +1,11 @@
 #include "ui/overlay.h"
 
 #include <imgui.h>
+#include <windows.h>
 
 #include "core/log.h"
 #include "core/version.h"
+#include "game/game_thread.h"
 #include "game/player.h"
 
 namespace it::ui {
@@ -83,6 +85,24 @@ void DrawPlayerTab() {
         ImGui::TextUnformatted(value.c_str());
       }
       ImGui::EndTable();
+    }
+  }
+
+  ImGui::Separator();
+  const game::gt::Stats g = game::gt::GetStats();
+  ImGui::TextColored(g.installed ? ImVec4{0.4f, 1.f, 0.4f, 1.f} : ImVec4{1.f, 0.8f, 0.3f, 1.f},
+                     "Game-thread hook: %s", g.status.empty() ? "waiting for UE" : g.status.c_str());
+  if (g.installed) {
+    ImGui::Text("ProcessEvent: slot %d @%p  thread %u  %u calls/s  tasks %llu  foreign %llu",
+                g.vtable_slot, reinterpret_cast<void*>(g.process_event), g.game_thread_id,
+                g.calls_per_sec, static_cast<unsigned long long>(g.tasks_run),
+                static_cast<unsigned long long>(g.foreign_calls));
+    if (ImGui::Button("Test game-thread task")) {
+      // Read-only: proves queued work runs on the game thread.
+      game::gt::Post([] {
+        LOG_INFO("Game-thread task ran: on game thread=%d, thread %lu",
+                 game::gt::IsGameThread() ? 1 : 0, GetCurrentThreadId());
+      });
     }
   }
 
