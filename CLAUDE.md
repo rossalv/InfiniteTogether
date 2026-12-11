@@ -39,7 +39,9 @@ docs         RE notes: signatures.md (every signature + derivation), offsets.md
 ## Code style
 - `namespace it::<module>`. Files `snake_case.cpp/.h`, types `PascalCase`, functions `PascalCase`, locals `snake_case`, constants `kPascalCase`.
 - **Calling** game code or **writing** UObject memory happens only on the **game thread** (via a game-thread hook such as ProcessEvent, from Phase 3).
-- **Read-only** sampling from other threads (the `game/player.cpp` sampler) is allowed, but only through SEH-guarded reads (`ue/mem.h`, `core/safe_read.h`) and only after `objects::IsValid()` checks.
+- **Read-only** sampling from other threads (the `game/player.cpp` sampler) is allowed, but only through guarded reads (`ue/mem.h`, `core/safe_read.h`) and only after `objects::IsValid()` checks.
+- **Never let a read fault.** The game's own first-chance exception handler turns any access violation into "Fatal error!", even inside `__try`, so SEH alone is not enough. `core::SafeCopy` checks pages with VirtualQuery first and keeps `__try` as a second layer. Never dereference game pointers directly.
+- For RE work, prefer the external, crash-proof inspector `tools/recon/live.py` (ReadProcessMemory) over rebuild-and-restart loops.
 - Network I/O runs on its own thread, and the threads talk through queues.
 - Fail soft: if a signature or hook fails, log it, show it in the overlay, and disable the dependent feature. Never crash the game.
 - Read raw game memory defensively (`IsBadReadPtr` is banned; use SEH-wrapped readers in `core/safe_read.h`).
@@ -48,3 +50,4 @@ docs         RE notes: signatures.md (every signature + derivation), offsets.md
 - Phases are in PLAN.md. Finish and report a phase before starting the next one, and update PLAN.md's findings and open questions as facts are verified.
 - Manual steps for the user (Cheat Engine, in-game checks) are written as exact numbered steps, and then you wait for the result.
 - The user has approved Claude launching the game for test runs (2026-12-11). Still close only game instances Claude started.
+- Test-driving tips: hold F8 for about 0.3 s, because the overlay polls the key once per frame and instant taps are missed. Click into the game window first so it has keyboard focus. Dismiss 2K/promo pop-ups with Esc ("Maybe Later"); never opt in.
