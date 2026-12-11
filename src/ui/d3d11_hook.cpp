@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <mutex>
 #include <d3d11.h>
 #include <dxgi.h>
 
@@ -38,13 +39,26 @@ ID3D11RenderTargetView* g_rtv = nullptr;
 HWND g_hwnd = nullptr;
 std::atomic<HWND> g_public_hwnd{nullptr};  // published copy of g_hwnd for other threads
 WNDPROC g_orig_wndproc = nullptr;
-bool g_ready = false;
+std::atomic<bool> g_ready{false};  // read by the game thread in HkWndProc
 bool g_init_failed = false;
+// The ImGui context is touched by two threads: the game thread (the window's owner) feeds it
+// input in HkWndProc, and the render thread builds the frame in RenderOverlay. ImGui is not
+// thread-safe (io.Add*Event push into a vector that NewFrame consumes), so both hold this.
+// Input handling stays on the window's thread because the Win32 backend uses per-thread state
+// (GetKeyState, SetCapture, TrackMouseEvent). Never wait on the game thread while holding it.
+// RECURSIVE on purpose: the backend's ReleaseCapture()/SetCapture() make Windows send
+// WM_CAPTURECHANGED straight back into HkWndProc on the same thread while the lock is held.
+// A plain std::mutex aborts the process there (verified 2026-12-11: clicking the overlay
+// crashed the game with 0xC0000409 in Steam's crashhandler.dll).
+std::recursive_mutex g_imgui_mu;
 bool g_f8_down = false;
 
 LRESULT CALLBACK HkWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   if (g_ready && IsVisible()) {
-    ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
+    {
+      std::lock_guard<std::recursive_mutex> lock(g_imgui_mu);
+      ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
+    }
     // While the overlay is open, keep mouse/keyboard away from the game where we can.
     // (DirectInput reads bypass this; see PLAN.md open question about input.)
     if ((msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) || (msg >= WM_KEYFIRST && msg <= WM_KEYLAST))
@@ -108,6 +122,7 @@ bool InitImGui(IDXGISwapChain* sc) {
 }
 
 void RenderOverlay() {
+  std::unique_lock<std::recursive_mutex> lock(g_imgui_mu);
   // Edge-detect F8 only while the game window has focus.
   const bool down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
   if (down && !g_f8_down && GetForegroundWindow() == g_hwnd) {
@@ -123,6 +138,7 @@ void RenderOverlay() {
   ImGui::NewFrame();
   Draw();
   ImGui::Render();
+  lock.unlock();  // the draw data is only read below; input events never touch it
 
   // UE3's RHI caches render-target state: restore what was bound so we don't desync it.
   ID3D11RenderTargetView* old_rtv = nullptr;
@@ -137,8 +153,9 @@ void RenderOverlay() {
 
 HRESULT STDMETHODCALLTYPE HkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
   if (!g_ready && !g_init_failed) {
-    g_ready = InitImGui(sc);
-    g_init_failed = !g_ready;
+    const bool ok = InitImGui(sc);
+    g_ready = ok;
+    g_init_failed = !ok;
   }
   if (g_ready && sc == g_swapchain) RenderOverlay();
   return g_present(sc, sync, flags);

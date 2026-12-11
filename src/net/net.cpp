@@ -2,8 +2,8 @@
 
 #include <enet/enet.h>
 #include <windows.h>
+#include <ws2tcpip.h>  // before iphlpapi.h: enables netioapi.h (GetBestRoute2)
 #include <iphlpapi.h>
-#include <ws2tcpip.h>
 
 #include <atomic>
 #include <cstdarg>
@@ -65,6 +65,7 @@ ENetPeer* t_peer = nullptr;  // the one remote player
 bool t_hosting = false;
 bool t_peer_ok = false;  // their Hello was valid
 bool t_rejected = false;  // we or they rejected: keep the Error phase after the disconnect
+std::string t_reject_reason;  // shown by a host that keeps listening after a rejection
 uint16_t t_port = 0;
 ULONGLONG t_next_send = 0, t_last_remote = 0;
 uint32_t t_seq = 0;
@@ -112,6 +113,7 @@ void CloseHost() {
 void DoHost(uint16_t port, const std::string& bind_ip) {
   CloseHost();
   t_rejected = false;
+  t_reject_reason.clear();
   ENetAddress addr{};
   addr.host = ENET_HOST_ANY;
   if (!bind_ip.empty() && enet_address_set_host_ip(&addr, bind_ip.c_str()) != 0) {
@@ -134,6 +136,10 @@ void DoHost(uint16_t port, const std::string& bind_ip) {
 void DoJoin(const std::string& host, uint16_t port) {
   CloseHost();
   t_rejected = false;
+  t_reject_reason.clear();
+  // A host name (e.g. Tailscale MagicDNS) can take seconds to resolve and blocks this thread:
+  // show it, so the overlay disables Host/Join meanwhile instead of looking stuck.
+  SetPhase(Phase::Connecting, "looking up " + host + "...");
   ENetAddress addr{};
   if (enet_address_set_host(&addr, host.c_str()) != 0) {
     SetPhase(Phase::Error, "bad address: " + host);
@@ -163,6 +169,7 @@ void Reject(const std::string& reason) {
   Send(proto::Encode(proto::Reject{reason}), proto::kChanReliable, true);
   enet_peer_disconnect_later(t_peer, 0);  // after the Reject is delivered
   t_rejected = true;
+  t_reject_reason = reason;
   SetPhase(Phase::Error, "rejected peer: " + reason);
 }
 
@@ -218,6 +225,7 @@ void OnReceive(ENetPeer* peer, const uint8_t* data, size_t size) {
       proto::Reject r;
       const std::string why = proto::Decode(data, size, r) ? r.reason : "(no reason)";
       t_rejected = true;
+      t_reject_reason = "they rejected us: " + why;
       SetPhase(Phase::Error, "the other player rejected us: " + why);
       return;
     }
@@ -246,9 +254,14 @@ void OnDisconnect(ENetPeer* peer) {
     g_status.ping_ms = 0;
   }
   if (t_hosting) {
-    // Keep listening: the other player may reconnect. Keep a rejection visible though.
-    if (!t_rejected)
-      SetPhase(Phase::Hosting, "player left; waiting on UDP port " + std::to_string(t_port));
+    // Keep listening: the other player may reconnect (an open socket is never "Error").
+    // A rejection stays visible in the detail text.
+    const std::string port = std::to_string(t_port);
+    if (t_rejected)
+      SetPhase(Phase::Hosting, "waiting on UDP port " + port +
+                                   " (last player rejected: " + t_reject_reason + ")");
+    else
+      SetPhase(Phase::Hosting, "player left; waiting on UDP port " + port);
     t_rejected = false;
   } else {
     if (!t_rejected) SetPhase(Phase::Error, "disconnected (host unreachable, closed or timed out)");
@@ -262,13 +275,19 @@ void ProcessCommands() {
     std::lock_guard lock(g_mutex);
     cmds.swap(g_commands);
   }
-  for (const auto& c : cmds) {
+  // Every command starts from scratch (CloseHost), so only the newest one matters: this also
+  // absorbs double clicks queued while the thread was busy (e.g. resolving a host name).
+  if (cmds.empty()) return;
+  if (cmds.size() > 1) Log(0, "Skipping %zu superseded command(s)", cmds.size() - 1);
+  {
+    const Command& c = cmds.back();
     switch (c.kind) {
       case Command::kHost: DoHost(c.port, c.host); break;
       case Command::kJoin: DoJoin(c.host, c.port); break;
       case Command::kDisconnect:
         CloseHost();
         t_rejected = false;
+        t_reject_reason.clear();
         SetPhase(Phase::Idle, "not connected");
         break;
     }
@@ -394,6 +413,37 @@ Status GetStatus() {
   return g_status;
 }
 
+namespace {
+std::string Utf8(const wchar_t* w) {
+  char buf[256] = {};
+  if (w) WideCharToMultiByte(CP_UTF8, 0, w, -1, buf, sizeof(buf) - 1, nullptr, nullptr);
+  return buf;
+}
+
+std::string Ipv4String(const in_addr& a) {
+  char ip[INET_ADDRSTRLEN] = {};
+  inet_ntop(AF_INET, &a, ip, sizeof(ip));
+  return ip;
+}
+
+// Which local address Windows would use as the source when talking to another machine on
+// the subnet of `addr` (host order), or 0 if that cannot be determined.
+uint32_t BestSourceForSubnet(uint32_t addr, uint8_t prefix) {
+  if (prefix == 0 || prefix >= 31) return 0;  // /31, /32 (e.g. Tailscale): no neighbours
+  const uint32_t mask = ~0u << (32 - prefix);
+  uint32_t probe = (addr & mask) + 1;
+  if (probe == addr) ++probe;
+  SOCKADDR_INET dst{};
+  dst.Ipv4.sin_family = AF_INET;
+  dst.Ipv4.sin_addr.s_addr = htonl(probe);
+  MIB_IPFORWARD_ROW2 route{};
+  SOCKADDR_INET src{};
+  if (GetBestRoute2(nullptr, 0, nullptr, &dst, 0, &route, &src) != NO_ERROR) return 0;
+  if (src.si_family != AF_INET) return 0;
+  return ntohl(src.Ipv4.sin_addr.s_addr);
+}
+}  // namespace
+
 std::vector<LocalAddr> LocalIPv4() {
   std::vector<LocalAddr> out;
   ULONG size = 16 * 1024;
@@ -409,15 +459,29 @@ std::vector<LocalAddr> LocalIPv4() {
   if (rc != NO_ERROR) return out;
   for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()); a; a = a->Next) {
     if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
-    char name[128] = {};
-    WideCharToMultiByte(CP_UTF8, 0, a->FriendlyName, -1, name, sizeof(name) - 1, nullptr, nullptr);
+    const std::string name = Utf8(a->FriendlyName);
+    // The description ("Tailscale Tunnel") survives the user renaming the connection.
+    const bool ts = name.find("Tailscale") != std::string::npos ||
+                    Utf8(a->Description).find("Tailscale") != std::string::npos;
     for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
       if (u->Address.lpSockaddr->sa_family != AF_INET) continue;
       const auto* sin = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
-      char ip[INET_ADDRSTRLEN] = {};
-      inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip));
       const uint32_t h = ntohl(sin->sin_addr.s_addr);
-      out.push_back({ip, name, (h & 0xFFC00000u) == 0x64400000u});  // 100.64.0.0/10
+      LocalAddr la;
+      la.ip = Ipv4String(sin->sin_addr);
+      la.adapter = name;
+      la.tailscale_adapter = ts;
+      la.cgnat = (h & 0xFFC00000u) == 0x64400000u;  // 100.64.0.0/10
+      la.link_local = (h & 0xFFFF0000u) == 0xA9FE0000u;  // 169.254.0.0/16
+      if (!la.link_local) {
+        const uint32_t best = BestSourceForSubnet(h, u->OnLinkPrefixLength);
+        if (best && best != h) {
+          in_addr b{};
+          b.s_addr = htonl(best);
+          la.reply_from = Ipv4String(b);
+        }
+      }
+      out.push_back(std::move(la));
     }
   }
   return out;

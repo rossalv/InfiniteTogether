@@ -2,15 +2,17 @@
   Removes InfiniteTogether and restores <GameDir>\Binaries\Win32 to its pre-install state.
 #>
 param(
-  [string]$GameDir = 'C:\Program Files (x86)\Steam\steamapps\common\BioShock Infinite',
+  [string]$GameDir = '',
   [switch]$KeepLog
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'common.ps1')
+$GameDir = Find-GameDir $GameDir
 
 $bin = Join-Path $GameDir 'Binaries\Win32'
 $manifestPath = Join-Path $bin 'InfiniteTogether.install.json'
 if (-not (Test-Path $manifestPath)) { throw "Not installed (no $manifestPath)" }
-if (Get-Process BioShockInfinite -ErrorAction SilentlyContinue) { throw 'Close the game first.' }
+Assert-GameClosed
 $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
 
 foreach ($f in $manifest.files) {
@@ -30,6 +32,12 @@ if ($manifest.chained) {
     Move-Item $chain (Join-Path $bin 'dinput8.dll')
     Write-Host 'Restored original dinput8.dll (from chain copy)'
   }
+}
+
+# The optional firewall rule (firewall.ps1) needs admin to remove; just point at it.
+if (Get-NetFirewallRule -DisplayName 'InfiniteTogether (BioShock Infinite co-op)' -ErrorAction SilentlyContinue) {
+  Write-Host "Note: the firewall rule added by Firewall.cmd is still there. Remove it with:"
+  Write-Host "  $(Join-Path $PSScriptRoot 'Firewall.cmd') -Remove"
 }
 
 Remove-Item $manifestPath

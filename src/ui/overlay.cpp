@@ -5,9 +5,11 @@
 
 #include <cstdio>
 #include <cmath>
+#include <string>
 #include <vector>
 
 #include "core/log.h"
+#include "core/paths.h"
 #include "core/version.h"
 #include "game/game_thread.h"
 #include "game/player.h"
@@ -134,20 +136,64 @@ void DrawAddresses() {
   ImGui::TextUnformatted("This PC's addresses (give one to the other player):");
   if (addrs.empty()) ImGui::TextUnformatted("  (none found)");
   for (const auto& a : addrs) {
-    if (a.tailscale)
-      ImGui::TextColored(kGreen, "  %-15s  %s   <- Tailscale: use this for internet play",
-                         a.ip.c_str(), a.adapter.c_str());
-    else if (a.adapter.find("Tailscale") != std::string::npos)
-      ImGui::TextColored(kYellow, "  %-15s  %s   <- no 100.x address: is Tailscale signed in?",
-                         a.ip.c_str(), a.adapter.c_str());
+    const char* ip = a.ip.c_str();
+    const char* ad = a.adapter.c_str();
+    if (a.tailscale_adapter && !a.cgnat)  // typically 169.254.x while Tailscale is down
+      ImGui::TextColored(kYellow, "  %-15s  %s   <- no 100.x address: is Tailscale connected?",
+                         ip, ad);
+    else if (a.link_local)
+      ImGui::TextDisabled("  %-15s  %s   (no network address assigned: not usable)", ip, ad);
+    else if (!a.reply_from.empty())
+      ImGui::TextDisabled("  %-15s  %s   (this PC answers from %s on that network: give that "
+                          "one)", ip, ad, a.reply_from.c_str());
+    else if (a.tailscale_adapter && a.cgnat)
+      ImGui::TextColored(kGreen, "  %-15s  %s   <- Tailscale: use this for internet play", ip, ad);
+    else if (a.cgnat)
+      ImGui::TextColored(kYellow, "  %-15s  %s   <- carrier NAT (ISP/hotspot): not reachable "
+                         "from the internet, use Tailscale", ip, ad);
     else
-      ImGui::Text("  %-15s  %s", a.ip.c_str(), a.adapter.c_str());
+      ImGui::Text("  %-15s  %s", ip, ad);
   }
 }
 
+std::string Trimmed(const char* s) {
+  std::string t(s);
+  const auto b = t.find_first_not_of(" \t\r\n");
+  if (b == std::string::npos) return {};
+  return t.substr(b, t.find_last_not_of(" \t\r\n") - b + 1);
+}
+
+// Last Host/Join settings, kept in InfiniteTogether.ini next to the DLL (render thread only).
+std::wstring IniPath() { return core::paths::SelfDir() + L"\\InfiniteTogether.ini"; }
+
+void LoadNetSettings(char* host, size_t host_size, int& port) {
+  wchar_t buf[128] = {};
+  GetPrivateProfileStringW(L"Net", L"JoinHost", L"", buf, 128, IniPath().c_str());
+  if (buf[0]) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, buf, -1, host, static_cast<int>(host_size),
+                                      nullptr, nullptr);
+    if (n <= 0) host[0] = 0;
+  }
+  const UINT p = GetPrivateProfileIntW(L"Net", L"Port", net::kDefaultPort, IniPath().c_str());
+  port = (p >= 1 && p <= 65535) ? static_cast<int>(p) : net::kDefaultPort;
+}
+
+void SaveNetSettings(const char* host, int port) {
+  wchar_t whost[128] = {};
+  MultiByteToWideChar(CP_UTF8, 0, host, -1, whost, 127);
+  const std::wstring ini = IniPath();
+  WritePrivateProfileStringW(L"Net", L"JoinHost", whost, ini.c_str());
+  WritePrivateProfileStringW(L"Net", L"Port", std::to_wstring(port).c_str(), ini.c_str());
+}
+
 void DrawNetTab() {
-  static char host_buf[128] = "127.0.0.1";
+  static char host_buf[128] = "";
   static int port = net::kDefaultPort;
+  static bool loaded = false;
+  if (!loaded) {
+    LoadNetSettings(host_buf, sizeof(host_buf), port);
+    loaded = true;
+  }
   const net::Status st = net::GetStatus();
   const bool idle = st.phase == net::Phase::Idle || st.phase == net::Phase::Error;
 
@@ -165,12 +211,22 @@ void DrawNetTab() {
   ImGui::SameLine();
   ImGui::SetNextItemWidth(90);
   if (ImGui::InputInt("Port", &port, 0)) port = port < 1 ? 1 : (port > 65535 ? 65535 : port);
-  if (ImGui::Button("Host")) net::Host(static_cast<uint16_t>(port));
+  if (ImGui::Button("Host")) {
+    SaveNetSettings(host_buf, port);
+    net::Host(static_cast<uint16_t>(port));
+  }
   ImGui::SameLine();
-  if (ImGui::Button("Join") && host_buf[0]) net::Join(host_buf, static_cast<uint16_t>(port));
+  const std::string join_host = Trimmed(host_buf);
+  ImGui::BeginDisabled(join_host.empty());
+  if (ImGui::Button("Join")) {
+    SaveNetSettings(join_host.c_str(), port);
+    net::Join(join_host, static_cast<uint16_t>(port));
+  }
+  ImGui::EndDisabled();
   ImGui::EndDisabled();
   ImGui::SameLine();
-  ImGui::BeginDisabled(idle);
+  // Disconnect is harmless in any state; it also clears a stale Error.
+  ImGui::BeginDisabled(st.phase == net::Phase::Idle);
   if (ImGui::Button("Disconnect")) net::Disconnect();
   ImGui::EndDisabled();
   ImGui::TextDisabled("Host listens on all interfaces (Windows may ask to allow the game "

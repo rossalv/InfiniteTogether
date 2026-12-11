@@ -53,11 +53,17 @@ struct Status {
 Status GetStatus();
 
 // This PC's IPv4 addresses on adapters that are up (loopback excluded), for the host to read
-// out. tailscale = inside 100.64.0.0/10 (Tailscale's CGNAT range).
+// out to the other player.
 struct LocalAddr {
   std::string ip;
-  std::string adapter;
-  bool tailscale = false;
+  std::string adapter;             // friendly name, e.g. "Ethernet 4", "Tailscale"
+  bool tailscale_adapter = false;  // friendly name or description contains "Tailscale"
+  bool cgnat = false;              // in 100.64.0.0/10 (Tailscale's range, also carrier NAT)
+  bool link_local = false;         // 169.254.x.x: no DHCP lease, unusable
+  // Non-empty when Windows would send replies for this subnet from ANOTHER local address
+  // (two adapters on one network). ENet ignores replies from an unexpected address, so the
+  // joiner must be given reply_from instead.
+  std::string reply_from;
 };
 std::vector<LocalAddr> LocalIPv4();
 
