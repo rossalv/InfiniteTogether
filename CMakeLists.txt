@@ -28,6 +28,11 @@ FetchContent_Declare(imgui
   GIT_TAG        v1.91.5
   GIT_SHALLOW    TRUE)
 
+FetchContent_Declare(enet
+  GIT_REPOSITORY https://github.com/lsalzman/enet.git
+  GIT_TAG        v1.3.18
+  GIT_SHALLOW    TRUE)
+
 FetchContent_GetProperties(minhook)
 if(NOT minhook_POPULATED)
   FetchContent_Populate(minhook)
@@ -53,6 +58,39 @@ add_library(imgui STATIC
   ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp)
 target_include_directories(imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
 
+FetchContent_GetProperties(enet)
+if(NOT enet_POPULATED)
+  FetchContent_Populate(enet)
+endif()
+add_library(enet STATIC
+  ${enet_SOURCE_DIR}/callbacks.c
+  ${enet_SOURCE_DIR}/compress.c
+  ${enet_SOURCE_DIR}/host.c
+  ${enet_SOURCE_DIR}/list.c
+  ${enet_SOURCE_DIR}/packet.c
+  ${enet_SOURCE_DIR}/peer.c
+  ${enet_SOURCE_DIR}/protocol.c
+  ${enet_SOURCE_DIR}/win32.c)
+target_include_directories(enet PUBLIC ${enet_SOURCE_DIR}/include)
+target_compile_definitions(enet PRIVATE _WINSOCK_DEPRECATED_NO_WARNINGS)
+target_link_libraries(enet PUBLIC ws2_32 winmm)
+
+# ---------------------------------------------------------------------------
+# Networking (Phase 3): game-independent, shared by the DLL and tools/fakepeer.
+# ---------------------------------------------------------------------------
+add_library(itnet STATIC
+  src/net/protocol.cpp
+  src/net/net.cpp)
+target_include_directories(itnet PUBLIC src)
+target_compile_definitions(itnet PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(itnet PRIVATE /W4 /permissive- /utf-8 /Zi)
+target_link_libraries(itnet PUBLIC enet)
+
+add_executable(fakepeer tools/fakepeer/main.cpp)
+target_compile_definitions(fakepeer PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(fakepeer PRIVATE /W4 /permissive- /utf-8 /Zi)
+target_link_libraries(fakepeer PRIVATE itnet)
+
 # ---------------------------------------------------------------------------
 # The mod: built as dinput8.dll (proxy).
 # ---------------------------------------------------------------------------
@@ -72,7 +110,7 @@ add_library(infinitetogether SHARED
   src/ue/reflection.cpp
   src/ue/ue.cpp
   src/game/player.cpp
-    src/game/game_thread.cpp)
+  src/game/game_thread.cpp)
 
 set_target_properties(infinitetogether PROPERTIES OUTPUT_NAME dinput8)
 target_include_directories(infinitetogether PRIVATE src)
@@ -80,4 +118,4 @@ target_compile_definitions(infinitetogether PRIVATE
   WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_compile_options(infinitetogether PRIVATE /W4 /permissive- /utf-8 /Zi)
 target_link_options(infinitetogether PRIVATE /DEBUG /OPT:REF /OPT:ICF)
-target_link_libraries(infinitetogether PRIVATE minhook imgui bcrypt d3dcompiler)
+target_link_libraries(infinitetogether PRIVATE minhook imgui itnet bcrypt d3dcompiler)

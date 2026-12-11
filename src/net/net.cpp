@@ -1,0 +1,389 @@
+#include "net/net.h"
+
+#include <enet/enet.h>
+#include <windows.h>
+
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <deque>
+#include <mutex>
+
+namespace it::net {
+namespace {
+
+// ---- logging -----------------------------------------------------------------------------
+
+void StderrLog(int level, const char* msg) {
+  static const char* kLevel[] = {"INF", "WRN", "ERR"};
+  std::fprintf(stderr, "[net %s] %s\n", kLevel[level < 0 || level > 2 ? 0 : level], msg);
+}
+std::atomic<LogFn> g_log{&StderrLog};
+
+void Log(int level, const char* fmt, ...) {
+  char buf[512];
+  va_list ap;
+  va_start(ap, fmt);
+  std::vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  g_log.load()(level, buf);
+}
+
+// ---- commands and status (shared) --------------------------------------------------------
+
+struct Command {
+  enum Kind { kHost, kJoin, kDisconnect } kind;
+  std::string host;
+  uint16_t port = 0;
+};
+
+std::mutex g_mutex;  // guards everything below
+std::deque<Command> g_commands;
+Status g_status;
+proto::State g_local;
+bool g_has_local = false;
+Config g_cfg;
+
+HANDLE g_thread = nullptr;
+std::atomic<bool> g_stop{false};
+
+void SetPhase(Phase p, const std::string& detail) {
+  {
+    std::lock_guard lock(g_mutex);
+    g_status.phase = p;
+    g_status.detail = detail;
+  }
+  Log(p == Phase::Error ? 2 : 0, "%s: %s", PhaseName(p), detail.c_str());
+}
+
+// ---- network-thread state (only the network thread touches these) ------------------------
+
+ENetHost* t_host = nullptr;
+ENetPeer* t_peer = nullptr;  // the one remote player
+bool t_hosting = false;
+bool t_peer_ok = false;  // their Hello was valid
+bool t_rejected = false;  // we or they rejected: keep the Error phase after the disconnect
+uint16_t t_port = 0;
+ULONGLONG t_next_send = 0, t_last_remote = 0;
+uint32_t t_seq = 0;
+
+std::string AddrString(const ENetAddress& a) {
+  char ip[64] = "?";
+  enet_address_get_host_ip(&a, ip, sizeof(ip));
+  char buf[96];
+  std::snprintf(buf, sizeof(buf), "%s:%u", ip, a.port);
+  return buf;
+}
+
+void SendTo(ENetPeer* peer, const std::vector<uint8_t>& bytes, uint8_t channel, bool reliable) {
+  if (!peer) return;
+  ENetPacket* p = enet_packet_create(bytes.data(), bytes.size(),
+                                     reliable ? ENET_PACKET_FLAG_RELIABLE : 0);
+  if (p && enet_peer_send(peer, channel, p) < 0) enet_packet_destroy(p);
+}
+
+void Send(const std::vector<uint8_t>& bytes, uint8_t channel, bool reliable) {
+  SendTo(t_peer, bytes, channel, reliable);
+}
+
+void CloseHost() {
+  if (t_peer) enet_peer_disconnect_now(t_peer, 0);
+  if (t_host) {
+    enet_host_flush(t_host);
+    enet_host_destroy(t_host);
+  }
+  t_host = nullptr;
+  t_peer = nullptr;
+  t_peer_ok = false;
+  t_hosting = false;
+  std::lock_guard lock(g_mutex);
+  g_status.peer.clear();
+  g_status.peer_mod_version.clear();
+  g_status.has_remote = false;
+  g_status.ping_ms = 0;
+}
+
+void DoHost(uint16_t port, const std::string& bind_ip) {
+  CloseHost();
+  t_rejected = false;
+  ENetAddress addr{};
+  addr.host = ENET_HOST_ANY;
+  if (!bind_ip.empty() && enet_address_set_host_ip(&addr, bind_ip.c_str()) != 0) {
+    SetPhase(Phase::Error, "bad bind address: " + bind_ip);
+    return;
+  }
+  addr.port = port;
+  // 2 peer slots: one player, plus one spare so a third party can be told "session full".
+  t_host = enet_host_create(&addr, 2, proto::kChannels, 0, 0);
+  if (!t_host) {
+    SetPhase(Phase::Error, "cannot listen on UDP port " + std::to_string(port) + " (in use?)");
+    return;
+  }
+  t_hosting = true;
+  t_port = port;
+  SetPhase(Phase::Hosting, "waiting for a player on UDP port " + std::to_string(port));
+}
+
+void DoJoin(const std::string& host, uint16_t port) {
+  CloseHost();
+  t_rejected = false;
+  ENetAddress addr{};
+  if (enet_address_set_host(&addr, host.c_str()) != 0) {
+    SetPhase(Phase::Error, "bad address: " + host);
+    return;
+  }
+  addr.port = port;
+  t_host = enet_host_create(nullptr, 1, proto::kChannels, 0, 0);
+  if (!t_host) {
+    SetPhase(Phase::Error, "cannot create a UDP socket");
+    return;
+  }
+  t_peer = enet_host_connect(t_host, &addr, proto::kChannels, 0);
+  if (!t_peer) {
+    SetPhase(Phase::Error, "connect failed");
+    CloseHost();
+    return;
+  }
+  // ENet only checks timeouts when a resend is due (0.5, 1.5, 3.5, 7.5, 15.5 s), so a 5 s
+  // maximum gives up at ~7.5 s. OnConnect() relaxes it to 8 s for the live session.
+  enet_peer_timeout(t_peer, 32, 3000, 5000);
+  SetPhase(Phase::Connecting, "connecting to " + AddrString(addr));
+}
+
+void Reject(const std::string& reason) {
+  Log(1, "Rejecting peer: %s", reason.c_str());
+  Send(proto::Encode(proto::Reject{reason}), proto::kChanReliable, true);
+  enet_peer_disconnect_later(t_peer, 0);  // after the Reject is delivered
+  t_rejected = true;
+  SetPhase(Phase::Error, "rejected peer: " + reason);
+}
+
+void OnConnect(ENetPeer* peer) {
+  if (t_hosting && t_peer && t_peer != peer) {
+    Log(1, "Extra connection from %s refused (session full)", AddrString(peer->address).c_str());
+    SendTo(peer, proto::Encode(proto::Reject{"session full: the host already has a player"}),
+           proto::kChanReliable, true);
+    enet_peer_disconnect_later(peer, 0);
+    return;
+  }
+  t_peer = peer;
+  t_peer_ok = false;
+  enet_peer_timeout(peer, 32, 3000, 8000);  // drop a silent peer after ~8 s
+  {
+    std::lock_guard lock(g_mutex);
+    g_status.peer = AddrString(peer->address);
+    g_status.sent = g_status.received = 0;
+  }
+  proto::Hello h;
+  h.mod_version = g_cfg.mod_version;
+  h.exe_hash = g_cfg.exe_hash;
+  Send(proto::Encode(h), proto::kChanReliable, true);
+  SetPhase(Phase::Handshake, "checking versions with " + AddrString(peer->address));
+}
+
+void OnReceive(ENetPeer* peer, const uint8_t* data, size_t size) {
+  if (peer != t_peer) return;
+  const auto type = proto::PeekType(data, size);
+  if (!type) return;  // not ours: ignore silently
+  switch (*type) {
+    case proto::Type::Hello: {
+      proto::Hello h;
+      if (!proto::Decode(data, size, h)) return Reject("malformed hello");
+      if (h.version != proto::kVersion)
+        return Reject("protocol version " + std::to_string(h.version) + " vs ours " +
+                      std::to_string(proto::kVersion) + ": update the mod on both PCs");
+      if (_stricmp(h.exe_hash.c_str(), g_cfg.exe_hash.c_str()) != 0)
+        return Reject("different game exe (" + h.exe_hash.substr(0, 8) + "... vs ours " +
+                      g_cfg.exe_hash.substr(0, 8) + "...): both PCs need the same game build");
+      if (h.mod_version != g_cfg.mod_version)
+        Log(1, "Peer runs mod %s, we run %s (protocol matches, continuing)",
+            h.mod_version.c_str(), g_cfg.mod_version.c_str());
+      t_peer_ok = true;
+      {
+        std::lock_guard lock(g_mutex);
+        g_status.peer_mod_version = h.mod_version;
+      }
+      SetPhase(Phase::Connected, "connected to " + AddrString(peer->address));
+      return;
+    }
+    case proto::Type::Reject: {
+      proto::Reject r;
+      const std::string why = proto::Decode(data, size, r) ? r.reason : "(no reason)";
+      t_rejected = true;
+      SetPhase(Phase::Error, "the other player rejected us: " + why);
+      return;
+    }
+    case proto::Type::State: {
+      if (!t_peer_ok) return;
+      proto::State s;
+      if (!proto::Decode(data, size, s)) return;
+      t_last_remote = GetTickCount64();
+      std::lock_guard lock(g_mutex);
+      g_status.remote = std::move(s);
+      g_status.has_remote = true;
+      ++g_status.received;
+      return;
+    }
+  }
+}
+
+void OnDisconnect(ENetPeer* peer) {
+  if (peer != t_peer) return;  // an extra connection we refused
+  t_peer = nullptr;
+  t_peer_ok = false;
+  {
+    std::lock_guard lock(g_mutex);
+    g_status.has_remote = false;
+    g_status.peer.clear();
+    g_status.ping_ms = 0;
+  }
+  if (t_hosting) {
+    // Keep listening: the other player may reconnect. Keep a rejection visible though.
+    if (!t_rejected)
+      SetPhase(Phase::Hosting, "player left; waiting on UDP port " + std::to_string(t_port));
+    t_rejected = false;
+  } else {
+    if (!t_rejected) SetPhase(Phase::Error, "disconnected (host unreachable, closed or timed out)");
+    CloseHost();
+  }
+}
+
+void ProcessCommands() {
+  std::deque<Command> cmds;
+  {
+    std::lock_guard lock(g_mutex);
+    cmds.swap(g_commands);
+  }
+  for (const auto& c : cmds) {
+    switch (c.kind) {
+      case Command::kHost: DoHost(c.port, c.host); break;
+      case Command::kJoin: DoJoin(c.host, c.port); break;
+      case Command::kDisconnect:
+        CloseHost();
+        t_rejected = false;
+        SetPhase(Phase::Idle, "not connected");
+        break;
+    }
+  }
+}
+
+void SendStateIfDue() {
+  if (!t_peer || !t_peer_ok) return;
+  // Fixed schedule (not "50 ms since the last send"): GetTickCount64 ticks every ~15.6 ms,
+  // which would otherwise round each interval up to 62.5 ms (16 Hz instead of 20).
+  const ULONGLONG now = GetTickCount64();
+  if (now < t_next_send) return;
+  t_next_send = (now - t_next_send > 4 * kSendIntervalMs) ? now + kSendIntervalMs
+                                                          : t_next_send + kSendIntervalMs;
+  proto::State s;
+  {
+    std::lock_guard lock(g_mutex);
+    if (!g_has_local) return;
+    s = g_local;
+    ++g_status.sent;
+    g_status.ping_ms = t_peer->roundTripTime;
+    g_status.remote_age_ms = g_status.has_remote ? static_cast<uint32_t>(now - t_last_remote) : 0;
+  }
+  s.seq = ++t_seq;
+  Send(proto::Encode(s), proto::kChanState, false);
+}
+
+DWORD WINAPI NetThread(LPVOID) {
+  Log(0, "Network thread started (ENet %u.%u.%u, protocol %u)", ENET_VERSION_MAJOR,
+      ENET_VERSION_MINOR, ENET_VERSION_PATCH, proto::kVersion);
+  while (!g_stop.load()) {
+    ProcessCommands();
+    if (!t_host) {
+      Sleep(20);
+      continue;
+    }
+    ENetEvent ev;
+    // Wait up to 5 ms for traffic, then drain whatever else is queued without waiting.
+    int r = enet_host_service(t_host, &ev, 5);
+    while (r > 0) {
+      switch (ev.type) {
+        case ENET_EVENT_TYPE_CONNECT: OnConnect(ev.peer); break;
+        case ENET_EVENT_TYPE_RECEIVE:
+          OnReceive(ev.peer, ev.packet->data, ev.packet->dataLength);
+          enet_packet_destroy(ev.packet);
+          break;
+        case ENET_EVENT_TYPE_DISCONNECT: OnDisconnect(ev.peer); break;
+        default: break;
+      }
+      if (!t_host) break;  // a handler closed the host
+      r = enet_host_check_events(t_host, &ev);
+    }
+    if (r < 0) Log(2, "enet_host_service failed");
+    if (t_host) SendStateIfDue();
+  }
+  CloseHost();
+  enet_deinitialize();
+  Log(0, "Network thread stopped");
+  return 0;
+}
+
+void Push(Command c) {
+  std::lock_guard lock(g_mutex);
+  g_commands.push_back(std::move(c));
+}
+
+}  // namespace
+
+const char* PhaseName(Phase p) {
+  switch (p) {
+    case Phase::Idle: return "Idle";
+    case Phase::Hosting: return "Hosting";
+    case Phase::Connecting: return "Connecting";
+    case Phase::Handshake: return "Handshake";
+    case Phase::Connected: return "Connected";
+    case Phase::Error: return "Error";
+  }
+  return "?";
+}
+
+void SetLogger(LogFn fn) { g_log = fn ? fn : &StderrLog; }
+
+bool Start(const Config& cfg) {
+  std::lock_guard lock(g_mutex);
+  if (g_thread) return true;
+  if (enet_initialize() != 0) {
+    g_status.phase = Phase::Error;
+    g_status.detail = "ENet failed to initialize (Winsock)";
+    return false;
+  }
+  g_cfg = cfg;
+  g_stop = false;
+  g_status.detail = "not connected";
+  g_thread = CreateThread(nullptr, 0, NetThread, nullptr, 0, nullptr);
+  return g_thread != nullptr;
+}
+
+void Host(uint16_t port, const std::string& bind_ip) { Push({Command::kHost, bind_ip, port}); }
+void Join(const std::string& host, uint16_t port) { Push({Command::kJoin, host, port}); }
+void Disconnect() { Push({Command::kDisconnect, {}, 0}); }
+
+void Shutdown() {
+  HANDLE t;
+  {
+    std::lock_guard lock(g_mutex);
+    t = g_thread;
+    g_thread = nullptr;
+  }
+  if (!t) return;
+  g_stop = true;
+  WaitForSingleObject(t, 5000);
+  CloseHandle(t);
+}
+
+void SetLocalState(const proto::State& s) {
+  std::lock_guard lock(g_mutex);
+  g_local = s;
+  g_has_local = true;
+}
+
+Status GetStatus() {
+  std::lock_guard lock(g_mutex);
+  return g_status;
+}
+
+}  // namespace it::net
