@@ -105,13 +105,15 @@ add_library(infinitetogether SHARED
   src/core/safe_read.cpp
   src/ui/d3d11_hook.cpp
   src/ui/overlay.cpp
+  src/ui/input_block.cpp
   src/ue/names.cpp
   src/ue/objects.cpp
   src/ue/reflection.cpp
   src/ue/ue.cpp
   src/game/player.cpp
   src/game/game_thread.cpp
-  src/game/call.cpp)
+  src/game/call.cpp
+  src/game/puppet.cpp)
 
 set_target_properties(infinitetogether PROPERTIES OUTPUT_NAME dinput8)
 target_include_directories(infinitetogether PRIVATE src)

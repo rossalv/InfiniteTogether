@@ -56,4 +56,27 @@ bool SafeCopy(void* dst, const void* src, size_t size) {
   }
 }
 
+bool SafeWriteBytes(void* dst, const void* src, size_t size) {
+  constexpr DWORD kWritable =
+      PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+  auto a = reinterpret_cast<uintptr_t>(dst);
+  const uintptr_t end = a + size;
+  if (!src || a < 0x10000 || end < a) return false;
+  while (a < end) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(reinterpret_cast<LPCVOID>(a), &mbi, sizeof(mbi))) return false;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
+        !(mbi.Protect & kWritable))
+      return false;
+    a = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+  }
+  __try {
+    std::memcpy(dst, src, size);
+    return true;
+  } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                               : EXCEPTION_CONTINUE_SEARCH) {
+    return false;
+  }
+}
+
 }  // namespace it::core

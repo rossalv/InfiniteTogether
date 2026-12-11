@@ -6,6 +6,7 @@
 #include <unordered_map>
 
 #include "core/log.h"
+#include "core/safe_read.h"
 #include "game/game_thread.h"
 #include "ue/objects.h"
 #include "ue/reflection.h"
@@ -14,7 +15,35 @@ namespace it::game::call {
 namespace {
 namespace obj = ue::objects;
 
-constexpr int kSlack = 256;  // beyond the last child: covers ParmsSize padding we cannot see
+constexpr int kSlack = 256;
+
+// UFunction header fields after UStruct (Infinite, exe in version.h). Derived 2026-12-11 by
+// reading Engine.Actor.Spawn / SkeletalMeshComponent.SetSkeletalMesh /
+// Actor.XSetLocalLocationAndMoveActor live (tools/recon, ReadProcessMemory) and matching
+// them to reflection: +0x70 FunctionFlags (0x400 = FUNC_Native), +0x74 WORD iNative
+// (267 = stock SetLocation's native index), +0x81 BYTE NumParms, +0x82 WORD ParmsSize,
+// +0x84 WORD ReturnValueOffset. Each function re-verifies NumParms/ParmsSize against its own
+// reflected parameters before iNative is trusted (see Describe).
+constexpr uintptr_t kFuncFlagsOff = 0x70;
+constexpr uintptr_t kINativeOff = 0x74;
+constexpr uintptr_t kNumParmsOff = 0x81;
+constexpr uintptr_t kParmsSizeOff = 0x82;
+constexpr uint32_t kFuncNative = 0x400;
+
+// Returns iNative, or -1 if the header does not match this function's reflected params
+// (e.g. a script function, whose children also include locals).
+int ReadNativeIndex(uintptr_t fn, size_t num_params, int params_end) {
+  uint32_t flags = 0;
+  uint8_t num = 0;
+  uint16_t size = 0, inative = 0;
+  if (!core::SafeRead(fn + kFuncFlagsOff, flags) || !core::SafeRead(fn + kNumParmsOff, num) ||
+      !core::SafeRead(fn + kParmsSizeOff, size) || !core::SafeRead(fn + kINativeOff, inative))
+    return -1;
+  const int aligned_end = (params_end + 3) & ~3;
+  if (num != num_params || size != aligned_end) return -1;
+  if (!(flags & kFuncNative)) return 0;  // script function
+  return inative;
+}  // beyond the last child: covers ParmsSize padding we cannot see
 
 std::mutex g_mutex;
 std::unordered_map<std::string, Function> g_cache;  // node-based: pointers stay valid
@@ -58,6 +87,7 @@ const Function* Describe(const char* path) {
     return f.params.size() < 64;
   });
   f.buffer_size = end + kSlack;
+  f.native_index = ReadNativeIndex(fn, f.params.size(), end);
   std::string sig;
   for (const auto& p : f.params) {
     char buf[96];
@@ -65,8 +95,13 @@ const Function* Describe(const char* path) {
                   p.type.c_str(), p.name.c_str(), p.offset, p.size);
     sig += buf;
   }
-  LOG_INFO("Call: %s @%p (%s)%s", path, reinterpret_cast<void*>(fn), sig.c_str(),
-           f.pod_only ? "" : " [has non-POD params: calls refused]");
+  char nat[64] = "";
+  if (f.native_index > 0)
+    std::snprintf(nat, sizeof(nat), " [numbered native %d: calls refused]", f.native_index);
+  else if (f.native_index < 0)
+    std::snprintf(nat, sizeof(nat), " [header unverified]");
+  LOG_INFO("Call: %s @%p (%s)%s%s", path, reinterpret_cast<void*>(fn), sig.c_str(),
+           f.pod_only ? "" : " [has non-POD params: calls refused]", nat);
   std::lock_guard lock(g_mutex);
   return &g_cache.emplace(path, std::move(f)).first->second;
 }
@@ -79,6 +114,11 @@ bool Invoke(uintptr_t target, Params& p) {
   }
   if (!f.pod_only) {
     LOG_ERROR("Call: %s has non-POD params (refused)", f.path.c_str());
+    return false;
+  }
+  if (f.native_index > 0) {
+    LOG_ERROR("Call: %s is numbered native %d, not callable via ProcessEvent (refused)",
+              f.path.c_str(), f.native_index);
     return false;
   }
   if (!obj::IsValid(target) || !obj::IsValid(f.ptr)) {

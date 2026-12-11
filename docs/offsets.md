@@ -26,6 +26,18 @@ The mod **discovers** all of these at runtime (`ue/objects.cpp`, `ue/reflection.
 | UStruct::Children | +0x38 |
 | (property-only chains) | +0x58 / +0x5C / +0x60 (PropertyLink etc., unconfirmed) |
 
+## UFunction (after UStruct)
+Derived 2026-12-11 by reading `Engine.Actor.Spawn`, `SkeletalMeshComponent.SetSkeletalMesh` and `Actor.XSetLocalLocationAndMoveActor` live with ReadProcessMemory and matching each against its reflected parameters (NumParms/ParmsSize/ReturnValueOffset all matched). Used in `game/call.cpp`, which re-checks NumParms/ParmsSize per function before trusting iNative.
+| Field | Offset | Notes |
+|---|---|---|
+| FunctionFlags | +0x70 | 0x400 = FUNC_Native |
+| iNative (WORD) | +0x74 | >0 = numbered native: not callable via ProcessEvent. Seen: Abs 186, Destroy 279, XSetLocalLocationAndMoveActor 267 (= stock SetLocation), XSetLocalRotationAndMoveActor 299 (= stock SetRotation), Move 266, SetBase 298, SetPhysics 3970 |
+| FriendlyName (FName) | +0x78 | |
+| NumParms (BYTE) | +0x81 | |
+| ParmsSize (WORD) | +0x82 | |
+| ReturnValueOffset (WORD) | +0x84 | 0xFFFF = none |
+| Func (native pointer) | +0x8C | |
+
 ## UProperty
 | Field | Offset |
 |---|---|
@@ -41,6 +53,8 @@ The mod **discovers** all of these at runtime (`ue/objects.cpp`, `ue/reflection.
 | Actor.XPrivateLocalLocation | +0x44 | FVector | **No script-visible `Location` in Infinite.** "Local" probably means relative to a floating section (`bPhysicsIsAffectedByFloating`, `OnJoinFloatingSection`) |
 | Actor.XPrivateLocalRotation | +0x50 | FRotator | Pawn pitch stays 0; view pitch is on the controller |
 | Controller.Pawn | +0x1FC | ObjectProperty | |
+| Pawn.CylinderComponent → CylinderComponent.CollisionHeight | +0x2E8 → +0x1C4 | float | Player half-height 130 in the CitC hub; pawn location is the cylinder centre |
+| SkeletalMeshActor.SkeletalMeshComponent | +0x214 | ComponentProperty | |
 | Pawn.Health | +0x2AC | FloatProperty | Stock field; the player uses XHealth below |
 | XPawn: XHealth / XHealthMax / XShield / XShieldMax | (see ClassDump.txt) | float | 1600/1600 and 0/0 in the CitC hub |
 

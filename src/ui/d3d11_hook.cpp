@@ -60,7 +60,7 @@ LRESULT CALLBACK HkWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
     }
     // While the overlay is open, keep mouse/keyboard away from the game where we can.
-    // (DirectInput reads bypass this; see PLAN.md open question about input.)
+    // DirectInput reads bypass window messages; ui/input_block.cpp blanks those.
     if ((msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) || (msg >= WM_KEYFIRST && msg <= WM_KEYLAST))
       return 0;
     if (msg == WM_INPUT) return DefWindowProcW(hwnd, msg, wp, lp);

@@ -25,6 +25,10 @@ struct Function {
   std::vector<Param> params;
   int buffer_size = 0;  // covers every child property, plus slack
   bool pod_only = true;
+  // UFunction::iNative: >0 = a numbered native (stock UE3 "native(N)"). Those read their
+  // parameters from the script bytecode stream, not from the ProcessEvent buffer, so calling
+  // them this way passes garbage: Invoke refuses them. -1 = header layout not verified.
+  int native_index = -1;
   const Param* Find(const char* name) const;
 };
 
@@ -41,6 +45,15 @@ class Params {
     const Param* p = f_->Find(name);
     if (!p || p->size < static_cast<int>(sizeof(T))) return false;
     std::memcpy(buf_.data() + p->offset, &v, sizeof(T));
+    return true;
+  }
+  // By position (declaration order), for functions whose parameter names we do not know.
+  template <typename T>
+  bool SetAt(size_t index, const T& v) {
+    if (index >= f_->params.size()) return false;
+    const Param& p = f_->params[index];
+    if (p.size < static_cast<int>(sizeof(T))) return false;
+    std::memcpy(buf_.data() + p.offset, &v, sizeof(T));
     return true;
   }
   template <typename T>

@@ -13,6 +13,7 @@
 
 #include "core/log.h"
 #include "core/paths.h"
+#include "ui/input_block.h"
 
 // Explicit x86 stdcall-decorated exports (unambiguous, no .def needed).
 #pragma comment(linker, "/EXPORT:DirectInput8Create=_Proxy_DirectInput8Create@20")
@@ -65,6 +66,7 @@ HRESULT WINAPI Proxy_DirectInput8Create(HINSTANCE inst, DWORD version, REFIID ri
   if (!fn) return E_FAIL;
   HRESULT hr = fn(inst, version, riid, out, outer);
   LOG_INFO("DirectInput8Create(version=0x%lx) -> 0x%08lx", version, static_cast<unsigned long>(hr));
+  if (SUCCEEDED(hr) && out && *out && !outer) it::ui::input::OnDirectInputCreated(*out);
   return hr;
 }
 

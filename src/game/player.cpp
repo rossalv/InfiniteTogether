@@ -1,6 +1,7 @@
 #include "game/player.h"
 
 #include "game/game_thread.h"
+#include "game/puppet.h"
 
 #include <windows.h>
 
@@ -35,6 +36,7 @@ struct Cache {
   uintptr_t pc_class = 0;
   Prop pawn, location, rotation;
   Prop base;  // Actor.Base (optional; offset 0 = not found)
+  Prop section;  // Actor.XFloatingSectionIndex (optional)
   uintptr_t pc = 0;
   uintptr_t pawn_class = 0;
   std::vector<Prop> stats;
@@ -71,6 +73,7 @@ bool SetupCache() {
     LOG_WARN("Player: Actor.Base not found; positions are sent as world space");
     c.base = {};
   }
+  if (!ue::reflection::FindProp(actor, "XFloatingSectionIndex", c.section)) c.section = {};
   LOG_INFO("Player: Controller.Pawn @+0x%X (%s), Actor.%s @+0x%X, Actor.%s @+0x%X",
            c.pawn.offset, c.pawn.type.c_str(), c.location.name.c_str(), c.location.offset,
            c.rotation.name.c_str(), c.rotation.offset);
@@ -143,6 +146,22 @@ void RebuildStats(uintptr_t pawn_class) {
            obj::PathOf(pawn_class).c_str(), c.stats.size());
 }
 
+// Phase 4 recon: which mesh the local pawn renders (Pawn.Mesh -> SkeletalMesh). Read-only.
+void LogPawnMesh(uintptr_t pawn) {
+  Prop mesh_prop, skel_prop;
+  if (!ue::reflection::FindProp(obj::ClassOf(pawn), "Mesh", mesh_prop)) return;
+  const uintptr_t comp = ue::RPtr(pawn + mesh_prop.offset);
+  if (!obj::IsValid(comp)) {
+    LOG_INFO("Player: pawn Mesh component: none");
+    return;
+  }
+  uintptr_t skel = 0;
+  if (ue::reflection::FindProp(obj::ClassOf(comp), "SkeletalMesh", skel_prop))
+    skel = ue::RPtr(comp + skel_prop.offset);
+  LOG_INFO("Player: pawn Mesh = %s, SkeletalMesh = %s", obj::FullName(comp).c_str(),
+           obj::IsValid(skel) ? obj::FullName(skel).c_str() : "none");
+}
+
 void Sample(PlayerSnapshot& s) {
   if (!SetupCache()) return;
   const ULONGLONG now = GetTickCount64();
@@ -167,11 +186,13 @@ void Sample(PlayerSnapshot& s) {
   if (pawn_class != c.pawn_class) {
     c.pawn_class = pawn_class;
     RebuildStats(pawn_class);
+    LogPawnMesh(pawn);
   }
   s.pawn_name = obj::FullName(pawn);
   s.pawn_class_chain = ClassChain(pawn_class);
   core::SafeRead(pawn + c.location.offset, s.location);
   core::SafeRead(pawn + c.rotation.offset, s.rotation);
+  if (c.section.offset >= 0) s.floating_section = ue::RI32(pawn + c.section.offset);
   if (c.base.offset >= 0) {
     const uintptr_t base = ue::RPtr(pawn + c.base.offset);
     if (obj::IsValid(base)) s.base = obj::NameOf(base);
@@ -252,6 +273,7 @@ DWORD WINAPI SamplerThread(LPVOID) {
       HandleDump(last_dump);
       Sample(s);
       FeedNet(s);
+      puppet::Tick(s);
     }
     s.ue_ready = ue::Ready();
     s.ue_status = ue::Status();

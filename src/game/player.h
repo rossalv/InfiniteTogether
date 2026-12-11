@@ -18,6 +18,7 @@ struct PlayerSnapshot {
   std::string pawn_class_chain;  // e.g. "XPlayerPawn > XPawn > GamePawn > Pawn > Actor"
   float location[3] = {};
   int rotation[3] = {};  // pitch, yaw, roll in UE units (65536 = 360 deg)
+  int floating_section = -1;  // Actor.XFloatingSectionIndex of the pawn (-1 = unknown)
   std::string base;  // name of Actor.Base (what the pawn stands on), "" = none/world
   bool has_health = false;
   float health = 0, health_max = 0;

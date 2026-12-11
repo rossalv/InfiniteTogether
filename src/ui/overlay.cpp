@@ -14,6 +14,7 @@
 #include "game/call.h"
 #include "game/game_thread.h"
 #include "game/player.h"
+#include "game/puppet.h"
 #include "net/net.h"
 
 namespace it::ui {
@@ -65,6 +66,13 @@ void DrawBadge() {
 
 float ToDegrees(int ue_rot) { return static_cast<float>(ue_rot & 0xFFFF) * (360.0f / 65536.0f); }
 
+std::string Trimmed(const char* s) {
+  std::string t(s);
+  const auto b = t.find_first_not_of(" \t\r\n");
+  if (b == std::string::npos) return {};
+  return t.substr(b, t.find_last_not_of(" \t\r\n") - b + 1);
+}
+
 void DrawPlayerTab() {
   const game::PlayerSnapshot s = game::GetSnapshot();
   ImGui::TextColored(s.ue_ready ? ImVec4{0.4f, 1.f, 0.4f, 1.f} : ImVec4{1.f, 0.8f, 0.3f, 1.f},
@@ -78,6 +86,8 @@ void DrawPlayerTab() {
   } else {
     ImGui::TextWrapped("Pawn:  %s", s.pawn_name.c_str());
     ImGui::TextWrapped("Class: %s", s.pawn_class_chain.c_str());
+    ImGui::Text("Base:  %s   floating section %d", s.base.empty() ? "(world)" : s.base.c_str(),
+                s.floating_section);
     ImGui::Text("Position: X %10.1f  Y %10.1f  Z %10.1f", s.location[0], s.location[1],
                 s.location[2]);
     ImGui::Text("Rotation: Pitch %6.1f  Yaw %6.1f  Roll %6.1f  (raw %d %d %d)",
@@ -115,9 +125,8 @@ void DrawPlayerTab() {
     ImGui::SameLine();
     if (ImGui::Button("Test script call") && s.pc) {
       // Read-only queries on the controller via unnumbered natives (the kind Actor.Spawn is).
-      // Numbered natives such as Core.Object.Abs (native(186)) are NOT callable this way:
-      // their script stub does not load parameters, so they see zeros. Also logs the
-      // reflected signature of Actor.Spawn (Phase 4 step 2).
+      // Numbered natives are NOT callable this way (they read params from the bytecode
+      // stream); call::Invoke refuses them. Also logs Actor.Spawn's reflected signature.
       const uintptr_t pc = s.pc;
       game::gt::Post([pc] {
         namespace call = game::call;
@@ -134,6 +143,13 @@ void DrawPlayerTab() {
           call::Params q(*f);  // TestActor = None
           ok3 = call::Invoke(pc, q) && q.Get("ReturnValue", r3);
         }
+        // Numbered natives (Core.Object.Abs = native(186), Actor.Destroy = 279) must be
+        // detected from the UFunction header and refused by Invoke.
+        for (const char* path : {"Core.Object.Abs", "Engine.Actor.Destroy"}) {
+          const call::Function* f = call::Describe(path);
+          LOG_INFO("Numbered-native check: %s native_index=%d (expect >0, calls refused)", path,
+                   f ? f->native_index : -2);
+        }
         LOG_INFO("Script calls on the controller: IsLocalPlayerController ok=%d ret=%u (expect 1), "
                  "IsBasedOn(self) ok=%d ret=%u (expect 1), IsBasedOn(None) ok=%d ret=%u (expect 0)",
                  ok1, r1 & 1, ok2, r2 & 1, ok3, r3 & 1);
@@ -141,6 +157,27 @@ void DrawPlayerTab() {
     }
   }
 
+  ImGui::Separator();
+  {
+    // Phase 4 step 2: test puppet (an inert mesh actor) in front of the player.
+    static char mesh_buf[160] = "";
+    if (!mesh_buf[0]) std::snprintf(mesh_buf, sizeof(mesh_buf), "%s", game::puppet::kDefaultMesh);
+    const game::puppet::Status ps = game::puppet::GetStatus();
+    ImGui::TextUnformatted("Test puppet (Phase 4):");
+    ImGui::SetNextItemWidth(420);
+    ImGui::InputText("SkeletalMesh", mesh_buf, sizeof(mesh_buf));
+    ImGui::BeginDisabled(!s.has_pawn || ps.alive);
+    if (ImGui::Button("Spawn")) game::puppet::RequestSpawn(Trimmed(mesh_buf));
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!ps.alive);
+    if (ImGui::Button("Nudge")) game::puppet::RequestNudge();
+    ImGui::SameLine();
+    if (ImGui::Button("Remove")) game::puppet::RequestRemove();
+    ImGui::EndDisabled();
+    ImGui::TextWrapped("%s%s", ps.alive ? ps.actor.c_str() : "(none)",
+                       ps.last.empty() ? "" : ("  |  " + ps.last).c_str());
+  }
   ImGui::Separator();
   ImGui::TextUnformatted("Dumps (written next to dinput8.dll):");
   if (ImGui::Button("Dump names")) game::RequestDump(game::DumpKind::Names);
@@ -184,12 +221,6 @@ void DrawAddresses() {
   }
 }
 
-std::string Trimmed(const char* s) {
-  std::string t(s);
-  const auto b = t.find_first_not_of(" \t\r\n");
-  if (b == std::string::npos) return {};
-  return t.substr(b, t.find_last_not_of(" \t\r\n") - b + 1);
-}
 
 // Last Host/Join settings, kept in InfiniteTogether.ini next to the DLL (render thread only).
 std::wstring IniPath() { return core::paths::SelfDir() + L"\\InfiniteTogether.ini"; }
