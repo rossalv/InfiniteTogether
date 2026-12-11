@@ -160,20 +160,47 @@ void DrawPlayerTab() {
   ImGui::Separator();
   {
     // Phase 4 step 2: test puppet (an inert mesh actor) in front of the player.
-    static char mesh_buf[160] = "";
-    if (!mesh_buf[0]) std::snprintf(mesh_buf, sizeof(mesh_buf), "%s", game::puppet::kDefaultMesh);
+    static game::puppet::SpawnSpec spec;
+    static char tmpl_buf[160], mesh_buf[160], head_buf[160];
+    static bool init = false;
+    if (!init) {
+      init = true;
+      std::snprintf(tmpl_buf, sizeof(tmpl_buf), "%s", spec.pawn_template.c_str());
+      std::snprintf(mesh_buf, sizeof(mesh_buf), "%s", spec.body_mesh.c_str());
+      std::snprintf(head_buf, sizeof(head_buf), "%s", spec.head_set.c_str());
+    }
     const game::puppet::Status ps = game::puppet::GetStatus();
     ImGui::TextUnformatted("Test puppet (Phase 4):");
+    if (ImGui::RadioButton("NPC pawn (no controller)", spec.pawn)) spec.pawn = true;
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Mesh actor", !spec.pawn)) spec.pawn = false;
     ImGui::SetNextItemWidth(420);
-    ImGui::InputText("SkeletalMesh", mesh_buf, sizeof(mesh_buf));
+    ImGui::BeginDisabled(!spec.pawn);
+    ImGui::InputText("Pawn template", tmpl_buf, sizeof(tmpl_buf));
+    ImGui::EndDisabled();
+    ImGui::SetNextItemWidth(420);
+    ImGui::InputText("Body mesh", mesh_buf, sizeof(mesh_buf));
+    ImGui::SetNextItemWidth(420);
+    ImGui::BeginDisabled(!spec.pawn);
+    ImGui::InputText("Head set", head_buf, sizeof(head_buf));
+    ImGui::EndDisabled();
     ImGui::BeginDisabled(!s.has_pawn || ps.alive);
-    if (ImGui::Button("Spawn")) game::puppet::RequestSpawn(Trimmed(mesh_buf));
+    if (ImGui::Button("Spawn")) {
+      spec.pawn_template = Trimmed(tmpl_buf);
+      spec.body_mesh = Trimmed(mesh_buf);
+      spec.head_set = Trimmed(head_buf);
+      game::puppet::RequestSpawn(spec);
+    }
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(!ps.alive);
     if (ImGui::Button("Nudge")) game::puppet::RequestNudge();
     ImGui::SameLine();
     if (ImGui::Button("Remove")) game::puppet::RequestRemove();
+    ImGui::SameLine();
+    if (ImGui::Button("Walk")) game::puppet::RequestWalkTest(false);
+    ImGui::SameLine();
+    if (ImGui::Button("Walk+speed")) game::puppet::RequestWalkTest(true);
     ImGui::EndDisabled();
     ImGui::TextWrapped("%s%s", ps.alive ? ps.actor.c_str() : "(none)",
                        ps.last.empty() ? "" : ("  |  " + ps.last).c_str());

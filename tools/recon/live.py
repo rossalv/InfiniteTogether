@@ -3,6 +3,11 @@
 Usage: python -I live.py <command> [args]
   objects N [START]   raw dump of N UObjects from GObjects (dwords + interpretations)
   find NAME           list objects whose FName is NAME, with raw header dwords
+  props PATTERN [DUMP] print the reflected fields of every object whose full path contains
+                      PATTERN (case-insensitive; "=PATH" = exactly that object), using the offsets in ClassDump.txt (DUMP,
+                      default: next to the game exe). Objects/components/arrays of objects are
+                      shown by name. Needs IT_OBJ_NAME/OUTER/CLASS offsets (defaults: the
+                      calibrated Infinite layout 0x18/0x14/0x20).
 Addresses come from the mod's log (GNames/GObjects RVAs) and are passed via env or defaults.
 Never writes to the game.
 """
@@ -85,6 +90,102 @@ class Mem:
         return list(struct.unpack("<%dI" % num, raw))
 
 
+OBJ_NAME = int(os.environ.get("IT_OBJ_NAME", "0x18"), 16)
+OBJ_OUTER = int(os.environ.get("IT_OBJ_OUTER", "0x14"), 16)
+OBJ_CLASS = int(os.environ.get("IT_OBJ_CLASS", "0x20"), 16)
+DEFAULT_DUMP = r"C:\Program Files (x86)\Steam\steamapps\common\BioShock Infinite\Binaries\Win32\ClassDump.txt"
+
+
+def load_classes(path):
+    """ClassDump.txt -> {short class name: (super short name, [(offset, size, type, name)])}."""
+    import re
+    classes, cur = {}, None
+    head = re.compile(r"^class (\S+?)\.(\S+)(?: : (\S+))?")
+    field = re.compile(r"^\s+\+0x([0-9A-Fa-f]+)\s+(\d+)\s+(\w+)\s+(\w+)")
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            h = head.match(line)
+            if h:
+                cur = h.group(2)
+                classes.setdefault(cur, (h.group(3), []))
+                continue
+            fm = field.match(line)
+            if fm and cur:
+                classes[cur][1].append((int(fm.group(1), 16), int(fm.group(2)), fm.group(3), fm.group(4)))
+    return classes
+
+
+class Names:
+    def __init__(self, m, objset):
+        self.m, self.objset = m, objset
+
+    def short(self, p):
+        b = self.m.read(p + OBJ_NAME, 8)
+        if not b:
+            return None
+        idx, num = struct.unpack("<ii", b)
+        n = self.m.name(idx)
+        return n if not num else "%s_%d" % (n, num - 1)
+
+    def path(self, p):
+        parts, q = [], p
+        for _ in range(16):
+            if not q or q not in self.objset:
+                break
+            parts.append(self.short(q) or "?")
+            q = self.m.u32(q + OBJ_OUTER)
+        return ".".join(reversed(parts))
+
+    def cls(self, p):
+        c = self.m.u32(p + OBJ_CLASS)
+        return self.short(c) if c in self.objset else None
+
+    def full(self, p):
+        if not p:
+            return "None"
+        if p not in self.objset:
+            return "%08X (not an object)" % p
+        return "%s %s" % (self.cls(p), self.path(p))
+
+
+def print_props(m, objset, p, classes):
+    nm = Names(m, objset)
+    print("== %s @%08X" % (nm.full(p), p))
+    c, seen = nm.cls(p), set()
+    while c and c in classes and c not in seen:
+        seen.add(c)
+        sup, fields = classes[c]
+        for off, size, typ, name in fields:
+            raw = m.read(p + off, max(size, 4) if typ != "ArrayProperty" else 12)
+            if not raw:
+                continue
+            if typ in ("ObjectProperty", "ComponentProperty", "ClassProperty"):
+                val = nm.full(struct.unpack_from("<I", raw)[0])
+            elif typ == "ArrayProperty":
+                data, num, mx = struct.unpack_from("<IiI", raw)
+                val = "num %d" % num
+                if 0 < num <= 64 and data:
+                    elems = m.read(data, 4 * num)
+                    ptrs = struct.unpack("<%dI" % num, elems) if elems else ()
+                    if ptrs and all(q in objset or q == 0 for q in ptrs):
+                        val += " [" + ", ".join(nm.full(q) for q in ptrs[:12]) + "]"
+            elif typ == "NameProperty":
+                idx, num = struct.unpack_from("<ii", raw)
+                val = (m.name(idx) or "?") + ("" if not num else "_%d" % (num - 1))
+            elif typ == "FloatProperty":
+                val = "%g" % struct.unpack_from("<f", raw)[0]
+            elif typ == "IntProperty":
+                val = str(struct.unpack_from("<i", raw)[0])
+            elif typ in ("BoolProperty",):
+                val = "0x%08X (bitfield)" % struct.unpack_from("<I", raw)[0]
+            elif typ == "ByteProperty":
+                val = str(raw[0])
+            else:
+                continue  # structs, strings, delegates: skip
+            print("  %-10s +0x%04X %-18s %-40s %s" % (c, off, typ, name, val))
+        c = sup
+
+
 def describe(m, objset, v):
     tags = []
     if v in objset:
@@ -118,6 +219,21 @@ def main():
         for i in range(start, start + n):
             if objs[i]:
                 dump_obj(m, objset, i, objs[i])
+    elif cmd == "props":
+        pattern = sys.argv[2].lower()
+        exact = pattern.startswith("=")  # "=Pkg.Obj": that object only
+        pattern = pattern.lstrip("=")
+        classes = load_classes(sys.argv[3] if len(sys.argv) > 3 else DEFAULT_DUMP)
+        nm = Names(m, objset)
+        hits = 0
+        for p in objs:
+            path = nm.path(p).lower() if p else ""
+            if p and (path == pattern if exact else pattern in path):
+                print_props(m, objset, p, classes)
+                hits += 1
+                if hits >= 8:
+                    print("(stopping after 8 objects)")
+                    break
     elif cmd == "find":
         target = sys.argv[2]
         off = int(os.environ.get("IT_NAME_OFF", "0"), 16)

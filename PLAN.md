@@ -110,6 +110,22 @@ Goal: a visible puppet for the other player on each PC, moving smoothly in the C
   - Map change (Exit to Main Menu with the puppet alive): the sampler noticed "actor gone" and cleared state, no crash. The actor is re-validated (GObjects entry + class) before every use.
   - **Fixed open question 5 (input):** the game reads mouse and keyboard via DirectInput `GetDeviceData` (it creates two mouse devices and reads the first). `ui/input_block.cpp` hooks `IDirectInput8::CreateDevice` from our proxy, then `GetDeviceState/GetDeviceData`, and returns no input for the system mouse/keyboard while the overlay is open. Verified: large mouse moves over the overlay no longer turn the camera.
 - [ ] Step 3 – puppet representation. Recon done (CitC hub ObjectDump, 2026-12-11): the player pawn's `Mesh` has **no SkeletalMesh** (Booker is first-person only). Loaded full-body candidates in the hub: `Costume_Male_Continental.ContinentalSoldier_Body`, `DLCA_Toasty.DLCA_MaleBody_Toasty` + `DLCA_MaleHead_Toasty` (a matching head), `SP_TownCenter.Chump*` bodies, `Patriot.AlphaPatriotClean`, `Elizabeth_Corset.Elizabeth_Corset_6Emporia_RIG`. Bodies and heads are separate meshes, so a full person needs a second (head) component, and the body stands in its bind pose until it gets an AnimTree/AnimSets. Options to decide: (a) SkeletalMeshActor + attached head component + animations copied from an NPC archetype (`Arc_XAIBase.XAI_HumanBase_Pawn`); (b) spawn a real XAI pawn from an archetype (animated, but AI and combat systems must be suppressed); (c) keep a simple marker until Phase 5.
+  - **Decision (user, 2026-12-11): controller-less NPC pawn**, with (a) as the fallback. (a) alone cannot walk: Infinite animates people with Morpheme networks driven by XPawn state (`XSkeletalMeshComponent.AnimTreeTemplate` = `GenCharacters_Network`, MorphemeAnimSets), which a plain mesh actor lacks.
+  - **Verified in the CitC hub:**
+    - **Spawn:** `Actor.Spawn` with `ActorTemplate = DLCA_Arc_Melee.DLCA_Melee_Pawn` (SpawnClass = the template's class, XHuman) gives an XHuman with **controller none** and physics 1 (walking). No AI runs, nothing attacks.
+    - **Look:** `SetSkeletalMesh(DLCA_Toasty.DLCA_MaleBody_Toasty)` on `Pawn.Mesh`, then a head. For the head, write our instance's `XPawn.AttachmentSetArchetype = DLCA_Arc_XActorAttachments.DLCA_MaleHead_Toasty_SET` and call `XPawn.OnRestoreAttachmentsForDeadPawn` (unnumbered, 0 params). The result is a full character with a head, playing its **idle animation**.
+    - **Nudge, Remove, map change:** all pass. The head attachment actor is destroyed together with the pawn: no `XActorAttachment` is left in the level afterwards.
+  - **Open: the walk animation.** Moving the pawn each frame with `XSetFloatingLocationAndMoveActor` moves it smoothly, but it **glides**: the legs don't walk.
+    - Setting `Acceleration` and letting walking physics move it moves it **0 units** without a controller.
+    - We write `Velocity` every frame, but it reads back 0 before the animation sees it (physics resets it), so `XPawn.SpeedBlendWeightParams.SpeedCPLastSetValue` stays 0.
+    - Writing the cut-multiplayer field `XPawn.ReplicatedAnimatedSpeed` (`bUseAnimatedSpeedOverride` bit 0 at +0, `AnimatedSpeedOverride` float at +4) gave SpeedCP 200 in one run and 0 in another, with `CurrentSpeedWeight` 0 in both, and it still glided.
+    - Leads to try next:
+      - `Physics` = PHYS_None (0) or PHYS_Interpolating, so that our Velocity survives;
+      - `bIsInControlOfMovement`;
+      - setting `Role` / `RemoteRole` the way a replicated proxy would have them;
+      - the Kismet-facing `XPawn.OnSetMovementType` / `OnSoftMoveAI`;
+      - reading the player pawn's own SpeedBlendWeightParams while it walks, as a reference.
+    - Test tools: the overlay buttons Walk / Walk+speed (`puppet::RequestWalkTest`) place the puppet 500 units ahead of the view and walk it right and back for 4 s. They log `walk probe` lines with SpeedCP, SpeedWeight, Velocity and post-physics velocity.
 - [ ] Step 4 – drive it from net state: snapshot interpolation (~100 ms buffer), FloatingSectionIndex/base, both directions; test with fakepeer walking circles.
 
 ## 2. Old vs. Legacy target
