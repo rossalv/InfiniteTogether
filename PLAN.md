@@ -212,6 +212,11 @@ BioShockInfinite.exe (host)                 BioShockInfinite.exe (client)
    - Likely cause: hit handling on a pawn that has no controller. Damage, hit reactions, AI perception or stats could each look up the instigator's or victim's controller. Another candidate is the head attachment built by `OnRestoreAttachmentsForDeadPawn` with fields left unset.
    - First fix to try: make the puppet ignore hits, by clearing `Actor.bProjTarget` and `bBlocksBullets` on our instance (and `bGodMode` if it applies to pawns), so bullets pass through it. That's also what co-op wants: no friendly fire on the other player's stand-in. Damage to the real other player is decided by the host later.
    - Then retest shooting it, with and without "with controller". If it still crashes, read the crashing frame's caller.
+   - **The second PC's log** (2026-12-11, 16:45–16:51) has no crash entry: the game's handler takes over first. The last line is a walk test ending at 16:50:59, so nothing of ours was running when the shot landed. That points at the game's hit path.
+8. **Bugs in the walk test,** from the same log:
+   - **Walk tests overlap.** Every click on Walk starts another 4 s chain of per-frame tasks without cancelling the one already running (about 10 at once from 16:50:39). Fix: one active walk, tracked by a generation counter, and a new request cancels the old one.
+   - **A removed puppet's address gets reused.** Remove (LifeSpan) at 16:50:35, then the next spawn came up at the same address with the same class, so `Alive()` (IsValid + class) accepted it and the old walk drove the new puppet ("ended 55050 units"). Fix: also keep and compare the GObjects index and the FName (or a spawn serial) for every actor pointer we hold. This matters for the real networked puppet too.
+9. **Crashes aren't logged by us.** Add a first-chance vectored exception handler that logs a crash before the game's "Fatal error!" dialog: the exception code, address, module + RVA, our thread role and the last puppet or net action. It only logs, never handles the crash, and must stay fault-free itself.
 
 ## 7. Risks
 - **Future patches.** The exe was just rebuilt and may be patched again. Mitigation: signatures plus reflection-by-name, a hash check with an overlay warning, and a frozen dev copy.
