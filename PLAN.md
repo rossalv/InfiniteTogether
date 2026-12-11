@@ -80,8 +80,8 @@ Static imports that load from the game folder and are not KnownDLLs:
   - Lesson: the log may lag a little behind; don't diagnose a "hang" from the log alone (the process can be checked with `tools/recon/live.py`).
 - [x] Step 3 – `src/net` (static lib `itnet`, game-independent): ENet v1.3.18 on its own Win32 thread (not std::thread, which would `terminate` at game exit). Protocol v1 (`net/protocol.h`): field-by-field encoding with bounds-checked decoding. Both sides send Hello (protocol version + exe SHA-256), and either side rejects with a reason. State goes at 20 Hz, unreliable sequenced on channel 1 (map, base, location, rotation, health). Exactly one remote player; a third gets "session full". The connect attempt gives up after about 7.5 s, and a silent peer is dropped after about 8 s.
 - [x] Step 4a – `tools/fakepeer` (built as `build/Release/fakepeer.exe`): `fakepeer host [port] [--bind 127.0.0.1]` / `fakepeer join <ip> [port]`, walks a circle in the CitC hub; `--hash` fakes a different exe. Verified on loopback: normal session (20 Hz, 1 ms), exe mismatch rejected on both sides, nobody listening → error after ~7.5 s, session full, host leaving → joiner notices.
-- [ ] Step 4b – wire into the DLL: start `net` with the mod version + exe hash, feed `SetLocalState` from the sampler, route net logs to InfiniteTogether.log, overlay **Net** tab (Host / Join IP:port, state, ping, the other player's live data). Test: the game hosts, and `fakepeer join 127.0.0.1` walks in circles in the overlay. (Hosting on all interfaces triggers a Windows Firewall prompt the first time: the user answers it.)
-- [ ] Step 5 – package for the second PC; final test with two games (LAN first).
+- [ ] Step 4b – wire into the DLL: start `net` with the mod version + exe hash, feed `SetLocalState` from the sampler, route net logs to InfiniteTogether.log, overlay **Net** tab (Host / Join IP-or-name:port, state, ping, the other player's live data, and the host's own addresses with the Tailscale 100.x one highlighted). Test: the game hosts, and `fakepeer join 127.0.0.1` walks in circles in the overlay. (Hosting on all interfaces triggers a Windows Firewall prompt the first time: the user answers it.)
+- [ ] Step 5 – package for the second PC; final test with two games: LAN first, then over Tailscale (host's 100.x address or MagicDNS name; no port forwarding).
 
 ## 2. Old vs. Legacy target
 
@@ -126,11 +126,17 @@ BioShockInfinite.exe (host)                 BioShockInfinite.exe (client)
      ├─ ui/      D3D11 Present hook + Dear ImGui overlay (F8)
      ├─ ue/      GNames/GObjects, reflection walker, object helpers
      ├─ game/    player/pawn access, puppet spawning, world-state capture/apply
-     └─ net/     ENet transport (direct IP), message protocol, snapshot interpolation
+     └─ net/     ENet transport (direct IP, over Tailscale for internet play), message protocol, snapshot interpolation
 ```
 - **Host-authoritative.** The host runs all AI, damage, waves and story. The client is a "puppet Booker": it sends input, position, view rotation and actions (fire, vigor, skyline attach). It receives the host world state (enemy transforms and health, wave/round state, the host Booker as a puppet) and **does not simulate the AI on its own**. That requires suppressing or freezing client-side AI.
 - **Tick hook:** run all game access on the game thread (via ProcessEvent or a known Tick function). Never touch UObjects from the network thread. Use lock-free queues between threads.
 - **Network:** ENet over UDP, direct IP and port, 20–30 Hz snapshots with interpolation. Steam networking comes later (GameNetworkingSockets/Steam P2P), separately and only on request.
+- **Internet play goes over Tailscale, not port forwarding** (user decision, 2026-12-11). Both PCs run Tailscale in the same tailnet (or the host shares their machine with the friend). The joiner connects to the host's Tailscale address (100.x.y.z, or its MagicDNS name: `Join` resolves host names). So there is no router setup, the host's real IP is never exposed, and NAT traversal is Tailscale's job. Consequences for the mod:
+  - ENet's packet size is capped at 1200 bytes (`net.cpp`), below Tailscale's 1280-byte tunnel MTU.
+  - The overlay should show the host's Tailscale address (a local IPv4 in 100.64.0.0/10) so they can read it out.
+  - The Windows Firewall rule for the game must also cover the Tailscale adapter, which Windows may classify as a Public network.
+  - If Tailscale can't connect directly, it relays through DERP, which adds latency. Check with `tailscale ping <host>` ("via DERP" vs a direct address). The 8 s peer timeout has room for that.
+  - LAN play keeps working the same way, with the host's LAN IP.
 
 ## 5. Phase roadmap
 

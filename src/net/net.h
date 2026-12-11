@@ -5,6 +5,8 @@
 #include "net/protocol.h"
 
 // Co-op transport (Phase 3): ENet over UDP, direct IP, exactly one remote player.
+// Internet play is meant to run over Tailscale (join the host's 100.x address or MagicDNS
+// name; Join() resolves host names), so no port forwarding is needed. See README.md.
 // All ENet work happens on one network thread. Other threads talk to it only through the
 // functions below (commands in, a status snapshot out); nothing here touches the game.
 namespace it::net {
@@ -29,7 +31,7 @@ bool Start(const Config& cfg);
 // Listen for one player. bind_ip "" = all interfaces (what real hosting needs; Windows asks
 // to allow it through the firewall the first time); "127.0.0.1" = this PC only (tests).
 void Host(uint16_t port, const std::string& bind_ip = "");
-void Join(const std::string& host, uint16_t port);  // connect to a host
+void Join(const std::string& host, uint16_t port);  // IP or host name (e.g. Tailscale MagicDNS)
 void Disconnect();                                // back to Idle
 void Shutdown();                                  // stop the thread (tools; the DLL never calls it)
 

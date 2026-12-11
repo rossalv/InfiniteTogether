@@ -18,3 +18,15 @@ Close the game first. The mod only *adds* files to `Binaries\Win32`. No game fil
 .\scripts\uninstall.ps1    # restores the folder exactly
 ```
 The log is written to `Binaries\Win32\InfiniteTogether.log`. Press **F8** in game for the overlay.
+
+## Playing together over the internet (Tailscale)
+The mod connects directly by IP. To play over the internet, use [Tailscale](https://tailscale.com) instead of opening ports on your router:
+
+1. Both players install Tailscale and sign in. Either use the same tailnet, or the host shares their PC with the other player from the Tailscale admin console.
+2. The host finds their Tailscale address: `tailscale ip -4` (a `100.x.y.z` address). The MagicDNS machine name works too.
+3. The host clicks **Host** in the overlay (UDP port 7777). The first time, Windows Firewall asks whether to allow the game. Allow it, including on the network type the Tailscale adapter uses (often *Public*).
+4. The other player clicks **Join** and enters the host's `100.x.y.z` address (or MagicDNS name) and port 7777.
+
+No port forwarding is needed. If the connection feels laggy, run `tailscale ping <host>`. "via DERP" means traffic is relayed rather than direct, which adds latency.
+
+On the same home network you can skip Tailscale and join the host's LAN IP instead.

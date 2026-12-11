@@ -67,6 +67,10 @@ uint16_t t_port = 0;
 ULONGLONG t_next_send = 0, t_last_remote = 0;
 uint32_t t_seq = 0;
 
+// Internet play goes over Tailscale, whose tunnel MTU is 1280 bytes (~1252 of UDP payload).
+// ENet's default of 1392 could send datagrams that do not fit, so stay well below it.
+constexpr enet_uint32 kMtu = 1200;
+
 std::string AddrString(const ENetAddress& a) {
   char ip[64] = "?";
   enet_address_get_host_ip(&a, ip, sizeof(ip));
@@ -115,6 +119,7 @@ void DoHost(uint16_t port, const std::string& bind_ip) {
   addr.port = port;
   // 2 peer slots: one player, plus one spare so a third party can be told "session full".
   t_host = enet_host_create(&addr, 2, proto::kChannels, 0, 0);
+  if (t_host) t_host->mtu = kMtu;  // must be set before any peer connects
   if (!t_host) {
     SetPhase(Phase::Error, "cannot listen on UDP port " + std::to_string(port) + " (in use?)");
     return;
@@ -134,6 +139,7 @@ void DoJoin(const std::string& host, uint16_t port) {
   }
   addr.port = port;
   t_host = enet_host_create(nullptr, 1, proto::kChannels, 0, 0);
+  if (t_host) t_host->mtu = kMtu;
   if (!t_host) {
     SetPhase(Phase::Error, "cannot create a UDP socket");
     return;
