@@ -40,7 +40,7 @@ int ReadNativeIndex(uintptr_t fn, size_t num_params, int params_end) {
       !core::SafeRead(fn + kParmsSizeOff, size) || !core::SafeRead(fn + kINativeOff, inative))
     return -1;
   const int aligned_end = (params_end + 3) & ~3;
-  if (num != num_params || size != aligned_end) return -1;
+  if (num != num_params || (size != params_end && size != aligned_end)) return -1;
   if (!(flags & kFuncNative)) return 0;  // script function
   return inative;
 }  // beyond the last child: covers ParmsSize padding we cannot see

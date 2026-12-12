@@ -26,6 +26,12 @@ The mod **discovers** all of these at runtime (`ue/objects.cpp`, `ue/reflection.
 | UStruct::Children | +0x38 |
 | (property-only chains) | +0x58 / +0x5C / +0x60 (PropertyLink etc., unconfirmed) |
 
+## UEnum
+On CL 29795, read-only inspection of Engine.Actor.ECollisionType found a TArray at +0x2C
+immediately after UField. Its 12 consecutive 8-byte FNames ran from COLLIDE_CustomDefault
+to COLLIDE_MAX. Resolve COLLIDE_NoCollision by name at runtime. Actor.SetCollisionType
+and PrimitiveComponent.SetTraceBlocking both have iNative 0. Actor.SetCollision is 262. SetCollisionType has NumParms=1 and ParmsSize=1 (no DWORD padding).
+
 ## UFunction (after UStruct)
 Derived 2026-12-11 by reading `Engine.Actor.Spawn`, `SkeletalMeshComponent.SetSkeletalMesh` and `Actor.XSetLocalLocationAndMoveActor` live with ReadProcessMemory and matching each against its reflected parameters (NumParms/ParmsSize/ReturnValueOffset all matched). Used in `game/call.cpp`, which re-checks NumParms/ParmsSize per function before trusting iNative.
 | Field | Offset | Notes |
@@ -60,3 +66,11 @@ Derived 2026-12-11 by reading `Engine.Actor.Spawn`, `SkeletalMeshComponent.SetSk
 
 Player classes in CitC: controller `XPlayerControllerSPChallenge`, pawn `XHuman > XHumanoid > XPawn > Pawn > Actor`.
 Maps: main menu `XEntry_P`, Clash in the Clouds `DLCA_Master_P`.
+
+### CL 29795 firing failure (diagnostic only)
+The 2026-12-11 off-target AV (+0x771517, caller +0x77BDD3) led to the
+distance test and helper +0x6ADF10. ClassDump names +0x218 Pawn.Controller,
++0x3158 KynapseHandle and +0x48 KynapseHandle.KynapsePointer. live.py
+confirmed a null native pointer on the spawned controllerless XHuman only.
+The helper's fallback can return 0x1A8 for that case, exactly the invalid
+read recorded by the logger. No runtime code uses these addresses.

@@ -14,6 +14,7 @@
 #include "game/call.h"
 #include "game/game_thread.h"
 #include "ue/mem.h"
+#include "ue/names.h"
 #include "ue/objects.h"
 #include "ue/reflection.h"
 
@@ -57,6 +58,11 @@ struct Resolved {
   const call::Function* get_world = nullptr;
   const call::Function* get_floating_rot = nullptr;
   Prop comp, loc, rot, lifespan;
+  const call::Function* set_collision = nullptr;
+  const call::Function* set_trace = nullptr;
+  uintptr_t primitive = 0;
+  Prop components;
+  uint8_t no_collision = 0;
   Prop pawn_cyl, cyl_height;  // Pawn.CylinderComponent, CylinderComponent.CollisionHeight
   Prop pawn_mesh, pawn_controller, physics;  // Pawn.Mesh, Pawn.Controller, Actor.Physics
   Prop attach_set;                           // XPawn.AttachmentSetArchetype (optional)
@@ -75,6 +81,19 @@ struct Resolved {
 // Our actor, not a recycled object at the same address: live in GObjects AND still our class.
 bool Alive(uintptr_t actor) {
   return actor && obj::IsValid(actor) && obj::ClassOf(actor) == g_actor_cls.load();
+}
+
+// UEnum.Names is the TArray<FName> after UField (docs/offsets.md).
+uint8_t NoCollisionType() {
+  const auto type = obj::FindByPath("Engine.Actor.ECollisionType", "Enum");
+  ue::TArrayRaw names{};
+  if (!obj::IsValid(type) || !core::SafeRead(type + 0x2C, names) || !names.data ||
+      names.num < 2 || names.num > 255 || names.max < names.num) return 0;
+  for (uint32_t i = 1; i < names.num; ++i) {
+    if (ue::names::Get(ue::RI32(names.data + i * 8)) == "COLLIDE_NoCollision")
+      return static_cast<uint8_t>(i);
+  }
+  return 0;
 }
 
 bool Resolve() {
@@ -109,6 +128,11 @@ bool Resolve() {
                           ue::reflection::FindProp(actor_cls, "Velocity", r.velocity) &&
                           ue::reflection::FindProp(actor_cls, "Acceleration", r.accel) &&
                           ue::reflection::FindProp(pawn_cls, "AccelRate", r.accel_rate);
+  r.set_collision = call::Describe("Engine.Actor.SetCollisionType");
+  r.set_trace = call::Describe("Engine.PrimitiveComponent.SetTraceBlocking");
+  r.primitive = obj::FindByPath("Engine.PrimitiveComponent", "Class");
+  r.no_collision = NoCollisionType();
+  if (actor_cls) ue::reflection::FindProp(actor_cls, "AllComponents", r.components);
   r.spawn_controller = call::Describe("Engine.Pawn.SpawnDefaultController");
   if (!pawn_props) LOG_WARN("Puppet: Pawn.Mesh/Controller or Actor.Physics not found");
   if (const uintptr_t xpawn = obj::FindByPath("XCore.XPawn", "Class")) {
@@ -128,6 +152,37 @@ bool Resolve() {
          r.get_floating && r.get_world && r.get_floating_rot;
   if (!r.ok) SetLast("cannot resolve SkeletalMeshActorSpawnable / its functions (see log)");
   return r.ok;
+}
+
+// Actor target flags alone did not stop hits. Ask the engine to update its
+// collision structures, then turn off traces on the actor's own primitives.
+bool DisableCollision(uintptr_t actor) {
+  if (!gt::IsGameThread() || !obj::IsValid(actor) || !r.no_collision ||
+      !r.set_collision || r.set_collision->native_index != 0 ||
+      !r.set_trace || r.set_trace->native_index != 0 || !obj::IsValid(r.primitive) ||
+      r.components.offset < 0 || r.components.type != "ArrayProperty") return false;
+  call::Params mode(*r.set_collision);
+  if (!mode.Set("NewCollisionType", r.no_collision) || !call::Invoke(actor, mode)) return false;
+  ue::TArrayRaw list{};
+  uintptr_t items[128];
+  if (!obj::IsValid(actor) ||
+      !core::SafeRead(actor + static_cast<uintptr_t>(r.components.offset), list) ||
+      !list.num || list.num > 128 || list.num > list.max ||
+      !core::SafeCopy(items, reinterpret_cast<const void*>(list.data), list.num * sizeof(uintptr_t)))
+    return false;
+  unsigned changed = 0;
+  for (unsigned i = 0; i < list.num; ++i) {
+    const auto item = items[i];
+    if (!obj::IsValid(item) || obj::OuterOf(item) != actor ||
+        !ue::reflection::IsA(obj::ClassOf(item), r.primitive)) continue;
+    call::Params trace(*r.set_trace);
+    if (!trace.Set("NewBlockZeroExtent", 0u) || !trace.Set("NewBlockNonZeroExtent", 0u) ||
+        !call::Invoke(item, trace)) return false;
+    ++changed;
+  }
+  LOG_INFO("Puppet: COLLIDE_NoCollision=%u, trace blocking disabled on %u primitives",
+           r.no_collision, changed);
+  return changed > 0;
 }
 
 // Both Actor flags share one DWORD on CL 29795. Validate the reflected layout before
@@ -284,7 +339,7 @@ void DoSpawn(const PlayerSnapshot& s, const SpawnSpec& spec) {
       const uintptr_t controller = ue::RPtr(actor + static_cast<uintptr_t>(r.pawn_controller.offset));
       uint8_t physics = 0;
       core::SafeRead(actor + static_cast<uintptr_t>(r.physics.offset), physics);
-      if (!IgnoreProjectiles(actor, cls)) {
+      if (!DisableCollision(actor) || !IgnoreProjectiles(actor, cls)) {
         LOG_ERROR("Puppet: failed to verify projectile flags, removing pawn");
         DoRemove();
         return;
