@@ -214,6 +214,12 @@ Net ids are assigned by the host per pawn it sees (the Phase 4 `ActorRef` identi
 **Risks:** (1) pairing the client's own spawns with the host's (different random spawn points/types) — mitigated by teleporting each paired pawn to the host's position, but if the types differ the pairing must fall back to B; (2) `FreezePawn` may also freeze animation — then use perception toggles or UnPossess (crash risk, Q7); (3) `XKilledBy` called from outside may skip loot/score — to be tested with `call` in the arena; (4) hit detection by health drops also catches damage from other sources on the client (fall damage, explosions the client triggered) — acceptable, it is still the client's doing; (5) latency: the client aims at copies shown ~100 ms in the past; at 20 Hz with interpolation that is small next to arena enemy speeds.
 
 
+### Phase 6 progress (resume here, paused 2026-12-12 at the user's request)
+- [x] Step 1 (code only, 0c96be5, **not tested in-game**): the client can take damage. Instead of making the client's stand-in targetable on the host (needs a pawn, Q7), the host gives each enemy to the nearer player (switch when the other is < 0.75× the distance, held ≥ 3 s; only while the client's State is fresh, same map, alive) and sends `kEnemyTargetsClient` (EnemyEntry flags bit 1, protocol v4). Host: StandardFire is skipped for enemies given to the client. Client: the copies of those enemies keep their weapons (the frozen pawn's own AI aims at the client); all other local enemies stay silent. Melee enemies cannot hurt the client yet. fakepeer host: `--target-client <n>` gives its first n enemies to the client.
+- [ ] Next session (needs the user's OK to launch the game; the user gets it to the CitC hub or allows ~6 menu keys): test step 1 vs `fakepeer host ... --target-client 2` with `god off` (client health drops only from those two; "shots blocked" counts the rest), and the host side vs `fakepeer join` standing near enemies. Verify with screenshots, not only the log.
+- [ ] Walk/attack animations on client copies: FreezePawn freezes the pose. Experiments to try: unfrozen copies driven by per-frame teleports (does the AI fight it, does the speed blend animate), or keep frozen and drive the mesh's locomotion inputs.
+- [ ] Two-PC test with a new package (0.5.0 is protocol v3 and no longer matches).
+
 ## 2. Old vs. Legacy target
 
 **Recommendation: target Legacy Edition (build 26635214), and freeze a copy of it for development.**
