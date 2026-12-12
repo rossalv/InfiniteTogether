@@ -7,6 +7,7 @@ namespace it::core::crash {
 namespace {
 
 HANDLE g_file;
+DWORD g_host, g_host_size;
 std::atomic_flag g_busy{};
 
 // No CRT formatting, heap, log mutex, loader traversal or reads from faulting addresses.
@@ -92,6 +93,26 @@ LONG CALLBACK Observe(EXCEPTION_POINTERS* e) {
   line.Hex(reinterpret_cast<DWORD>(ex.ExceptionAddress));
   line.Add(" module=");
   Location(ex.ExceptionAddress);
+  // x86: capture only code locations in the host image. A leaf function can
+  // save registers before the return address. These are candidates, not a backtrace.
+  if (ex.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && ex.NumberParameters >= 2) {
+    line.Add(" access=");
+    line.Hex(ex.ExceptionInformation[1]);
+    DWORD words[32];
+    SIZE_T copied = 0;
+    if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(e->ContextRecord->Esp),
+                          words, sizeof(words), &copied) && copied == sizeof(words)) {
+      int found = 0;
+      for (DWORD i = 0; i < ARRAYSIZE(words) && found < 8; ++i) {
+        if (words[i] - g_host >= g_host_size) continue;
+        line.Add(" stack[");
+        line.Number(i);
+        line.Add("]=exe+");
+        line.Hex(words[i] - g_host);
+        ++found;
+      }
+    }
+  }
   line.Add(" last=");
   line.Add(last.load());
   line.Add("\r\n");
@@ -106,6 +127,11 @@ LONG CALLBACK Observe(EXCEPTION_POINTERS* e) {
 
 bool Install(void* file) {
   g_file = file;
+  MODULEINFO info{};
+  if (GetModuleInformation(GetCurrentProcess(), GetModuleHandleW(nullptr), &info, sizeof(info))) {
+    g_host = reinterpret_cast<DWORD>(info.lpBaseOfDll);
+    g_host_size = info.SizeOfImage;
+  }
   return AddVectoredExceptionHandler(1, Observe) != nullptr;
 }
 
