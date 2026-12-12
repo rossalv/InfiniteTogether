@@ -533,6 +533,7 @@ struct GtCopy {
 };
 std::unordered_map<uint16_t, GtCopy> g_gt;
 std::unordered_map<uintptr_t, bool> g_no_fire;  // game thread: pawns whose weapons may not fire
+std::unordered_map<uintptr_t, bool> g_fighting;  // game thread: copies unfrozen to fight us
 uint32_t g_hit_seq = 0;
 ULONGLONG g_next_freeze = 0;
 
@@ -573,6 +574,7 @@ void ClientFrame() {
           if (Same(f)) Freeze(f.ptr, false);
         g_frozen.clear();
         g_no_fire.clear();
+        g_fighting.clear();
         g_gt.clear();
       }
       return;
@@ -587,15 +589,31 @@ void ClientFrame() {
   if (refreeze) {
     g_next_freeze = now + 500;
     g_no_fire.clear();
-    // Copies of host enemies the host gave to us (Phase 6) keep their weapons: our game's own
-    // AI aims them at us. Every other local enemy stays silent.
+    // Copies of host enemies the host gave to us (Phase 6) are NOT frozen: a frozen pawn's AI
+    // never starts fighting (verified 2026-12-12: frozen from spawn, 0 shots in 60 s; unfrozen,
+    // copy #1 fired at once). They fight with our game's own AI (aimed at us, animated) while
+    // step 3 below keeps them where the host's enemy is. Every other local enemy stays frozen
+    // and silent.
     std::unordered_map<uintptr_t, bool> may_fire;
     for (const Drive& d : drive)
       if (d.targets_client && !d.dead) may_fire[d.local.ptr] = true;
     for (const Ref& f : frozen) {
       if (!Same(f)) continue;
-      if (!may_fire.count(f.ptr)) g_no_fire[f.ptr] = true;
-      if (Field<float>(f.ptr, r.health) > 0.f && Field<uintptr_t>(f.ptr, r.controller)) Freeze(f.ptr, true);
+      const bool fights = may_fire.count(f.ptr) != 0;
+      if (!fights) g_no_fire[f.ptr] = true;
+      if (Field<float>(f.ptr, r.health) <= 0.f || !Field<uintptr_t>(f.ptr, r.controller)) continue;
+      const bool was = g_fighting.count(f.ptr) != 0;
+      if (fights && !was) {
+        g_fighting[f.ptr] = true;
+        Freeze(f.ptr, false);
+        LOG_INFO("[combat] client: %s fights us now (unfrozen)", obj::NameOf(f.ptr).c_str());
+      } else if (!fights) {
+        if (was) {
+          g_fighting.erase(f.ptr);
+          LOG_INFO("[combat] client: %s no longer fights us (frozen)", obj::NameOf(f.ptr).c_str());
+        }
+        Freeze(f.ptr, true);
+      }
     }
   }
   for (const Drive& d : drive) {
@@ -649,7 +667,7 @@ void ClientFrame() {
         hit.flags = 0;
         net::SendGame(proto::Encode(hit), true);
         g.last_sent = hit.seq;
-        Freeze(p, true);  // the hit reaction just unfroze it
+        if (!d.targets_client) Freeze(p, true);  // the hit reaction just unfroze it
         {
           std::lock_guard lock(g_mu);
           ++g_status.hits_applied;  // client: hits sent
@@ -685,7 +703,8 @@ void ClientFrame() {
       struct V { float x, y, z; } v{loc[0], loc[1], loc[2]};
       struct R { int32_t p, y, r; } rr{rot[0], rot[1], rot[2]};
       if (l.SetAt(0, v)) call::Invoke(p, l);
-      if (q.SetAt(0, rr)) call::Invoke(p, q);
+      // A copy that fights us turns to aim at us itself; only the frozen ones copy the yaw.
+      if (!d.targets_client && q.SetAt(0, rr)) call::Invoke(p, q);
     }
   }
 }
