@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <mutex>
@@ -129,6 +130,32 @@ bool Resolve() {
   return r.ok;
 }
 
+// Both Actor flags share one DWORD on CL 29795. Validate the reflected layout before
+// touching our new instance. Never write the template or any other bits in the word.
+bool IgnoreProjectiles(uintptr_t actor, uintptr_t cls) {
+  constexpr uintptr_t kBoolMask = 0x58;  // UBoolProperty metadata, docs/offsets.md
+  auto resolve = [](uintptr_t type, const char* name, Prop& prop, uint32_t& mask) {
+    return ue::reflection::FindProp(type, name, prop) && prop.type == "BoolProperty" &&
+           prop.elem_size == 4 && prop.offset > 0 && obj::IsValid(prop.ptr) &&
+           core::SafeRead(prop.ptr + kBoolMask, mask) && std::has_single_bit(mask);
+  };
+  Prop target, blocks;
+  uint32_t a{}, b{};
+  if (!gt::IsGameThread() || !obj::IsValid(cls) ||
+      !resolve(cls, "bProjTarget", target, a) || !resolve(cls, "bBlocksBullets", blocks, b) ||
+      target.offset != blocks.offset || a == b || !obj::IsValid(actor) || obj::ClassOf(actor) != cls)
+    return false;
+  const auto addr = actor + static_cast<uintptr_t>(target.offset);
+  uint32_t before{}, after{};
+  if (!core::SafeRead(addr, before)) return false;
+  const uint32_t desired = before & ~(a | b);
+  if ((before != desired && !core::SafeWrite(addr, desired)) ||
+      !core::SafeRead(addr, after) || after != desired) return false;
+  LOG_INFO("Puppet: bProjTarget=%08X bBlocksBullets=%08X masks @+0x%X: %08X -> %08X",
+           a, b, target.offset, before, after);
+  return true;
+}
+
 // Calls a no-argument getter that returns a struct (game thread).
 template <typename T>
 T GetVia(const call::Function* f, uintptr_t actor) {
@@ -151,6 +178,8 @@ std::string Spaces(const char* who, uintptr_t actor, uintptr_t loc_off) {
                 who, priv.x, priv.y, priv.z, l.x, l.y, l.z, f.x, f.y, f.z, w.x, w.y, w.z);
   return buf;
 }
+
+void DoRemove();
 
 void DoSpawn(const PlayerSnapshot& s, const SpawnSpec& spec) {
   core::crash::last = "puppet.DoSpawn";
@@ -209,6 +238,7 @@ void DoSpawn(const PlayerSnapshot& s, const SpawnSpec& spec) {
     if (!call::Invoke(pc, p) || !p.Get("ReturnValue", actor) || !obj::IsValid(actor) ||
         obj::ClassOf(actor) != cls)
       return SetLast("Spawn returned nothing");
+    if (actor == tmpl || actor == pawn || actor == pc) return SetLast("spawn returned existing actor");
     g_actor_cls = cls;
     g_actor = actor;
     const uintptr_t comp_off = static_cast<uintptr_t>(is_pawn ? r.pawn_mesh.offset : r.comp.offset);
@@ -254,7 +284,12 @@ void DoSpawn(const PlayerSnapshot& s, const SpawnSpec& spec) {
       const uintptr_t controller = ue::RPtr(actor + static_cast<uintptr_t>(r.pawn_controller.offset));
       uint8_t physics = 0;
       core::SafeRead(actor + static_cast<uintptr_t>(r.physics.offset), physics);
-      extra = "; controller " + (controller ? obj::FullName(controller) : std::string("none")) +
+      if (!IgnoreProjectiles(actor, cls)) {
+        LOG_ERROR("Puppet: failed to verify projectile flags, removing pawn");
+        DoRemove();
+        return;
+      }
+      extra += "; controller " + (controller ? obj::FullName(controller) : std::string("none")) +
               "; physics " + std::to_string(physics);
     }
     char buf[512];
