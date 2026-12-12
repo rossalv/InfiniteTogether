@@ -15,7 +15,9 @@
 
 #include "core/crash.h"
 #include "core/log.h"
+#include "core/paths.h"
 #include "core/safe_read.h"
+#include "game/assign.h"
 #include "game/call.h"
 #include "game/game_thread.h"
 #include "net/net.h"
@@ -47,6 +49,7 @@ struct Resolved {
   Prop controller, health, health_max, shield, loc, rot, archetype, delete_me;
   uint32_t delete_mask = 0;
   Prop instigator;                            // Actor.Instigator (who fires a weapon)
+  Prop velocity;                              // Actor.Velocity (optional: copy animation)
   const call::Function* freeze = nullptr;     // XPawn.FreezePawn(bEnabled)
   const call::Function* set_loc = nullptr;    // Actor.XSetFloatingLocationAndMoveActor
   const call::Function* set_rot = nullptr;    // Actor.XSetFloatingRotationAndMoveActor
@@ -86,6 +89,7 @@ bool Resolve() {
                      rf::FindProp(object, "ObjectArchetype", x.archetype);
   BoolMask(actor, "bDeleteMe", x.delete_me, x.delete_mask);  // optional
   rf::FindProp(actor, "Instigator", x.instigator);           // optional (client fire block)
+  if (!rf::FindProp(actor, "Velocity", x.velocity) || x.velocity.type != "StructProperty") x.velocity = {};
   x.freeze = call::Describe("XCore.XPawn.FreezePawn");
   x.set_loc = call::Describe("Engine.Actor.XSetFloatingLocationAndMoveActor");
   x.set_rot = call::Describe("Engine.Actor.XSetFloatingRotationAndMoveActor");
@@ -168,6 +172,25 @@ struct Enemy {
   bool alive = true;
   bool targets_client = false;  // Phase 6: given to the client player (see kEnemyTargetsClient)
   ULONGLONG target_since = 0;
+  // Phase 6 target choice inputs (game/assign.h).
+  float prev_health = -1;
+  ULONGLONG hit_by_host = 0, hit_by_client = 0;
+  // Ownership flip (protocol 5): the client's reports of this enemy while it owns it.
+  struct Owned {
+    ULONGLONG t = 0;  // local receive time
+    float loc[3] = {};
+    int32_t yaw = 0;
+    float vel[3] = {};
+  } oa, ob;
+  int owned_samples = 0;
+};
+
+// Host role, ownership flip: an enemy the client owns, as the game thread drives our pawn.
+struct HostDrive {
+  uint16_t id = 0;
+  Ref ref;
+  Enemy::Owned a, b;  // the client's two newest reports (b newest)
+  int samples = 0;
 };
 
 // What the game thread learns from applying hits, by net id.
@@ -197,11 +220,24 @@ void SetHostBlock(std::vector<uintptr_t> v) {
   g_host_block = std::move(v);
 }
 
-// Phase 6 target choice: an enemy goes to the other player only when that one is clearly
-// nearer (distance ratio below kSwitchRatio) and the last change is kHoldMs old.
-constexpr float kSwitchRatio = 0.75f;
-constexpr ULONGLONG kHoldMs = 3000;
-constexpr float kDriftMax = 400.f;  // client: a fighting copy may wander this far from the host's
+// Host role, ownership flip (protocol 5): published by the sampler, used by HostFrame.
+std::mutex g_host_drive_mu;
+std::vector<HostDrive> g_host_drive;
+bool g_host_drive_on = false;
+// Host role: wave as we see it (see SendStates).
+int32_t g_wave = 0;
+uint8_t g_wave_phase = 0;
+int g_wave_left = -1;
+uint32_t g_wave_session = 0;
+// Both roles: our own player's life, for PlayerEvent Died/Respawned.
+int g_life = -1;  // -1 unknown, 0 dead, 1 alive
+ULONGLONG g_dead_since = 0;
+
+void Freeze(uintptr_t pawn, bool on);  // client section
+
+// Client: the copy of an enemy we own fights by itself. Only if it ends up this far from where
+// the host last had it (a desync, not normal movement: the host follows our copy) is it moved.
+constexpr float kDesyncSnap = 2000.f;
 float Dist2(const float a[3], const float b[3]) {
   float d = 0;
   for (int i = 0; i < 3; ++i) d += (a[i] - b[i]) * (a[i] - b[i]);
@@ -217,6 +253,47 @@ void SetLast(const char* fmt, ...) {
   LOG_INFO("[combat] %s", buf);
   std::lock_guard lock(g_mu);
   g_status.last = buf;
+}
+
+// A short line for the overlay about the other player (died, respawned, restarted the wave).
+void SetNotice(const char* fmt, ...) {
+  char buf[200];
+  va_list ap;
+  va_start(ap, fmt);
+  std::vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  LOG_INFO("[combat] notice: %s", buf);
+  std::lock_guard lock(g_mu);
+  g_status.notice = buf;
+  g_status.notice_ms = GetTickCount64();
+}
+
+// ---- copy animation option (Phase 6, unverified in-game) ------------------------------------
+// A frozen copy slides to its positions in its idle pose. With this on, the mod also writes the
+// other PC's Actor.Velocity into the frozen copy every frame, in the hope that the game's
+// speed-driven animation blend then plays walk/run. Off by default until seen working.
+bool g_copy_velocity = false;
+bool g_copy_velocity_loaded = false;
+bool CopyVelocityOn() {
+  if (!g_copy_velocity_loaded) {
+    g_copy_velocity_loaded = true;
+    g_copy_velocity = GetPrivateProfileIntW(L"Combat", L"CopyVelocity", 0,
+                                            (core::paths::SelfDir() + L"\\InfiniteTogether.ini").c_str()) != 0;
+  }
+  return g_copy_velocity;
+}
+void WriteVelocity(uintptr_t pawn, const float v[3]) {
+  if (r.velocity.offset < 0 || !CopyVelocityOn()) return;
+  float c[3];
+  for (int i = 0; i < 3; ++i) c[i] = std::isfinite(v[i]) ? std::clamp(v[i], -2000.f, 2000.f) : 0.f;
+  core::SafeCopy(reinterpret_cast<void*>(pawn + static_cast<uintptr_t>(r.velocity.offset)), c, sizeof(c));
+}
+void ReadVec(uintptr_t o, const Prop& p, float out[3]) {
+  out[0] = out[1] = out[2] = 0.f;
+  if (p.offset < 0) return;
+  float v[3] = {};
+  core::SafeCopy(v, reinterpret_cast<const void*>(o + static_cast<uintptr_t>(p.offset)), sizeof(v));
+  for (int i = 0; i < 3; ++i) out[i] = std::isfinite(v[i]) ? v[i] : 0.f;
 }
 
 void Reset(const char* why) {
@@ -308,6 +385,12 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
   const bool client_ok = ns.has_remote && ns.remote.has_pawn && ns.remote.map == s.map &&
                          ns.remote_age_ms < 2000 && ns.remote.health > 0.f;
   std::vector<uintptr_t> block;
+  std::vector<Enemy*> live;
+  std::vector<proto::EnemyEntry> entries;
+  std::vector<HostDrive> drive;
+  int vanished = 0;
+  const int before = static_cast<int>(std::count_if(g_enemies.begin(), g_enemies.end(),
+                                                    [](const Enemy& e) { return e.alive; }));
   proto::EnemyStates batch;
   batch.time_ms = net::NowMs();
   auto flush = [&] {
@@ -323,6 +406,7 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
     const uintptr_t ctrl = same ? Field<uintptr_t>(e.ref.ptr, r.controller) : 0;
     if (!same || health <= 0.f || !ctrl) {
       e.alive = false;
+      if (!same) ++vanished;
       proto::EnemyDeath d;
       d.id = e.id;
       uintptr_t killer = 0;
@@ -353,31 +437,101 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
     const float shield = Field<float>(e.ref.ptr, r.shield);
     en.shield = std::isfinite(shield) ? shield : 0.f;
     en.flags = proto::kEnemyAlive;
-    {
-      bool want = false;
-      if (client_ok) {
-        const float dh = Dist2(en.loc, s.location), dc = Dist2(en.loc, ns.remote.loc);
-        const float k2 = kSwitchRatio * kSwitchRatio;
-        want = e.targets_client ? !(dh < k2 * dc) : (dc < k2 * dh);
-      }
-      if (want != e.targets_client && (!client_ok || now - e.target_since >= kHoldMs)) {
-        e.targets_client = want;
-        e.target_since = now;
-        SetLast("enemy #%u now targets the %s", e.id, want ? "client" : "host");
-      }
-    }
-    if (e.targets_client) {
-      en.flags |= proto::kEnemyTargetsClient;
-      block.push_back(e.ref.ptr);
-    }
+    ReadVec(e.ref.ptr, r.velocity, en.vel);
+    // A health drop the client's hits do not explain is the host's (or the world's) doing.
+    if (e.prev_health >= 0.f && health < e.prev_health - 0.5f && now - e.hit_by_client > 400)
+      e.hit_by_host = now;
+    e.prev_health = health;
     {
       std::lock_guard lock(g_mu);
       if (auto h = g_hits.find(e.id); h != g_hits.end()) en.last_hit_seq = h->second.last_seq;
     }
+    live.push_back(&e);
+    entries.push_back(en);
+  }
+  // Who fights whom (game/assign.h): nearer player with hysteresis, aggro toward whoever hit it
+  // last, balance between the players.
+  {
+    std::vector<assign::Enemy> in;
+    in.reserve(live.size());
+    for (size_t i = 0; i < live.size(); ++i) {
+      assign::Enemy a;
+      a.id = live[i]->id;
+      std::memcpy(a.loc, entries[i].loc, sizeof(a.loc));
+      a.alive = true;
+      a.to_client = live[i]->targets_client;
+      a.since_ms = live[i]->target_since;
+      a.last_hit_by_host_ms = live[i]->hit_by_host;
+      a.last_hit_by_client_ms = live[i]->hit_by_client;
+      in.push_back(a);
+    }
+    assign::Players pl;
+    std::memcpy(pl.host, s.location, sizeof(pl.host));
+    std::memcpy(pl.client, ns.remote.loc, sizeof(pl.client));
+    pl.client_ok = client_ok;
+    assign::Update(in, pl, now);
+    for (size_t i = 0; i < live.size(); ++i) {
+      Enemy& e = *live[i];
+      if (in[i].to_client != e.targets_client) {
+        e.owned_samples = 0;  // a new owner: forget the old owner's reports
+        SetLast("enemy #%u now targets the %s", e.id, in[i].to_client ? "client" : "host");
+      }
+      e.targets_client = in[i].to_client;
+      e.target_since = in[i].since_ms;
+      if (e.targets_client) {
+        entries[i].flags |= proto::kEnemyTargetsClient;
+        block.push_back(e.ref.ptr);
+        // Ownership flip: while the client's reports are fresh, its copy is the real one and
+        // ours follows it (frozen, moved every frame by HostFrame).
+        if (e.owned_samples > 0 && now - e.ob.t < 1000) {
+          HostDrive hd;
+          hd.ref = e.ref;
+          hd.id = e.id;
+          hd.a = e.oa;
+          hd.b = e.ob;
+          hd.samples = e.owned_samples;
+          drive.push_back(hd);
+        }
+      }
+    }
+  }
+  for (const auto& en : entries) {
     batch.enemies.push_back(en);
     if (batch.enemies.size() == proto::kMaxEnemiesPerPacket) flush();
   }
   flush();
+  {
+    std::lock_guard lock(g_host_drive_mu);
+    g_host_drive = std::move(drive);
+    g_host_drive_on = true;
+  }
+  // Wave state from what we see (the game's own wave counter is not read yet): a wave starts
+  // when enemies appear and is cleared when the last one dies. Restart: every tracked enemy
+  // vanished at once without dying (the level was reset), see PLAN.md Phase 6.
+  {
+    const uint8_t phase = alive > 0 ? 1 : (g_wave > 0 ? 2 : 0);
+    if (phase == 1 && g_wave_phase != 1) ++g_wave;
+    if (vanished > 0 && vanished == before && alive == 0) {
+      proto::PlayerEvent ev;
+      ev.kind = proto::PlayerEventKind::WaveRestart;
+      ev.wave = g_wave;
+      ev.map = s.map;
+      net::SendGame(proto::Encode(ev), true);
+      SetNotice("wave restarted here (%d enemies reset): the client should restart too", vanished);
+      if (g_wave > 0) --g_wave;  // the same wave comes again
+    }
+    if (phase != g_wave_phase || alive != g_wave_left || ns.session != g_wave_session) {
+      g_wave_phase = phase;
+      g_wave_left = alive;
+      g_wave_session = ns.session;
+      proto::WaveState w;
+      w.arena = s.map;
+      w.wave = g_wave;
+      w.phase = phase;
+      w.enemies_left = alive;
+      net::SendGame(proto::Encode(w), true);
+    }
+  }
   // Dead enemies are forgotten once announced; their ids are never reused.
   std::erase_if(g_enemies, [](const Enemy& e) { return !e.alive; });
   SetHostBlock(std::move(block));
@@ -425,6 +579,7 @@ void ApplyHit(Ref ref, uint16_t id, uint32_t seq, float hd, float sd, uintptr_t 
     LOG_WARN("[combat] enemy #%u: health 0 but cannot call XKilledBy", id);
     return;
   }
+  Freeze(p, false);  // it may be frozen because the client owns it (HostFrame)
   call::Params params(*r.killed_by);
   params.Set("EventInstigator", static_cast<uint32_t>(pc));
   const bool ok = call::Invoke(p, params);
@@ -444,6 +599,32 @@ void HandleClientMessages(uintptr_t pc) {
       ++g_status.msgs_received;
     }
     const auto type = proto::PeekType(m.data(), m.size());
+    if (type == proto::Type::OwnedStates) {
+      proto::OwnedStates os;
+      if (!proto::Decode(m.data(), m.size(), os)) continue;
+      for (const auto& o : os.enemies) {
+        auto e = std::find_if(g_enemies.begin(), g_enemies.end(),
+                              [&](const Enemy& x) { return x.id == o.id && x.alive; });
+        if (e == g_enemies.end() || !e->targets_client) continue;  // not (or no longer) theirs
+        if (e->owned_samples == 0)
+          SetLast("enemy #%u: the client's copy leads now (ours follows it)", e->id);
+        e->oa = e->ob;
+        e->ob.t = now;
+        std::memcpy(e->ob.loc, o.loc, sizeof(o.loc));
+        e->ob.yaw = o.yaw;
+        std::memcpy(e->ob.vel, o.vel, sizeof(o.vel));
+        if (e->owned_samples == 0) e->oa = e->ob;
+        e->owned_samples = std::min(e->owned_samples + 1, 2);
+      }
+      continue;
+    }
+    if (type == proto::Type::PlayerEvent) {
+      proto::PlayerEvent ev;
+      if (!proto::Decode(m.data(), m.size(), ev)) continue;
+      if (ev.kind == proto::PlayerEventKind::Died) SetNotice("the client player died");
+      else if (ev.kind == proto::PlayerEventKind::Respawned) SetNotice("the client player is back");
+      continue;  // WaveRestart comes only from the host
+    }
     if (type != proto::Type::Hit) continue;  // Fire: cosmetic, later
     proto::Hit h;
     if (!proto::Decode(m.data(), m.size(), h)) continue;
@@ -455,6 +636,7 @@ void HandleClientMessages(uintptr_t pc) {
       continue;
     }
     tokens -= 1;
+    e->hit_by_client = now;
     // A single hit never does more than the enemy's whole health (+ a shield's worth).
     const float cap = std::max(e->health_max, 1.f);
     const float hd = std::min(h.health_damage, cap), sd = std::min(h.shield_damage, cap);
@@ -482,6 +664,7 @@ struct Sample {
 
 struct Copy {  // sampler thread
   uint16_t id = 0;
+  float vel[3] = {};  // the host's Actor.Velocity for it (copy animation)
   std::string archetype;
   uint16_t order = 0;
   float health_max = 0, health = 0, shield = 0;
@@ -512,6 +695,7 @@ struct Drive {
   uint32_t acked = 0;
   bool dead = false;
   bool targets_client = false;
+  float vel[3] = {};
 };
 
 std::map<uint16_t, Copy> g_copies;          // sampler thread
@@ -701,13 +885,15 @@ void ClientFrame() {
         std::memcpy(loc, d.b.loc, sizeof(loc));
       }
       if (d.targets_client) {
-        // A fighting copy moves by itself. Teleporting it every frame keeps it falling
-        // (PHYS_Falling, BaseChange every frame) and it never shoots (seen 2026-12-12), so it
-        // is only pulled back when it drifts far from the host's enemy, at most once a second.
+        // We own this enemy (protocol 5): our copy fights by itself and the host's pawn follows
+        // it, so the host's position is our own echoed back. Teleporting it every frame kept it
+        // falling and it never shot (seen 2026-12-12). Only a real desync (far apart for a
+        // while) is corrected, at most every 3 s.
         float cur[3] = {};
         core::SafeCopy(cur, reinterpret_cast<const void*>(p + static_cast<uintptr_t>(r.loc.offset)), 12);
-        if (Dist2(cur, loc) < kDriftMax * kDriftMax || now - g.last_snap < 1000) continue;
+        if (Dist2(cur, loc) < kDesyncSnap * kDesyncSnap || now - g.last_snap < 3000) continue;
         g.last_snap = now;
+        LOG_WARN("[combat] client: our copy of enemy #%u is far from the host's: moved back", d.id);
       }
       call::Params l(*r.set_loc), q(*r.set_rot);
       const int32_t rot[3] = {0, yaw, 0};
@@ -716,6 +902,7 @@ void ClientFrame() {
       if (l.SetAt(0, v)) call::Invoke(p, l);
       // A copy that fights us turns to aim at us itself; only the frozen ones copy the yaw.
       if (!d.targets_client && q.SetAt(0, rr)) call::Invoke(p, q);
+      if (!d.targets_client) WriteVelocity(p, d.vel);
     }
   }
 }
@@ -848,6 +1035,7 @@ void HandleHostMessages() {
           c.health = e.health;
           c.shield = e.shield;
           c.acked = e.last_hit_seq;
+          std::memcpy(c.vel, e.vel, sizeof(c.vel));
           const bool tc = (e.flags & proto::kEnemyTargetsClient) != 0;
           if (tc != c.targets_client) {
             c.targets_client = tc;
@@ -872,10 +1060,61 @@ void HandleHostMessages() {
                 d.killer == 1 ? "us" : d.killer == 0 ? "host" : "other");
         break;
       }
+      case proto::Type::WaveState: {
+        proto::WaveState w;
+        if (!proto::Decode(m.data(), m.size(), w)) break;
+        std::lock_guard lock(g_mu);
+        g_status.wave = w.wave;
+        g_status.wave_phase = w.phase;
+        g_status.wave_left = w.enemies_left;
+        break;
+      }
+      case proto::Type::PlayerEvent: {
+        proto::PlayerEvent ev;
+        if (!proto::Decode(m.data(), m.size(), ev)) break;
+        if (ev.kind == proto::PlayerEventKind::Died) {
+          SetNotice("the host player died");
+        } else if (ev.kind == proto::PlayerEventKind::Respawned) {
+          SetNotice("the host player is back");
+        } else if (ev.kind == proto::PlayerEventKind::WaveRestart) {
+          // The host's wave was reset: its enemies are gone and come back with new ids. Ours
+          // are now out of step; the player has to restart here too (no verified way yet to
+          // do that from the mod).
+          ClientReset("host restarted the wave");
+          SetNotice("the host restarted the wave: press Esc > Restart Checkpoint here too");
+        }
+        break;
+      }
       default:
         break;
     }
   }
+}
+
+// Sampler thread: our copies of the enemies we own, as our game moves them (protocol 5).
+void SendOwned() {
+  proto::OwnedStates os;
+  os.time_ms = net::NowMs();
+  auto flush = [&] {
+    if (os.enemies.empty()) return;
+    net::SendGame(proto::Encode(os), false);
+    os.enemies.clear();
+  };
+  for (const auto& [id, c] : g_copies) {
+    if (c.dead || !c.targets_client || !c.local.ptr || !Same(c.local)) continue;
+    const uintptr_t p = c.local.ptr;
+    if (!(Field<float>(p, r.health) > 0.f)) continue;
+    proto::OwnedEntry o;
+    o.id = id;
+    ReadVec(p, r.loc, o.loc);
+    int32_t rot[3] = {};
+    core::SafeCopy(rot, reinterpret_cast<const void*>(p + static_cast<uintptr_t>(r.rot.offset)), 12);
+    o.yaw = rot[1];
+    ReadVec(p, r.velocity, o.vel);
+    os.enemies.push_back(o);
+    if (os.enemies.size() == proto::kMaxEnemiesPerPacket) flush();
+  }
+  flush();
 }
 
 void ClientTick(const PlayerSnapshot& s) {
@@ -890,6 +1129,7 @@ void ClientTick(const PlayerSnapshot& s) {
     ScanLocal(s.map);
   }
   Pair();
+  SendOwned();
   std::vector<Drive> drive;
   int alive = 0, paired = 0;
   for (const auto& [id, c] : g_copies) {
@@ -907,6 +1147,7 @@ void ClientTick(const PlayerSnapshot& s) {
     d.acked = c.acked;
     d.dead = c.dead;
     d.targets_client = c.targets_client;
+    std::memcpy(d.vel, c.vel, sizeof(d.vel));
     drive.push_back(d);
   }
   // Dead host enemies stay a few seconds (so the game thread sees `dead` and kills the copy);
@@ -933,6 +1174,100 @@ void ClientTick(const PlayerSnapshot& s) {
   g_status.tracked = static_cast<int>(g_locals.size());
   g_status.alive = alive;
   g_status.spawns_sent = static_cast<uint32_t>(paired);  // client: paired copies
+}
+
+// Host role, game thread, every frame: our pawns of enemies the client owns follow the client's
+// copy (frozen, weapon blocked by OnStandardFire, moved 100 ms in the past between the two
+// newest reports). A pawn that leaves the list (back to us, reports stale, dead) is unfrozen.
+std::unordered_map<uintptr_t, Ref> g_host_frozen;  // game thread
+ULONGLONG g_host_next_freeze = 0;                   // game thread
+void HostFrame() {
+  std::vector<HostDrive> drive;
+  bool on = false;
+  {
+    std::lock_guard lock(g_host_drive_mu);
+    drive = g_host_drive;
+    on = g_host_drive_on;
+  }
+  core::crash::last = "combat.host_frame";
+  const ULONGLONG now = GetTickCount64();
+  const bool refreeze = now >= g_host_next_freeze;  // a hit reaction unfreezes (PLAN Phase 5)
+  if (refreeze) g_host_next_freeze = now + 500;
+  std::unordered_map<uintptr_t, bool> keep;
+  if (on) {
+    for (const HostDrive& d : drive) {
+      if (!Same(d.ref)) continue;
+      const uintptr_t p = d.ref.ptr;
+      if (!(Field<float>(p, r.health) > 0.f) || !Field<uintptr_t>(p, r.controller)) continue;
+      keep[p] = true;
+      if (!g_host_frozen.count(p)) {
+        g_host_frozen[p] = d.ref;
+        Freeze(p, true);
+        LOG_INFO("[combat] host: enemy #%u follows the client's copy (frozen)", d.id);
+      } else if (refreeze) {
+        Freeze(p, true);
+      }
+      if (!r.set_loc || !r.set_rot) continue;
+      float loc[3];
+      int32_t yaw = d.b.yaw;
+      const double rt = static_cast<double>(now) - 100.0;
+      if (d.samples > 1 && d.b.t > d.a.t) {
+        double f = (rt - static_cast<double>(d.a.t)) / static_cast<double>(d.b.t - d.a.t);
+        f = std::clamp(f, 0.0, 1.25);
+        for (int i = 0; i < 3; ++i) loc[i] = d.a.loc[i] + static_cast<float>(f) * (d.b.loc[i] - d.a.loc[i]);
+        const int32_t dy = static_cast<int16_t>(static_cast<uint16_t>((d.b.yaw - d.a.yaw) & 0xFFFF));
+        yaw = d.a.yaw + static_cast<int32_t>(f * dy);
+      } else {
+        std::memcpy(loc, d.b.loc, sizeof(loc));
+      }
+      call::Params l(*r.set_loc), q(*r.set_rot);
+      struct V { float x, y, z; } v{loc[0], loc[1], loc[2]};
+      struct R { int32_t p, y, r; } rr{0, yaw, 0};
+      if (l.SetAt(0, v)) call::Invoke(p, l);
+      if (q.SetAt(0, rr)) call::Invoke(p, q);
+      WriteVelocity(p, d.b.vel);
+    }
+  }
+  for (auto it = g_host_frozen.begin(); it != g_host_frozen.end();) {
+    if (keep.count(it->first)) {
+      ++it;
+      continue;
+    }
+    if (Same(it->second)) {
+      Freeze(it->first, false);
+      LOG_INFO("[combat] host: %s runs on our AI again (unfrozen)", obj::NameOf(it->first).c_str());
+    }
+    it = g_host_frozen.erase(it);
+  }
+}
+
+void HostOff() {
+  std::lock_guard lock(g_host_drive_mu);
+  g_host_drive_on = false;
+  g_host_drive.clear();
+}
+
+// Both roles, sampler thread: tell the other PC when our player dies and comes back.
+void TrackLife(const PlayerSnapshot& s) {
+  const bool alive = s.has_pawn && s.has_health && s.health > 0.f;
+  const int life = alive ? 1 : 0;
+  const ULONGLONG now = GetTickCount64();
+  if (g_life == -1) {
+    g_life = life;
+    return;
+  }
+  if (life == g_life) return;
+  // "No pawn" also happens in menus and loading screens: only report a death we saw (health
+  // reached 0), and a respawn after one.
+  if (life == 0 && !(s.has_pawn && s.has_health)) return;
+  g_life = life;
+  proto::PlayerEvent ev;
+  ev.kind = alive ? proto::PlayerEventKind::Respawned : proto::PlayerEventKind::Died;
+  ev.wave = g_wave;
+  ev.map = s.map;
+  net::SendGame(proto::Encode(ev), true);
+  if (!alive) g_dead_since = now;
+  SetLast("we %s", alive ? "are alive again" : "died");
 }
 
 // Both roles: one StandardFire event hook (client: copies of host enemies; host: enemies
@@ -969,19 +1304,32 @@ void Tick(const PlayerSnapshot& s) {
       gt::AddFrameCallback(&ClientFrame);
       LOG_INFO("[combat] client: frame callback installed");
     }
+    HostOff();
+    TrackLife(s);
     ClientTick(s);
     return;
   }
   ClientOff();
   if (!g_copies.empty() || !g_locals.empty()) ClientReset(connected ? "no pawn" : "not connected");
+  if (!connected) g_life = -1;
+  else TrackLife(s);
   if (!connected || !ns.hosting || !s.has_pawn) {
     if (!g_enemies.empty()) Reset(connected ? "no pawn" : "not connected");
+    HostOff();
     SetHostBlock({});
     if (connected) net::TakeGame();
     return;
   }
   if (!Resolve()) return;
   EnsureFireHook();
+  {
+    static bool frame = false;
+    if (!frame) {
+      frame = true;
+      gt::AddFrameCallback(&HostFrame);
+      LOG_INFO("[combat] host: frame callback installed (ownership flip)");
+    }
+  }
   if (g_hook < 0 && r.killed_name >= 0) {
     g_hook = gt::AddEventHook(r.killed_name, &OnKilled);
     LOG_INFO("[combat] watching XGameInfo.Killed (hook %d)", g_hook);
@@ -989,6 +1337,9 @@ void Tick(const PlayerSnapshot& s) {
   if (s.map != g_map) {
     Reset("map change");
     g_map = s.map;
+    g_wave = 0;
+    g_wave_phase = 0;
+    g_wave_left = -1;
   }
   if (ns.session != g_session) {  // a (re)joined client: tell it every enemy again
     g_session = ns.session;
@@ -1003,6 +1354,15 @@ void Tick(const PlayerSnapshot& s) {
   }
   HandleClientMessages(s.pc);
   SendStates(s, ns);
+}
+
+bool CopyVelocity() { return CopyVelocityOn(); }
+void SetCopyVelocity(bool on) {
+  CopyVelocityOn();
+  g_copy_velocity = on;
+  if (!WritePrivateProfileStringW(L"Combat", L"CopyVelocity", on ? L"1" : L"0",
+                                  (core::paths::SelfDir() + L"\\InfiniteTogether.ini").c_str()))
+    LOG_WARN("[combat] could not save CopyVelocity");
 }
 
 Status GetStatus() {

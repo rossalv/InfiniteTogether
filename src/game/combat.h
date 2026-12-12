@@ -33,7 +33,17 @@ struct Status {
   // Client meaning of the shared counters: spawns_sent = host enemies paired with a local pawn,
   // tracked = local enemy pawns, hits_applied = hits sent, deaths_sent = host deaths received.
   std::string last;  // newest notable event
+  // Phase 6: the other player (died, back, wave restarted), and the host's wave as seen.
+  std::string notice;
+  unsigned long long notice_ms = 0;  // GetTickCount64 when `notice` was set
+  int wave = 0, wave_left = 0;  // client: from the host's WaveState
+  int wave_phase = 0;           // 0 none, 1 fighting, 2 cleared
 };
 Status GetStatus();
+
+// Copy animation (unverified): write the other PC's velocity into frozen copies so their
+// speed-driven animations may play. Saved as [Combat] CopyVelocity in InfiniteTogether.ini.
+bool CopyVelocity();
+void SetCopyVelocity(bool on);
 
 }  // namespace it::game::combat

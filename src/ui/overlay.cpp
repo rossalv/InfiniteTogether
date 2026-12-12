@@ -179,7 +179,15 @@ void DrawPlayerTab() {
                   cs.hits_applied, cs.deaths_sent, cs.kills_by_client, cs.fire_blocked);
     else
       ImGui::TextUnformatted("Combat: off (not connected)");
+    if (cs.role == "client" && cs.wave > 0)
+      ImGui::Text("  Host's wave %d: %s, %d enemies left", cs.wave,
+                  cs.wave_phase == 1 ? "fighting" : cs.wave_phase == 2 ? "cleared" : "-", cs.wave_left);
+    if (!cs.notice.empty() && GetTickCount64() - cs.notice_ms < 20000)
+      ImGui::TextColored(ImVec4(1.f, 0.8f, 0.2f, 1.f), "  %s", cs.notice.c_str());
     if (!cs.last.empty()) ImGui::TextWrapped("  %s", cs.last.c_str());
+    bool vel = game::combat::CopyVelocity();
+    if (ImGui::Checkbox("Experimental: animate frozen enemy copies (velocity)", &vel))
+      game::combat::SetCopyVelocity(vel);
   }
 
   ImGui::Separator();
