@@ -178,7 +178,7 @@ void DrawPlayerTab() {
                                       (core::paths::SelfDir() + L"\\InfiniteTogether.ini").c_str()))
         LOG_WARN("Puppet: could not save ShowOtherPlayer");
     }
-    ImGui::TextUnformatted("Test puppet (two mesh actors: static pose, no AI):");
+    ImGui::TextUnformatted("Test puppet (animated mesh body + head, no AI):");
     ImGui::SetNextItemWidth(420);
     ImGui::InputText("Body mesh", mesh_buf, sizeof(mesh_buf));
     ImGui::SetNextItemWidth(420);
@@ -198,11 +198,22 @@ void DrawPlayerTab() {
     ImGui::SameLine();
     if (ImGui::Button("Walk")) game::puppet::RequestWalkTest();
     ImGui::EndDisabled();
-    if (ImGui::Button("Probe me")) game::puppet::RequestProbeMe();
     ImGui::SameLine();
-    ImGui::TextUnformatted("(logs your own animation inputs for 4 s: close the overlay and walk)");
-    ImGui::TextWrapped("%s%s%s", ps.net ? "[other player] " : "",
+    float walk_speed = game::puppet::WalkTestSpeed();
+    ImGui::SetNextItemWidth(160);
+    if (ImGui::SliderFloat("Walk test speed", &walk_speed, 50.f, 900.f, "%.0f u/s"))
+      game::puppet::SetWalkTestSpeed(walk_speed);
+    float clip[3] = {game::puppet::ClipSpeed(1), game::puppet::ClipSpeed(2), game::puppet::ClipSpeed(3)};
+    ImGui::SetNextItemWidth(320);
+    if (ImGui::DragFloat3("Clip speeds walk/run/sprint", clip, 2.f, 20.f, 3000.f, "%.0f")) {
+      for (int i = 0; i < 3; ++i) game::puppet::SetClipSpeed(i + 1, clip[i]);
+    }
+    ImGui::SameLine();
+    bool probe = game::puppet::FootProbe();
+    if (ImGui::Checkbox("Foot probe (log)", &probe)) game::puppet::SetFootProbe(probe);
+    ImGui::TextWrapped("%s%s%s%s", ps.net ? "[other player] " : "",
                        ps.alive ? ps.actor.c_str() : "(none)",
+                       ps.anim.empty() ? "" : ("  |  " + ps.anim).c_str(),
                        ps.last.empty() ? "" : ("  |  " + ps.last).c_str());
   }
   ImGui::Separator();

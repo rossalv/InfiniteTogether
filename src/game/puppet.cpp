@@ -3,6 +3,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -27,7 +28,7 @@ namespace {
 namespace obj = ue::objects;
 using ue::reflection::Prop;
 
-enum class Req { None, Spawn, Nudge, Remove, Walk, ProbeMe };
+enum class Req { None, Spawn, Nudge, Remove, Walk };
 
 std::mutex g_mu;  // guards the fields below
 Req g_req = Req::None;
@@ -42,6 +43,28 @@ constexpr uint32_t kStaleMs = 3000;  // no state from the other player for this 
 // (XActorAttachment.BoneOrSocketName of DLCA_Arc_XActorAttachments.DLCA_MaleHead_Toasty).
 constexpr const char* kHeadSocket = "HeadRIGsocket";
 
+// Walking legs without a pawn (PLAN.md Phase 4 step 3, "Animation"): the body is spawned from
+// the game's own animated crowd-figure archetype, an XReactiveSkeletalMeshActor whose mesh
+// component runs the UE3 anim tree GenMale_AnimTrees.Idle_Base_AT. That tree's full-body node
+// "Idle" is an AnimNodeMorphemeSequence, which plays any Morpheme clip found in the
+// component's AnimSets. The archetype's AnimSets has empty slots (designers fill one per
+// placed actor); we put the male locomotion set into one, on our own instance only.
+constexpr const char* kAnimTemplate = "Arc_ActorBase.XIdleActor";
+constexpr const char* kLocoSet = "GenMale_Unarmed_Animations.GenMale_UA_Locomotion_AnimSet";
+constexpr const char* kAnimNode = "Idle";
+enum Gait { kIdle, kWalk, kRun, kSprint, kGaits };
+constexpr const char* kClips[kGaits] = {"IdleBase_untitled", "WalkFwd_untitled", "RunFwd_untitled",
+                                        "SprintFwd_untitled"};
+constexpr const char* kGaitNames[kGaits] = {"idle", "walk", "run", "sprint"};
+// Ground speed (units/s) at which each moving clip's feet don't slide, at play rate 1.
+// Measured 2026-12-11 with the foot probe (planted foot in component space, CL 29795):
+// WalkFwd ~185, RunFwd ~420, SprintFwd ~580.
+std::atomic<float> g_clip_speed[kGaits] = {0.f, 185.f, 420.f, 580.f};
+std::atomic<float> g_walk_test_speed{150.f};
+// Tuning aid (overlay checkbox): measures each clip's real ground speed from the planted foot.
+std::atomic<bool> g_foot_probe{false};
+constexpr const char* kFeet[2] = {"GenericHumanLFoot", "GenericHumanRFoot"};
+
 std::atomic<bool> g_follow{true};      // show the other player as a puppet (overlay checkbox)
 std::atomic<bool> g_local_hub{false};  // our own pawn is in the hub, section 0 (sampler)
 
@@ -50,6 +73,7 @@ std::atomic<bool> g_local_hub{false};  // our own pawn is in the hub, section 0 
 // GObjects index and the FName (name + instance number) are compared on every use as well.
 struct ActorRef {
   uintptr_t ptr{};
+  uintptr_t cls{};
   int32_t index{-1};
   int32_t name{}, number{};
 };
@@ -58,18 +82,42 @@ struct ActorRef {
 struct Vec { float x, y, z; };
 struct Rot { int32_t pitch, yaw, roll; };
 
-// Where the head goes relative to the body: the body mesh's head socket, measured once in
-// the body's own frame (as if the body had yaw 0).
+// Where the head goes: the body mesh's head socket. Its bone and relative transform are read
+// once; the bone's animated pose is read again on every move. `offset`/`rot` (the socket in
+// the body's own frame, as if the body had yaw 0) are the fallback if that read fails.
 struct HeadFit {
   bool ready{};
   int tries{};
+  int32_t bone[2]{};  // FName of the socket's bone
+  Vec rel_loc{};
+  Rot rel_rot{};
   Vec offset{};  // from the body's origin (its feet)
   Rot rot{};
+};
+
+// The body's animation (game thread). `node` is the anim tree's AnimNodeSequence "Idle".
+struct Anim {
+  uintptr_t comp{}, node{};
+  int gait{-1};
+  float rate{};
+  float vel[2]{};      // smoothed ground velocity, units/s
+  Vec prev{};          // where the body was at the previous frame
+  uint32_t prev_ms{};  // 0 = no previous frame yet
+  // Foot probe: last frame's foot positions, and per-gait sums of the clip speed estimate.
+  Vec foot[2]{};
+  int planted{-1};
+  double est_sum[4]{};
+  int est_n[4]{};
+  float pelvis_min[2]{}, pelvis_max[2]{};
+  uint32_t est_log_ms{};
 };
 
 struct Puppet {
   ActorRef body, head;
   HeadFit fit;
+  Anim anim;
+  Vec feet{};
+  int32_t yaw{};
   float height{};
   uint32_t serial{};  // unique per spawn; 0 = none
   bool net{};         // follows the other player (else: the overlay's test puppet)
@@ -79,7 +127,6 @@ uint32_t g_serial = 0;    // game thread
 uint32_t g_walk_gen = 0;  // game thread: only the newest walk test may move the puppet
 Interp g_track;           // game thread
 uint32_t g_track_recv = 0;
-ULONGLONG g_probe_me_until = 0, g_probe_me_next = 0;  // sampler thread only
 
 void SetLast(const std::string& s) {
   LOG_INFO("Puppet: %s", s.c_str());
@@ -93,10 +140,24 @@ struct Resolved {
   uintptr_t cls = 0;  // Engine.SkeletalMeshActorSpawnable
   const call::Function* spawn = nullptr;
   const call::Function* set_mesh = nullptr;
+  // Animated body (optional: without these the body is an inert SkeletalMeshActorSpawnable).
+  uintptr_t anim_cls = 0;     // XCore.XReactiveSkeletalMeshActor
+  Prop anim_comp;             // XReactiveSkeletalMeshActor.SkeletalMeshComponent
+  Prop anim_sets;             // SkeletalMeshComponent.AnimSets
+  uintptr_t seq_node_cls = 0; // Engine.AnimNodeSequence
+  Prop node_rate, node_time, node_seq;  // AnimNodeSequence.Rate / CurrentTime / AnimSeq
+  Prop seq_len;               // AnimSequence.SequenceLength
+  const call::Function* find_node = nullptr;  // SkeletalMeshComponent.FindAnimNode
+  const call::Function* set_anim = nullptr;   // AnimNodeSequence.SetAnim
+  const call::Function* play_anim = nullptr;  // AnimNodeSequence.PlayAnim
+  const call::Function* root_axis = nullptr;  // AnimNodeSequence.SetRootBoneAxisOption
+  uint8_t rba_default = 0, rba_discard = 0;   // ERootBoneAxis values (RBA_Discard: 0 = unknown)
+  bool anim_ok = false;
   // The head: where the body mesh's head socket is (see FitHead).
   const call::Function* get_socket = nullptr;  // SkeletalMeshComponent.GetSocketByName
   const call::Function* bone_loc = nullptr;    // SkeletalMeshComponent.GetBoneLocation
   const call::Function* bone_quat = nullptr;   // SkeletalMeshComponent.GetBoneQuaternion
+  const call::Function* bone_name = nullptr;   // SkeletalMeshComponent.GetBoneName (foot probe)
   Prop sock_bone, sock_loc, sock_rot;          // SkeletalMeshSocket.BoneName/RelativeLocation/RelativeRotation
   int32_t head_socket = -1;                    // FName index of kHeadSocket
   const call::Function* set_loc = nullptr;  // XSetFloatingLocationAndMoveActor
@@ -112,14 +173,6 @@ struct Resolved {
   Prop components;
   uint8_t no_collision = 0;
   Prop pawn_cyl, cyl_height;  // Pawn.CylinderComponent, CylinderComponent.CollisionHeight
-  Prop pawn_mesh, pawn_controller, physics;  // Pawn.Mesh, Pawn.Controller, Actor.Physics
-  Prop velocity, accel;
-  // Animation inputs (XPawn), for the walk experiment; offsets inside the structs below.
-  Prop anim_speed;     // XPawn.ReplicatedAnimatedSpeed (XReplicatedAnimatedSpeed)
-  Prop anim_speed_val; // XReplicatedAnimatedSpeed.AnimatedSpeedOverride (bool flag is at +0)
-  Prop blend;          // XPawn.SpeedBlendWeightParams (XSpeedBlendWeightParams)
-  Prop blend_cp, blend_w;  // .SpeedCPLastSetValue, .CurrentSpeedWeight
-  Prop post_vel;       // XPawn.LastPostPhysicsVelocity
   Prop delete_me;      // Actor.bDeleteMe (optional): set once the engine has destroyed it
   uint32_t delete_mask = 0;
 } r;
@@ -132,22 +185,23 @@ bool BoolProp(uintptr_t type, const char* name, Prop& prop, uint32_t& mask) {
          core::SafeRead(prop.ptr + kBoolMask, mask) && std::has_single_bit(mask);
 }
 
-ActorRef Capture(uintptr_t actor) {
+ActorRef Capture(uintptr_t actor, uintptr_t cls) {
   ActorRef a;
   const auto& l = ue::L();
-  if (!obj::IsValid(actor) || obj::ClassOf(actor) != r.cls ||
+  if (!cls || !obj::IsValid(actor) || obj::ClassOf(actor) != cls ||
       !core::SafeRead(actor + static_cast<uintptr_t>(l.obj_index), a.index) ||
       !core::SafeRead(actor + static_cast<uintptr_t>(l.obj_name), a.name) ||
       !core::SafeRead(actor + static_cast<uintptr_t>(l.obj_name) + 4, a.number))
     return {};
   a.ptr = actor;
+  a.cls = cls;
   return a;
 }
 
 // Still the actor we spawned: the live GObjects entry at the same index, with the same name
 // and class, and not destroyed (a destroyed actor stays in GObjects until garbage collection).
 bool Same(const ActorRef& a) {
-  if (!a.ptr || !obj::IsValid(a.ptr) || obj::ClassOf(a.ptr) != r.cls) return false;
+  if (!a.ptr || !obj::IsValid(a.ptr) || obj::ClassOf(a.ptr) != a.cls) return false;
   const auto& l = ue::L();
   int32_t index = -1, name = 0, number = 0;
   if (!core::SafeRead(a.ptr + static_cast<uintptr_t>(l.obj_index), index) ||
@@ -168,17 +222,67 @@ bool Alive(const Puppet& p) { return Same(p.body) && (!p.head.ptr || Same(p.head
 
 void Frame();
 
-// UEnum.Names is the TArray<FName> after UField (docs/offsets.md).
-uint8_t NoCollisionType() {
-  const auto type = obj::FindByPath("Engine.Actor.ECollisionType", "Enum");
+// The value of `name` in a UEnum (UEnum.Names is the TArray<FName> after UField,
+// docs/offsets.md). -1 if not found.
+int EnumValue(const char* path, const char* name) {
+  const auto type = obj::FindByPath(path, "Enum");
   ue::TArrayRaw names{};
   if (!obj::IsValid(type) || !core::SafeRead(type + 0x2C, names) || !names.data ||
-      names.num < 2 || names.num > 255 || names.max < names.num) return 0;
-  for (uint32_t i = 1; i < names.num; ++i) {
-    if (ue::names::Get(ue::RI32(names.data + i * 8)) == "COLLIDE_NoCollision")
-      return static_cast<uint8_t>(i);
+      names.num < 2 || names.num > 255 || names.max < names.num) return -1;
+  for (uint32_t i = 0; i < names.num; ++i) {
+    if (ue::names::Get(ue::RI32(names.data + i * 8)) == name) return static_cast<int>(i);
   }
-  return 0;
+  return -1;
+}
+
+uint8_t NoCollisionType() {
+  const int v = EnumValue("Engine.Actor.ECollisionType", "COLLIDE_NoCollision");
+  return v > 0 ? static_cast<uint8_t>(v) : 0;
+}
+
+// FName indices of the clips and of the anim node (sampler thread; IndexOf scans every name,
+// and the clip names only exist once their package is loaded).
+int32_t g_clip_name[kGaits] = {-1, -1, -1, -1};
+int32_t g_node_name = -1;
+int32_t g_foot_name[2] = {-1, -1};
+int32_t g_pelvis_name = -1;
+bool ResolveAnimNames() {
+  for (int i = 0; i < 2; ++i)
+    if (g_foot_name[i] < 0) g_foot_name[i] = ue::names::IndexOf(kFeet[i]);
+  if (g_pelvis_name < 0) g_pelvis_name = ue::names::IndexOf("GenericHumanPelvis");
+  bool ok = true;
+  for (int i = 0; i < kGaits; ++i) {
+    if (g_clip_name[i] < 0) g_clip_name[i] = ue::names::IndexOf(kClips[i]);
+    ok = ok && g_clip_name[i] >= 0;
+  }
+  if (g_node_name < 0) g_node_name = ue::names::IndexOf(kAnimNode);
+  return ok && g_node_name >= 0;
+}
+
+void ResolveAnim() {
+  r.anim_cls = obj::FindByPath("XCore.XReactiveSkeletalMeshActor", "Class");
+  const uintptr_t comp_cls = obj::FindByPath("Engine.SkeletalMeshComponent", "Class");
+  r.seq_node_cls = obj::FindByPath("Engine.AnimNodeSequence", "Class");
+  const uintptr_t seq_cls = obj::FindByPath("Engine.AnimSequence", "Class");
+  r.find_node = call::Describe("Engine.SkeletalMeshComponent.FindAnimNode");
+  r.set_anim = call::Describe("Engine.AnimNodeSequence.SetAnim");
+  r.play_anim = call::Describe("Engine.AnimNodeSequence.PlayAnim");
+  r.root_axis = call::Describe("Engine.AnimNodeSequence.SetRootBoneAxisOption");
+  const int def = EnumValue("Engine.AnimNodeSequence.ERootBoneAxis", "RBA_Default");
+  const int discard = EnumValue("Engine.AnimNodeSequence.ERootBoneAxis", "RBA_Discard");
+  r.rba_default = def >= 0 ? static_cast<uint8_t>(def) : 0;
+  r.rba_discard = discard > 0 ? static_cast<uint8_t>(discard) : 0;
+  auto callable = [](const call::Function* f) { return f && f->native_index == 0; };
+  r.anim_ok = r.anim_cls && comp_cls && r.seq_node_cls && seq_cls &&
+              ue::reflection::FindProp(r.anim_cls, "SkeletalMeshComponent", r.anim_comp) &&
+              ue::reflection::FindProp(comp_cls, "AnimSets", r.anim_sets) &&
+              r.anim_sets.type == "ArrayProperty" &&
+              ue::reflection::FindProp(r.seq_node_cls, "Rate", r.node_rate) &&
+              ue::reflection::FindProp(r.seq_node_cls, "CurrentTime", r.node_time) &&
+              ue::reflection::FindProp(r.seq_node_cls, "AnimSeq", r.node_seq) &&
+              ue::reflection::FindProp(seq_cls, "SequenceLength", r.seq_len) &&
+              callable(r.find_node) && callable(r.set_anim) && callable(r.play_anim);
+  if (!r.anim_ok) LOG_WARN("Puppet: animation classes/functions not found; the body will not animate");
 }
 
 bool Resolve() {
@@ -189,6 +293,7 @@ bool Resolve() {
   r.get_socket = call::Describe("Engine.SkeletalMeshComponent.GetSocketByName");
   r.bone_loc = call::Describe("Engine.SkeletalMeshComponent.GetBoneLocation");
   r.bone_quat = call::Describe("Engine.SkeletalMeshComponent.GetBoneQuaternion");
+  r.bone_name = call::Describe("Engine.SkeletalMeshComponent.GetBoneName");
   r.head_socket = ue::names::IndexOf(kHeadSocket);
   if (const uintptr_t sock = obj::FindByPath("Engine.SkeletalMeshSocket", "Class")) {
     ue::reflection::FindProp(sock, "BoneName", r.sock_bone);
@@ -215,30 +320,13 @@ bool Resolve() {
                       ue::reflection::FindProp(cyl_cls, "CollisionHeight", r.cyl_height);
   if (!ground) LOG_WARN("Puppet: Pawn.CylinderComponent/CollisionHeight not found; puppet will float");
   const uintptr_t actor_cls = obj::FindByPath("Engine.Actor", "Class");
-  const bool pawn_props = pawn_cls && actor_cls &&
-                          ue::reflection::FindProp(pawn_cls, "Mesh", r.pawn_mesh) &&
-                          ue::reflection::FindProp(pawn_cls, "Controller", r.pawn_controller) &&
-                          ue::reflection::FindProp(actor_cls, "Physics", r.physics) &&
-                          ue::reflection::FindProp(actor_cls, "Velocity", r.velocity) &&
-                          ue::reflection::FindProp(actor_cls, "Acceleration", r.accel);
   r.set_collision = call::Describe("Engine.Actor.SetCollisionType");
   r.set_trace = call::Describe("Engine.PrimitiveComponent.SetTraceBlocking");
   r.primitive = obj::FindByPath("Engine.PrimitiveComponent", "Class");
   r.no_collision = NoCollisionType();
   if (actor_cls) ue::reflection::FindProp(actor_cls, "AllComponents", r.components);
-  if (!pawn_props) LOG_WARN("Puppet: Pawn.Mesh/Controller or Actor.Physics not found");
-  if (const uintptr_t xpawn = obj::FindByPath("XCore.XPawn", "Class")) {
-    ue::reflection::FindProp(xpawn, "ReplicatedAnimatedSpeed", r.anim_speed);
-    ue::reflection::FindProp(xpawn, "SpeedBlendWeightParams", r.blend);
-    ue::reflection::FindProp(xpawn, "LastPostPhysicsVelocity", r.post_vel);
-  }
-  if (const uintptr_t st = obj::FindByPath("XCore.XPawn.XReplicatedAnimatedSpeed", "ScriptStruct"))
-    ue::reflection::FindProp(st, "AnimatedSpeedOverride", r.anim_speed_val);
-  if (const uintptr_t st = obj::FindByPath("XCore.XPawn.XSpeedBlendWeightParams", "ScriptStruct")) {
-    ue::reflection::FindProp(st, "SpeedCPLastSetValue", r.blend_cp);
-    ue::reflection::FindProp(st, "CurrentSpeedWeight", r.blend_w);
-  }
-  r.ok = props && pawn_props && r.spawn && r.set_mesh && r.set_loc && r.set_rot && r.get_local &&
+  ResolveAnim();
+  r.ok = props && actor_cls && r.spawn && r.set_mesh && r.set_loc && r.set_rot && r.get_local &&
          r.get_floating && r.get_world && r.get_floating_rot;
   if (!actor_cls || !BoolProp(actor_cls, "bDeleteMe", r.delete_me, r.delete_mask)) {
     r.delete_mask = 0;
@@ -342,6 +430,13 @@ void Publish() {
   g_status.alive = alive;
   g_status.net = alive && current.net;
   g_status.actor = name;
+  g_status.anim.clear();
+  if (alive && current.anim.node && current.anim.gait >= 0) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%s x%.2f at %.0f u/s", kGaitNames[current.anim.gait],
+                  current.anim.rate, std::hypot(current.anim.vel[0], current.anim.vel[1]));
+    g_status.anim = buf;
+  }
 }
 
 // Game thread: forget the puppet (after expiring it, or when the engine destroyed it).
@@ -399,49 +494,65 @@ Vec Turn(Vec v, int32_t yaw) {  // rotate about the up axis
   return {static_cast<float>(v.x * c - v.y * s), static_cast<float>(v.x * s + v.y * c), v.z};
 }
 
-// Measures where the body mesh's head socket is, in the body's own frame. The game attaches
-// its head meshes to that socket; a head mesh actor of ours has no such link (Actor.SetBase is
-// a numbered native), so Move() puts the head there itself. All through script functions and
-// reflected fields. False while the skeleton has no usable pose yet.
+uintptr_t BodyComp(const Puppet& p) {
+  const Prop& prop = r.anim_cls && p.body.cls == r.anim_cls ? r.anim_comp : r.comp;
+  const uintptr_t comp = ue::RPtr(p.body.ptr + static_cast<uintptr_t>(prop.offset));
+  return obj::IsValid(comp) && obj::OuterOf(comp) == p.body.ptr ? comp : 0;
+}
+
+// Where the head socket is now, in world space: the socket's bone in its current (animated)
+// pose, then the socket's relative transform. Called right after the body was placed, so the
+// bone reflects the new placement (and the pose of the last animation update).
+bool SocketWorld(const Puppet& p, Vec& out, Rot& out_rot) {
+  const uintptr_t comp = BodyComp(p);
+  if (!comp) return false;
+  Vec bone_at{};
+  float quat[4] = {};
+  call::Params bl(*r.bone_loc), bq(*r.bone_quat);  // Space 0 (the default) = world
+  if (!bl.SetAt(0, p.fit.bone) || !call::Invoke(comp, bl) || !bl.Get("ReturnValue", bone_at) ||
+      !bq.SetAt(0, p.fit.bone) || !call::Invoke(comp, bq) || !bq.Get("ReturnValue", quat))
+    return false;
+  const double norm = quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3];
+  if (!(norm > 0.98 && norm < 1.02)) return false;
+  const M3 b = FromQuat(quat);
+  const Vec& l = p.fit.rel_loc;
+  out = {static_cast<float>(bone_at.x + l.x * b.m[0][0] + l.y * b.m[1][0] + l.z * b.m[2][0]),
+         static_cast<float>(bone_at.y + l.x * b.m[0][1] + l.y * b.m[1][1] + l.z * b.m[2][1]),
+         static_cast<float>(bone_at.z + l.x * b.m[0][2] + l.y * b.m[1][2] + l.z * b.m[2][2])};
+  out_rot = ToRot(Mul(FromRot(p.fit.rel_rot), b));
+  return true;
+}
+
+// Reads the body mesh's head socket (bone + relative transform) and checks that the skeleton
+// has a pose. The game attaches its head meshes to that socket; a head mesh actor of ours has
+// no such link (Actor.SetBase is a numbered native), so Move() puts the head there itself,
+// every time, from the bone's current pose. All through script functions and reflected
+// fields. False while the skeleton has no usable pose yet.
 bool FitHead(Puppet& p) {
   if (!r.get_socket || !r.bone_loc || !r.bone_quat || r.head_socket < 0 || r.sock_bone.offset < 0 ||
       r.sock_loc.offset < 0 || r.sock_rot.offset < 0 || r.get_socket->native_index != 0 ||
       r.bone_loc->native_index != 0 || r.bone_quat->native_index != 0)
     return false;
   const uintptr_t body = p.body.ptr;
-  const uintptr_t comp = ue::RPtr(body + static_cast<uintptr_t>(r.comp.offset));
-  if (!obj::IsValid(comp) || obj::OuterOf(comp) != body) return false;
+  const uintptr_t comp = BodyComp(p);
+  if (!comp) return false;
   const int32_t socket_name[2] = {r.head_socket, 0};
   uintptr_t socket = 0;
   call::Params gs(*r.get_socket);
   if (!gs.SetAt(0, socket_name) || !call::Invoke(comp, gs) || !gs.Get("ReturnValue", socket) ||
       !obj::IsValid(socket))
     return false;
-  int32_t bone[2] = {};
-  Vec rel_loc{};
-  Rot rel_rot{};
-  if (!core::SafeRead(socket + static_cast<uintptr_t>(r.sock_bone.offset), bone) ||
-      !core::SafeRead(socket + static_cast<uintptr_t>(r.sock_loc.offset), rel_loc) ||
-      !core::SafeRead(socket + static_cast<uintptr_t>(r.sock_rot.offset), rel_rot))
+  if (!core::SafeRead(socket + static_cast<uintptr_t>(r.sock_bone.offset), p.fit.bone) ||
+      !core::SafeRead(socket + static_cast<uintptr_t>(r.sock_loc.offset), p.fit.rel_loc) ||
+      !core::SafeRead(socket + static_cast<uintptr_t>(r.sock_rot.offset), p.fit.rel_rot))
     return false;
-  Vec bone_at{};
-  float quat[4] = {};
-  call::Params bl(*r.bone_loc), bq(*r.bone_quat);  // Space 0 (the default) = world
-  if (!bl.SetAt(0, bone) || !call::Invoke(comp, bl) || !bl.Get("ReturnValue", bone_at) ||
-      !bq.SetAt(0, bone) || !call::Invoke(comp, bq) || !bq.Get("ReturnValue", quat))
-    return false;
-  const double norm = quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3];
+  Vec world{};
+  Rot rot{};
+  if (!SocketWorld(p, world, rot)) return false;
   const Vec at = GetVia<Vec>(r.get_floating, body);
   const Rot facing = GetVia<Rot>(r.get_floating_rot, body);
-  const float up = bone_at.z - at.z;
-  if (!(norm > 0.98 && norm < 1.02) || !(up > 60 && up < 400)) return false;  // no pose yet
-  const M3 bone_m = FromQuat(quat);
-  // Socket = its relative transform, then the bone's.
-  const Vec world{
-      static_cast<float>(bone_at.x + rel_loc.x * bone_m.m[0][0] + rel_loc.y * bone_m.m[1][0] + rel_loc.z * bone_m.m[2][0]),
-      static_cast<float>(bone_at.y + rel_loc.x * bone_m.m[0][1] + rel_loc.y * bone_m.m[1][1] + rel_loc.z * bone_m.m[2][1]),
-      static_cast<float>(bone_at.z + rel_loc.x * bone_m.m[0][2] + rel_loc.y * bone_m.m[1][2] + rel_loc.z * bone_m.m[2][2])};
-  Rot rot = ToRot(Mul(FromRot(rel_rot), bone_m));
+  const float up = world.z - at.z;
+  if (!(up > 60 && up < 400)) return false;  // no pose yet
   p.fit.offset = Turn({world.x - at.x, world.y - at.y, world.z - at.z}, -facing.yaw);
   rot.yaw = (rot.yaw - facing.yaw) & 0xFFFF;
   p.fit.rot = rot;
@@ -452,31 +563,221 @@ bool FitHead(Puppet& p) {
 }
 
 // Moves the whole puppet: `feet` is the body's origin, `yaw` where it faces.
-bool Move(const Puppet& p, Vec feet, int32_t yaw) {
+bool Move(Puppet& p, Vec feet, int32_t yaw) {
   if (!Alive(p) || !Place(p.body.ptr, feet, {0, yaw & 0xFFFF, 0})) return false;
+  p.feet = feet;
+  p.yaw = yaw & 0xFFFF;
   if (!p.head.ptr) return true;
   if (!p.fit.ready) return Place(p.head.ptr, feet, {0, yaw & 0xFFFF, 0});
+  Vec at{};
+  Rot rot{};
+  if (SocketWorld(p, at, rot)) return Place(p.head.ptr, at, rot);
   const Vec off = Turn(p.fit.offset, yaw);
   return Place(p.head.ptr, {feet.x + off.x, feet.y + off.y, feet.z + off.z},
                {p.fit.rot.pitch, (p.fit.rot.yaw + yaw) & 0xFFFF, p.fit.rot.roll});
 }
 
-bool SpawnPart(uintptr_t pc, uintptr_t mesh, Vec at, Rot face, ActorRef& part) {
+// --- Body animation (game thread) ---
+
+float SeqLength(uintptr_t node) {
+  const uintptr_t seq = ue::RPtr(node + static_cast<uintptr_t>(r.node_seq.offset));
+  float len = 0;
+  if (!obj::IsValid(seq) || !core::SafeRead(seq + static_cast<uintptr_t>(r.seq_len.offset), len) ||
+      !(len > 0.01f && len < 600)) return 0;
+  return len;
+}
+
+// Switches the node to a gait's clip, keeping the step phase between moving clips (each
+// cycle is two steps; assumed to start on the same foot).
+bool SetGait(Anim& a, int gait, float rate) {
+  if (!obj::IsValid(a.node)) return false;
+  float phase = 0;
+  if (a.gait > kIdle && gait > kIdle) {
+    float t = 0;
+    const float len = SeqLength(a.node);
+    if (len > 0 && core::SafeRead(a.node + static_cast<uintptr_t>(r.node_time.offset), t))
+      phase = std::fmod(std::max(t, 0.f) / len, 1.f);
+  }
+  const int32_t clip[2] = {g_clip_name[gait], 0};
+  call::Params sa(*r.set_anim);
+  if (!sa.Set("Sequence", clip) || !call::Invoke(a.node, sa)) return false;
+  const float len = SeqLength(a.node);
+  if (len <= 0) return false;  // the clip is not in the component's AnimSets
+  call::Params pa(*r.play_anim);
+  if (!pa.Set("bLoop", 1u) || !pa.Set("InRate", rate) || !pa.Set("StartTime", phase * len) ||
+      !call::Invoke(a.node, pa)) return false;
+  a.gait = gait;
+  a.rate = rate;
+  return true;
+}
+
+// Gives the anim body its clips, finds the node, discards root motion in X/Y (we place the
+// body ourselves) and starts idling. False: no animation (the caller falls back).
+bool InitAnim(Puppet& p, uintptr_t loco_set) {
+  Anim& a = p.anim;
+  a.comp = BodyComp(p);
+  if (!a.comp || !r.anim_ok || !obj::IsValid(loco_set)) return false;
+  // Our instance's AnimSets: an engine-allocated array the spawn copied from the archetype.
+  // Only an empty slot of our own copy is written; the archetype is never touched.
+  ue::TArrayRaw sets{};
+  uintptr_t items[16] = {};
+  const uintptr_t arr = a.comp + static_cast<uintptr_t>(r.anim_sets.offset);
+  if (!core::SafeRead(arr, sets) || !sets.data || !sets.num || sets.num > 16 || sets.max < sets.num ||
+      !core::SafeCopy(items, reinterpret_cast<const void*>(sets.data), sets.num * sizeof(uintptr_t))) {
+    LOG_WARN("Puppet: anim body has no usable AnimSets array");
+    return false;
+  }
+  int slot = -1;
+  for (uint32_t i = 0; i < sets.num; ++i) {
+    if (items[i] == loco_set) { slot = static_cast<int>(i); break; }
+    if (!items[i] && slot < 0) slot = static_cast<int>(i);
+  }
+  if (slot < 0 || (items[slot] != loco_set &&
+                   !core::SafeWrite(sets.data + static_cast<uint32_t>(slot) * 4, loco_set))) {
+    LOG_WARN("Puppet: no free AnimSets slot on the anim body");
+    return false;
+  }
+  const int32_t node_name[2] = {g_node_name, 0};
+  call::Params fn(*r.find_node);
+  uintptr_t node = 0;
+  if (!fn.Set("InNodeName", node_name) || !call::Invoke(a.comp, fn) || !fn.Get("ReturnValue", node) ||
+      !obj::IsValid(node) || !ue::reflection::IsA(obj::ClassOf(node), r.seq_node_cls)) {
+    LOG_WARN("Puppet: anim node '%s' not found on the anim body", kAnimNode);
+    return false;
+  }
+  a.node = node;
+  if (r.root_axis && r.root_axis->native_index == 0 && r.rba_discard) {
+    call::Params ra(*r.root_axis);
+    if (!ra.Set("AxisX", r.rba_discard) || !ra.Set("AxisY", r.rba_discard) ||
+        !ra.Set("AxisZ", r.rba_default) || !call::Invoke(node, ra))
+      LOG_WARN("Puppet: SetRootBoneAxisOption failed");
+  }
+  if (!SetGait(a, kIdle, 1.f)) {
+    LOG_WARN("Puppet: clip %s not playable on the anim body", kClips[kIdle]);
+    a.node = 0;
+    return false;
+  }
+  LOG_INFO("Puppet: anim body ready: %s in AnimSets slot %d of %u, node %s", kLocoSet, slot,
+           sets.num, obj::FullName(node).c_str());
+  return true;
+}
+
+// Tuning aid, in the mesh's own (component) space: while a foot is planted in the world, the
+// clip moves it backwards relative to the body at the clip's ground speed times the play rate.
+// So the planted foot's speed in component space over the rate is the clip's ground speed.
+// The pelvis's horizontal range shows whether root motion is really discarded (it should
+// stay put; a drift that snaps back each loop means the motion is on another bone).
+// Averaged per gait, logged every 2 s.
+void ProbeFeet(Puppet& p, uint32_t now) {
+  Anim& a = p.anim;
+  const uintptr_t comp = BodyComp(p);
+  if (!comp || g_foot_name[0] < 0 || g_foot_name[1] < 0 || g_pelvis_name < 0) return;
+  auto bone_at = [comp](int32_t name, Vec& out) {
+    const int32_t bone[2] = {name, 0};
+    call::Params bl(*r.bone_loc);
+    return bl.SetAt(0, bone) && bl.Set("Space", 1) && call::Invoke(comp, bl) && bl.Get("ReturnValue", out);
+  };
+  static bool named = false;
+  if (!named && r.bone_name && r.bone_name->native_index == 0) {
+    named = true;
+    call::Params bn(*r.bone_name);
+    int32_t root[2] = {-1, 0};
+    if (bn.Set("BoneIndex", 0) && call::Invoke(comp, bn) && bn.Get("ReturnValue", root))
+      LOG_INFO("Puppet: foot probe: body bone 0 is %s", ue::names::Get(root[0]).c_str());
+  }
+  Vec f[2]{}, pelvis{};
+  if (!bone_at(g_foot_name[0], f[0]) || !bone_at(g_foot_name[1], f[1]) || !bone_at(g_pelvis_name, pelvis))
+    return;
+  const int planted = f[0].z <= f[1].z ? 0 : 1;
+  const float dt = static_cast<float>(now - a.prev_ms) / 1000.f;
+  if (a.prev_ms && planted == a.planted && dt > 0.f && dt < 0.1f && a.gait > kIdle && a.rate > 0.f &&
+      std::fabs(f[planted].z - f[1 - planted].z) > 4.f) {
+    const float d = std::hypot(f[planted].x - a.foot[planted].x, f[planted].y - a.foot[planted].y);
+    a.est_sum[a.gait] += d / dt / a.rate;
+    ++a.est_n[a.gait];
+    if (a.est_n[a.gait] == 1) a.pelvis_min[0] = a.pelvis_max[0] = pelvis.x, a.pelvis_min[1] = a.pelvis_max[1] = pelvis.y;
+    a.pelvis_min[0] = std::min(a.pelvis_min[0], pelvis.x); a.pelvis_max[0] = std::max(a.pelvis_max[0], pelvis.x);
+    a.pelvis_min[1] = std::min(a.pelvis_min[1], pelvis.y); a.pelvis_max[1] = std::max(a.pelvis_max[1], pelvis.y);
+  }
+  a.foot[0] = f[0];
+  a.foot[1] = f[1];
+  a.planted = planted;
+  if (now - a.est_log_ms >= 2000) {
+    a.est_log_ms = now;
+    for (int g = kWalk; g < kGaits; ++g) {
+      if (a.est_n[g] < 10) continue;
+      LOG_INFO("Puppet: foot probe: %s clip ground speed ~%.0f u/s (%d frames; setting %.0f); "
+               "pelvis range %.0f x %.0f",
+               kGaitNames[g], a.est_sum[g] / a.est_n[g], a.est_n[g], g_clip_speed[g].load(),
+               a.pelvis_max[0] - a.pelvis_min[0], a.pelvis_max[1] - a.pelvis_min[1]);
+      a.est_sum[g] = 0;
+      a.est_n[g] = 0;
+    }
+  }
+}
+
+// Once per frame after the puppet was (or was not) moved: measure its ground speed and pick
+// the clip and play rate that match it.
+void Animate(Puppet& p, uint32_t now) {
+  Anim& a = p.anim;
+  if (!a.node) return;
+  if (g_foot_probe) ProbeFeet(p, now);
+  if (a.prev_ms && now != a.prev_ms) {
+    const float dt = static_cast<float>(now - a.prev_ms) / 1000.f;
+    float vx = (p.feet.x - a.prev.x) / dt, vy = (p.feet.y - a.prev.y) / dt;
+    if (dt > 0.5f || std::hypot(vx, vy) > 3000.f) vx = vy = 0;  // a stall or a teleport
+    const float k = 1.f - std::exp(-dt / 0.12f);
+    a.vel[0] += (vx - a.vel[0]) * k;
+    a.vel[1] += (vy - a.vel[1]) * k;
+  }
+  a.prev = p.feet;
+  a.prev_ms = now;
+  const float speed = std::hypot(a.vel[0], a.vel[1]);
+  const float walk = g_clip_speed[kWalk], run = g_clip_speed[kRun], sprint = g_clip_speed[kSprint];
+  // Thresholds between gaits, with hysteresis so that a steady speed doesn't flicker.
+  int gait = kIdle;
+  if (speed > (a.gait > kIdle ? 25.f : 45.f)) {
+    gait = kWalk;
+    if (speed > (walk + run) * (a.gait >= kRun ? 0.47f : 0.53f)) gait = kRun;
+    if (speed > (run + sprint) * (a.gait >= kSprint ? 0.47f : 0.53f)) gait = kSprint;
+  }
+  const float rate =
+      gait == kIdle ? 1.f : std::clamp(speed / std::max(g_clip_speed[gait].load(), 1.f), 0.5f, 1.8f);
+  if (gait != a.gait) {
+    core::crash::last = "puppet.anim";
+    if (!SetGait(a, gait, rate)) {
+      LOG_WARN("Puppet: could not switch the body to %s; animation off", kClips[gait]);
+      a.node = 0;
+    }
+    Publish();
+    return;
+  }
+  if (std::fabs(rate - a.rate) > 0.01f && obj::IsValid(a.node) &&
+      core::SafeWrite(a.node + static_cast<uintptr_t>(r.node_rate.offset), rate))
+    a.rate = rate;
+}
+
+// Spawns one mesh actor: a plain SkeletalMeshActorSpawnable, or (with `tmpl`) a copy of an
+// archetype, whose class is then the archetype's class. Our mesh replaces the archetype's.
+bool SpawnPart(uintptr_t pc, uintptr_t mesh, uintptr_t tmpl, Vec at, Rot face, ActorRef& part) {
+  const uintptr_t cls = tmpl ? r.anim_cls : r.cls;
+  const Prop& comp_prop = tmpl ? r.anim_comp : r.comp;
   if (!obj::IsValid(mesh) || obj::NameOf(obj::ClassOf(mesh)) != "SkeletalMesh" ||
-      !obj::IsValid(r.cls)) return false;
+      !obj::IsValid(cls) || (tmpl && (!obj::IsValid(tmpl) || obj::ClassOf(tmpl) != cls)))
+    return false;
   call::Params p(*r.spawn);
   uintptr_t actor{};
-  if (!p.Set("SpawnClass", r.cls) || !p.Set("SpawnLocation", at) ||
+  if (!p.Set("SpawnClass", cls) || !p.Set("SpawnLocation", at) ||
       !p.Set("SpawnRotation", face) || !p.Set("bNoCollisionFail", 1u) ||
-      !p.Set("FloatingSectionIndex", 0) || !call::Invoke(pc, p) ||
-      !p.Get("ReturnValue", actor)) return false;
-  part = Capture(actor);
+      !p.Set("FloatingSectionIndex", 0) || (tmpl && !p.Set("ActorTemplate", tmpl)) ||
+      !call::Invoke(pc, p) || !p.Get("ReturnValue", actor)) return false;
+  part = Capture(actor, cls);
   if (!part.ptr) return false;
-  const auto comp = ue::RPtr(actor + static_cast<uintptr_t>(r.comp.offset));
+  const auto comp = ue::RPtr(actor + static_cast<uintptr_t>(comp_prop.offset));
   call::Params m(*r.set_mesh);
   return obj::IsValid(comp) && obj::OuterOf(comp) == actor &&
          m.Set("NewMesh", mesh) && call::Invoke(comp, m) &&
-         DisableCollision(actor) && IgnoreProjectiles(actor, r.cls);
+         DisableCollision(actor) && IgnoreProjectiles(actor, cls);
 }
 
 // A controllerless XHuman has no initialized Kynapse bot, and any shot fired near one
@@ -488,6 +789,17 @@ void PostSpawn(const PlayerSnapshot& s, const SpawnSpec& spec, bool net_owned, V
   const auto body = obj::FindByPath(spec.body_mesh.c_str(), "SkeletalMesh");
   const auto head = spec.head_mesh.empty() ? 0 : obj::FindByPath(spec.head_mesh.c_str(), "SkeletalMesh");
   if (!body || (!head && !spec.head_mesh.empty())) return SetLast("mesh not loaded in this map");
+  // The animated body's archetype and clips live in packages that come and go with the map:
+  // looked up again for every spawn (here, on the sampler thread), never cached.
+  uintptr_t tmpl = 0, loco = 0;
+  if (r.anim_ok && ResolveAnimNames()) {
+    tmpl = obj::FindByPath(kAnimTemplate, "XReactiveSkeletalMeshActor");
+    loco = obj::FindByPath(kLocoSet, "MorphemeAnimSet");
+    if (!tmpl || !loco) {
+      LOG_WARN("Puppet: %s or %s not loaded; the body will not animate", kAnimTemplate, kLocoSet);
+      tmpl = loco = 0;
+    }
+  }
   const Rot face{0, yaw & 0xFFFF, 0};
   const auto pc = s.pc, pawn = s.pawn;
   gt::Post([=]() mutable {
@@ -505,11 +817,24 @@ void PostSpawn(const PlayerSnapshot& s, const SpawnSpec& spec, bool net_owned, V
         !core::SafeRead(cyl + static_cast<uintptr_t>(r.cyl_height.offset), next.height) ||
         !(next.height > 0 && next.height < 500)) return SetLast("missing player height");
     centre.z -= next.height;
-    if (!SpawnPart(pc, body, centre, face, next.body) ||
-        (head && !SpawnPart(pc, head, centre, face, next.head))) {
+    bool animated = false;
+    if (tmpl) {
+      if (SpawnPart(pc, body, tmpl, centre, face, next.body) && InitAnim(next, loco)) {
+        animated = true;
+      } else {
+        LOG_WARN("Puppet: animated body failed; falling back to the inert body");
+        Expire(next);
+        next.body = {};
+        next.anim = {};
+      }
+    }
+    if ((!animated && !SpawnPart(pc, body, 0, centre, face, next.body)) ||
+        (head && !SpawnPart(pc, head, 0, centre, face, next.head))) {
       Expire(next);
       return SetLast("mesh spawn or collision setup failed");
     }
+    next.feet = centre;
+    next.yaw = face.yaw;
     // A head mesh on its own would stay at the body's origin, on the floor (seen 2026-12-11).
     if (next.head.ptr && FitHead(next)) Move(next, centre, face.yaw);
     next.serial = ++g_serial;
@@ -519,10 +844,10 @@ void PostSpawn(const PlayerSnapshot& s, const SpawnSpec& spec, bool net_owned, V
     g_track.Clear();
     Publish();
     char buf[256];
-    std::snprintf(buf, sizeof(buf), "spawned %s #%u: %s (GObjects %d)%s",
+    std::snprintf(buf, sizeof(buf), "spawned %s #%u: %s (GObjects %d)%s%s",
                   net_owned ? "the other player's puppet" : "test puppet", next.serial,
                   obj::NameOf(next.body.ptr).c_str(), next.body.index,
-                  next.head.ptr ? " + head" : "");
+                  next.head.ptr ? " + head" : "", next.anim.node ? ", animated" : ", not animated");
     SetLast(buf);
   });
 }
@@ -553,36 +878,11 @@ void DoNudge(const PlayerSnapshot& s) {
   });
 }
 
-// What the animation sees: speed control value/weight, our Velocity, post-physics velocity.
-std::string AnimProbe(uintptr_t actor) {
-  auto f = [actor](const Prop& outer, const Prop& inner) {
-    float v = -1.f;
-    if (outer.offset >= 0 && inner.offset >= 0)
-      core::SafeRead(actor + static_cast<uintptr_t>(outer.offset + inner.offset), v);
-    return v;
-  };
-  Vec vel{}, post{}, acc{};
-  uint8_t physics = 0xFF;
-  if (r.accel.offset >= 0) core::SafeRead(actor + static_cast<uintptr_t>(r.accel.offset), acc);
-  if (r.physics.offset >= 0) core::SafeRead(actor + static_cast<uintptr_t>(r.physics.offset), physics);
-  const uintptr_t ctl = r.pawn_controller.offset >= 0
-                            ? ue::RPtr(actor + static_cast<uintptr_t>(r.pawn_controller.offset)) : 0;
-  if (r.velocity.offset >= 0) core::SafeRead(actor + static_cast<uintptr_t>(r.velocity.offset), vel);
-  if (r.post_vel.offset >= 0) core::SafeRead(actor + static_cast<uintptr_t>(r.post_vel.offset), post);
-  char buf[384];
-  std::snprintf(buf, sizeof(buf),
-                "SpeedCP %.2f, SpeedWeight %.2f, speed override %.0f, Velocity (%.0f, %.0f, %.0f), "
-                "post-physics (%.0f, %.0f, %.0f), Accel (%.0f, %.0f), physics %u, controller %s",
-                f(r.blend, r.blend_cp), f(r.blend, r.blend_w), f(r.anim_speed, r.anim_speed_val),
-                vel.x, vel.y, vel.z, post.x, post.y, post.z, acc.x, acc.y, physics,
-                ctl ? "yes" : "none");
-  return buf;
-}
-
 struct Walk {
   uint32_t serial, gen;  // the puppet and the walk request this chain belongs to
   Vec start, dir;
   int yaw;
+  float speed;  // units/s
   ULONGLONG start_ms;
   int frames;
 };
@@ -593,7 +893,7 @@ struct Walk {
 void WalkStep(Walk w) {
   if (w.gen != g_walk_gen || w.serial != current.serial || !Alive(current)) return;
   const auto elapsed = GetTickCount64() - w.start_ms;
-  const float distance = (elapsed >= 4000 ? 0 : elapsed < 2000 ? elapsed : 4000 - elapsed) * 0.15f;
+  const float distance = (elapsed >= 4000 ? 0 : elapsed < 2000 ? elapsed : 4000 - elapsed) * w.speed / 1000.f;
   const Vec at{w.start.x + w.dir.x * distance, w.start.y + w.dir.y * distance, w.start.z};
   if (!Move(current, at, w.yaw ^ (elapsed >= 2000 ? 32768 : 0)))
     return SetLast("walk failed");
@@ -609,6 +909,7 @@ void WalkStep(Walk w) {
 void DoWalkTest(const PlayerSnapshot& s) {
   if (!s.has_pawn) return SetLast("no pawn");
   // 500 units ahead of the view, then right for 2 s and back for 2 s, facing where it goes.
+  const float speed = std::clamp(g_walk_test_speed.load(), 10.f, 2000.f);
   const double yaw = (s.rotation[1] & 65535) * (2.0 * 3.14159265358979 / 65536.0);
   const Vec fwd{static_cast<float>(std::cos(yaw)), static_cast<float>(std::sin(yaw)), 0};
   Vec start{s.location[0] + fwd.x * 500, s.location[1] + fwd.y * 500, s.location[2]};
@@ -621,7 +922,7 @@ void DoWalkTest(const PlayerSnapshot& s) {
     char buf[64];
     std::snprintf(buf, sizeof(buf), "walk #%u running", gen);
     SetLast(buf);
-    WalkStep({current.serial, gen, start, {-fwd.y, fwd.x, 0}, right, GetTickCount64(), 0});
+    WalkStep({current.serial, gen, start, {-fwd.y, fwd.x, 0}, right, speed, GetTickCount64(), 0});
   });
 }
 
@@ -654,8 +955,20 @@ void DriveFromNet() {
   }
   Pose p;
   if (!g_track.Sample(now, p)) return;
+  // While it moves, an animated body faces where it goes (it only has forward clips); when it
+  // stands, where the other player looks. It turns smoothly either way.
+  int32_t yaw = p.yaw;
+  if (current.anim.node) {
+    const float vx = current.anim.vel[0], vy = current.anim.vel[1];
+    int32_t target = p.yaw & 0xFFFF;
+    if (std::hypot(vx, vy) > 60.f)
+      target = static_cast<int32_t>(std::lround(std::atan2(vy, vx) / kUnitsToRad)) & 0xFFFF;
+    const int32_t diff = static_cast<int16_t>(static_cast<uint16_t>(target - current.yaw));
+    const int32_t max_turn = std::max(200, std::abs(diff) / 6);  // per frame; 200 = 1.1 deg
+    yaw = (current.yaw + std::clamp(diff, -max_turn, max_turn)) & 0xFFFF;
+  }
   core::crash::last = "puppet.net_move";
-  if (!Move(current, {p.loc[0], p.loc[1], p.loc[2] - current.height}, p.yaw)) {
+  if (!Move(current, {p.loc[0], p.loc[1], p.loc[2] - current.height}, yaw)) {
     Expire(current);
     Drop("other player's puppet: move failed, removed");
   }
@@ -672,8 +985,7 @@ void Frame() {
   if (current.head.ptr && !current.fit.ready && current.fit.tries < 120) {
     core::crash::last = "puppet.fit_head";
     if (FitHead(current)) {
-      const Vec at = GetVia<Vec>(r.get_floating, current.body.ptr);
-      Move(current, at, GetVia<Rot>(r.get_floating_rot, current.body.ptr).yaw);
+      Move(current, current.feet, current.yaw);
     } else if (++current.fit.tries == 120) {
       LOG_WARN("Puppet: no head socket pose on the body mesh; removing the head");
       Puppet head_only;
@@ -683,6 +995,7 @@ void Frame() {
     }
   }
   if (current.net) DriveFromNet();
+  if (current.serial) Animate(current, net::NowMs());
 }
 
 // Sampler thread: spawn the other player's puppet when both players stand in the hub.
@@ -718,10 +1031,14 @@ void RequestWalkTest() {
   std::lock_guard lock(g_mu);
   g_req = Req::Walk;
 }
-void RequestProbeMe() {
-  std::lock_guard lock(g_mu);
-  g_req = Req::ProbeMe;
+float ClipSpeed(int gait) { return gait > 0 && gait < kGaits ? g_clip_speed[gait].load() : 0.f; }
+void SetClipSpeed(int gait, float units_per_s) {
+  if (gait > 0 && gait < kGaits) g_clip_speed[gait] = std::clamp(units_per_s, 20.f, 3000.f);
 }
+float WalkTestSpeed() { return g_walk_test_speed; }
+bool FootProbe() { return g_foot_probe; }
+void SetFootProbe(bool on) { g_foot_probe = on; }
+void SetWalkTestSpeed(float units_per_s) { g_walk_test_speed = std::clamp(units_per_s, 10.f, 2000.f); }
 void RequestRemove() {
   std::lock_guard lock(g_mu);
   g_req = Req::Remove;
@@ -752,19 +1069,8 @@ void Tick(const PlayerSnapshot& s) {
       case Req::Nudge: DoNudge(s); break;
       case Req::Remove: DoRemove(); break;
       case Req::Walk: DoWalkTest(s); break;
-      case Req::ProbeMe:
-        g_probe_me_until = GetTickCount64() + 4100;
-        g_probe_me_next = 0;
-        SetLast("probing your pawn for 4 s: walk now");
-        break;
       default: break;
     }
-  }
-  // Sampler thread: guarded reads only.
-  const ULONGLONG now = GetTickCount64();
-  if (now < g_probe_me_until && now >= g_probe_me_next && s.has_pawn && obj::IsValid(s.pawn)) {
-    g_probe_me_next = now + 1000;
-    LOG_INFO("Puppet: probe of your pawn: %s", AnimProbe(s.pawn).c_str());
   }
   MaybeSpawnNetPuppet(s);
 }

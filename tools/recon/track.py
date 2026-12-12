@@ -1,7 +1,8 @@
 """Read-only: sample an actor's location at high rate and report how evenly it moves.
 
 Usage: python -I tools/recon/track.py NAME [SECONDS]
-  NAME     object name with its number, e.g. SkeletalMeshActorSpawnable_2
+  NAME     object name with its number, e.g. SkeletalMeshActorSpawnable_2, or a full path
+           (Level.TheWorld.PersistentLevel.Name_N): short names repeat across levels
 Prints speed statistics over distinct positions (one per game frame). Used to check the
 network puppet's smoothing (PLAN.md Phase 4 step 4). Location is Actor.XPrivateLocalLocation
 at +0x44 (docs/offsets.md, CL 29795).
@@ -12,17 +13,20 @@ import live
 
 want = sys.argv[1]
 secs = float(sys.argv[2]) if len(sys.argv) > 2 else 3.0
-base, _, num = want.rpartition("_")
+path = want if "." in want else None
+base, _, num = want.rpartition(".")[2].rpartition("_")
 m = live.Mem()
+objs = m.objects()
+names = live.Names(m, set(objs))
 actor = None
-for o in m.objects():
+for o in objs:
     if not o:
         continue
     b = m.read(o + 0x18, 8)
     if not b:
         continue
     n, k = struct.unpack("<II", b)
-    if k == int(num) + 1 and m.name(n) == base:
+    if k == int(num) + 1 and m.name(n) == base and (not path or names.path(o) == path):
         actor = o
         break
 if not actor:
