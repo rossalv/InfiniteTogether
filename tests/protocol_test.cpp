@@ -56,7 +56,7 @@ int main() {
       e.id = i;
       e.loc[0] = i * 10.0f;
       e.health = 540.0f - static_cast<float>(i);
-      e.flags = kEnemyAlive;
+      e.flags = i % 2 ? (kEnemyAlive | kEnemyTargetsClient) : kEnemyAlive;
       e.last_hit_seq = 1000u + i;
       a.enemies.push_back(e);
     }
@@ -66,6 +66,7 @@ int main() {
     CHECK(Decode(b.data(), b.size(), c));
     CHECK(c.time_ms == 123456 && c.enemies.size() == kMaxEnemiesPerPacket);
     CHECK(c.enemies[31].id == 31 && c.enemies[31].health == 509 && c.enemies[31].last_hit_seq == 1031);
+    CHECK(c.enemies[31].flags == 3 && c.enemies[30].flags == 1);
     CHECK(Truncations<EnemyStates>(b));
     EnemyStates empty;
     const auto b0 = Encode(empty);
@@ -121,7 +122,7 @@ int main() {
   }
   {
     Hello h;
-    CHECK(h.version == 3);
+    CHECK(h.version == 4);
   }
   if (g_fail) {
     std::printf("%d check(s) failed\n", g_fail);

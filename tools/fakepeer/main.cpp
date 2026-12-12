@@ -21,6 +21,7 @@
 //                             walk circles 900 units ahead. Client hits are applied and acked;
 //                             lethal ones kill. --hp <n> sets their health (default 300)
 //            --kill-every <s> host only: the host kills one alive enemy every s seconds
+//            --target-client <n> host only: the first n enemies target the client (may shoot it)
 #include <windows.h>
 
 #include <cmath>
@@ -43,7 +44,7 @@ void Usage() {
       "       fakepeer join <ip> [port]\n"
       "options: --hash <sha256>  --seconds <n>  --still  --tour  --bind <ip> (host)\n"
       "         --shoot <dmg> --every <ms> (join: hit the host's enemies)\n"
-      "         --enemies <Arch:n,...> --hp <n> --kill-every <s> (host: run a fake wave)");
+      "         --enemies <Arch:n,...> --hp <n> --kill-every <s> --target-client <n> (host: run a fake wave)");
 }
 
 }  // namespace
@@ -66,6 +67,7 @@ int main(int argc, char** argv) {
   std::string enemy_spec;
   float enemy_hp = 300;
   int kill_every = 0;
+  int target_client = 0;
 
   int i = 2;
   if (mode == "join") {
@@ -90,6 +92,7 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--enemies") && i + 1 < argc) enemy_spec = argv[++i];
     else if (!std::strcmp(argv[i], "--hp") && i + 1 < argc) enemy_hp = static_cast<float>(std::atof(argv[++i]));
     else if (!std::strcmp(argv[i], "--kill-every") && i + 1 < argc) kill_every = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--target-client") && i + 1 < argc) target_client = std::atoi(argv[++i]);
     else {
       Usage();
       return 2;
@@ -277,6 +280,7 @@ int main(int argc, char** argv) {
           en.yaw = f.yaw;
           en.health = f.health;
           en.flags = p::kEnemyAlive;
+          if (f.id <= target_client) en.flags |= p::kEnemyTargetsClient;
           en.last_hit_seq = f.acked;
           b.enemies.push_back(en);
         }

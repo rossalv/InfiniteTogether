@@ -10,7 +10,7 @@
 namespace it::net::proto {
 
 inline constexpr uint32_t kMagic = 0x4F435449;  // "ITCO"
-inline constexpr uint16_t kVersion = 3;          // bump on ANY wire change (3: Phase 5 combat)
+inline constexpr uint16_t kVersion = 4;          // bump on ANY wire change (3: Phase 5 combat, 4: enemy targets)
 inline constexpr size_t kMaxStr = 96;
 
 // ENet channels.
@@ -80,6 +80,10 @@ struct EnemyEntry {
   uint32_t last_hit_seq = 0;  // newest Hit from the client the host has applied to this enemy
 };
 inline constexpr uint8_t kEnemyAlive = 1;
+// The host has given this enemy to the client player (Phase 6): on the host its weapon may not
+// fire (the host's AI still aims at the host), on the client its local copy may fire at the
+// client. Chosen by the host: the nearer player, with hysteresis.
+inline constexpr uint8_t kEnemyTargetsClient = 2;
 inline constexpr size_t kMaxEnemiesPerPacket = 32;  // 32 * 31 B + header < 1200 (MTU)
 
 struct EnemyStates {

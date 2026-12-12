@@ -166,6 +166,8 @@ struct Enemy {
   uint16_t order = 0;
   float health_max = 0;
   bool alive = true;
+  bool targets_client = false;  // Phase 6: given to the client player (see kEnemyTargetsClient)
+  ULONGLONG target_since = 0;
 };
 
 // What the game thread learns from applying hits, by net id.
@@ -186,6 +188,25 @@ uint32_t g_session = 0;
 ULONGLONG g_next_scan = 0;
 int g_hook = -1;
 
+// Host role: enemy pawns given to the client player; their weapons may not fire here (the
+// host's AI aims them at the host). Written by the sampler thread, read in OnStandardFire.
+std::mutex g_host_block_mu;
+std::vector<uintptr_t> g_host_block;
+void SetHostBlock(std::vector<uintptr_t> v) {
+  std::lock_guard lock(g_host_block_mu);
+  g_host_block = std::move(v);
+}
+
+// Phase 6 target choice: an enemy goes to the other player only when that one is clearly
+// nearer (distance ratio below kSwitchRatio) and the last change is kHoldMs old.
+constexpr float kSwitchRatio = 0.75f;
+constexpr ULONGLONG kHoldMs = 3000;
+float Dist2(const float a[3], const float b[3]) {
+  float d = 0;
+  for (int i = 0; i < 3; ++i) d += (a[i] - b[i]) * (a[i] - b[i]);
+  return d;
+}
+
 void SetLast(const char* fmt, ...) {
   char buf[256];
   va_list ap;
@@ -201,6 +222,7 @@ void Reset(const char* why) {
   if (!g_enemies.empty()) SetLast("forgetting %zu enemies (%s)", g_enemies.size(), why);
   g_enemies.clear();
   g_order.clear();
+  SetHostBlock({});
   std::lock_guard lock(g_mu);
   g_killers.clear();
   g_hits.clear();
@@ -278,7 +300,13 @@ void Scan(const std::string& map) {
 }
 
 // Sampler thread: deaths, then one EnemyStates batch.
-void SendStates(uintptr_t host_pc) {
+void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
+  const uintptr_t host_pc = s.pc;
+  const ULONGLONG now = GetTickCount64();
+  // The client can be given enemies only while we know where it is, in our map, alive.
+  const bool client_ok = ns.has_remote && ns.remote.has_pawn && ns.remote.map == s.map &&
+                         ns.remote_age_ms < 2000 && ns.remote.health > 0.f;
+  std::vector<uintptr_t> block;
   proto::EnemyStates batch;
   batch.time_ms = net::NowMs();
   auto flush = [&] {
@@ -325,6 +353,23 @@ void SendStates(uintptr_t host_pc) {
     en.shield = std::isfinite(shield) ? shield : 0.f;
     en.flags = proto::kEnemyAlive;
     {
+      bool want = false;
+      if (client_ok) {
+        const float dh = Dist2(en.loc, s.location), dc = Dist2(en.loc, ns.remote.loc);
+        const float k2 = kSwitchRatio * kSwitchRatio;
+        want = e.targets_client ? !(dh < k2 * dc) : (dc < k2 * dh);
+      }
+      if (want != e.targets_client && (!client_ok || now - e.target_since >= kHoldMs)) {
+        e.targets_client = want;
+        e.target_since = now;
+        SetLast("enemy #%u now targets the %s", e.id, want ? "client" : "host");
+      }
+    }
+    if (e.targets_client) {
+      en.flags |= proto::kEnemyTargetsClient;
+      block.push_back(e.ref.ptr);
+    }
+    {
       std::lock_guard lock(g_mu);
       if (auto h = g_hits.find(e.id); h != g_hits.end()) en.last_hit_seq = h->second.last_seq;
     }
@@ -334,6 +379,7 @@ void SendStates(uintptr_t host_pc) {
   flush();
   // Dead enemies are forgotten once announced; their ids are never reused.
   std::erase_if(g_enemies, [](const Enemy& e) { return !e.alive; });
+  SetHostBlock(std::move(block));
   std::lock_guard lock(g_mu);
   g_status.tracked = static_cast<int>(g_enemies.size());
   g_status.alive = alive;
@@ -442,6 +488,7 @@ struct Copy {  // sampler thread
   Sample a, b;  // the two newest states (b newest)
   int samples = 0;
   bool dead = false;
+  bool targets_client = false;  // host: this enemy is given to us, so our copy may fire at us
   bool ever_paired = false;
   ULONGLONG dead_at = 0, paired_at = 0;
   Ref local;  // paired local pawn (ptr 0 = none yet)
@@ -463,6 +510,7 @@ struct Drive {
   float health = 0, shield = 0;
   uint32_t acked = 0;
   bool dead = false;
+  bool targets_client = false;
 };
 
 std::map<uint16_t, Copy> g_copies;          // sampler thread
@@ -498,10 +546,15 @@ void Freeze(uintptr_t pawn, bool on) {
 // Game thread, inside ProcessEvent: a frozen enemy's weapon must not fire (recon 2026-12-12:
 // frozen pistol soldiers kept shooting through XWeapon.StandardFire).
 bool OnStandardFire(uintptr_t self, uintptr_t /*fn*/, void* /*parms*/) {
-  if (g_no_fire.empty() || r.instigator.offset < 0 || !obj::IsValid(self)) return true;
+  if (r.instigator.offset < 0 || !obj::IsValid(self)) return true;
   uintptr_t inst = 0;
   if (!core::SafeRead(self + static_cast<uintptr_t>(r.instigator.offset), inst) || !inst) return true;
-  if (g_no_fire.find(inst) == g_no_fire.end()) return true;
+  bool block = g_no_fire.find(inst) != g_no_fire.end();
+  if (!block) {
+    std::lock_guard lock(g_host_block_mu);
+    block = std::find(g_host_block.begin(), g_host_block.end(), inst) != g_host_block.end();
+  }
+  if (!block) return true;
   std::lock_guard lock(g_mu);
   ++g_status.fire_blocked;
   return false;
@@ -534,9 +587,14 @@ void ClientFrame() {
   if (refreeze) {
     g_next_freeze = now + 500;
     g_no_fire.clear();
+    // Copies of host enemies the host gave to us (Phase 6) keep their weapons: our game's own
+    // AI aims them at us. Every other local enemy stays silent.
+    std::unordered_map<uintptr_t, bool> may_fire;
+    for (const Drive& d : drive)
+      if (d.targets_client && !d.dead) may_fire[d.local.ptr] = true;
     for (const Ref& f : frozen) {
       if (!Same(f)) continue;
-      g_no_fire[f.ptr] = true;
+      if (!may_fire.count(f.ptr)) g_no_fire[f.ptr] = true;
       if (Field<float>(f.ptr, r.health) > 0.f && Field<uintptr_t>(f.ptr, r.controller)) Freeze(f.ptr, true);
     }
   }
@@ -760,6 +818,11 @@ void HandleHostMessages() {
           c.health = e.health;
           c.shield = e.shield;
           c.acked = e.last_hit_seq;
+          const bool tc = (e.flags & proto::kEnemyTargetsClient) != 0;
+          if (tc != c.targets_client) {
+            c.targets_client = tc;
+            SetLast("client: host enemy #%u %s", e.id, tc ? "now targets us (may fire)" : "no longer targets us");
+          }
         }
         break;
       }
@@ -813,6 +876,7 @@ void ClientTick(const PlayerSnapshot& s) {
     d.shield = c.shield;
     d.acked = c.acked;
     d.dead = c.dead;
+    d.targets_client = c.targets_client;
     drive.push_back(d);
   }
   // Dead host enemies stay a few seconds (so the game thread sees `dead` and kills the copy);
@@ -841,6 +905,16 @@ void ClientTick(const PlayerSnapshot& s) {
   g_status.spawns_sent = static_cast<uint32_t>(paired);  // client: paired copies
 }
 
+// Both roles: one StandardFire event hook (client: copies of host enemies; host: enemies
+// given to the client).
+void EnsureFireHook() {
+  static bool hooked = false;
+  if (hooked || r.fire_name < 0) return;
+  hooked = true;
+  gt::AddEventHook(r.fire_name, &OnStandardFire);
+  LOG_INFO("[combat] StandardFire block installed");
+}
+
 void ClientOff() {
   std::lock_guard lock(g_drive_mu);
   g_client_on = false;
@@ -858,12 +932,12 @@ void Tick(const PlayerSnapshot& s) {
   }
   if (connected && !ns.hosting && s.has_pawn && Resolve()) {  // client
     if (!g_enemies.empty()) Reset("now a client");
+    EnsureFireHook();
     static bool hooked = false;
     if (!hooked) {
       hooked = true;
-      if (r.fire_name >= 0) gt::AddEventHook(r.fire_name, &OnStandardFire);
       gt::AddFrameCallback(&ClientFrame);
-      LOG_INFO("[combat] client: frame callback + StandardFire block installed");
+      LOG_INFO("[combat] client: frame callback installed");
     }
     ClientTick(s);
     return;
@@ -872,10 +946,12 @@ void Tick(const PlayerSnapshot& s) {
   if (!g_copies.empty() || !g_locals.empty()) ClientReset(connected ? "no pawn" : "not connected");
   if (!connected || !ns.hosting || !s.has_pawn) {
     if (!g_enemies.empty()) Reset(connected ? "no pawn" : "not connected");
+    SetHostBlock({});
     if (connected) net::TakeGame();
     return;
   }
   if (!Resolve()) return;
+  EnsureFireHook();
   if (g_hook < 0 && r.killed_name >= 0) {
     g_hook = gt::AddEventHook(r.killed_name, &OnKilled);
     LOG_INFO("[combat] watching XGameInfo.Killed (hook %d)", g_hook);
@@ -896,7 +972,7 @@ void Tick(const PlayerSnapshot& s) {
     Scan(s.map);
   }
   HandleClientMessages(s.pc);
-  SendStates(s.pc);
+  SendStates(s, ns);
 }
 
 Status GetStatus() {
