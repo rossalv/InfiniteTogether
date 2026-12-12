@@ -15,6 +15,7 @@
 #include "core/hooks.h"
 #include "core/log.h"
 #include "ui/overlay.h"
+#include "game/player.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -52,9 +53,20 @@ bool g_init_failed = false;
 // A plain std::mutex aborts the process there (verified 2026-12-11: clicking the overlay
 // crashed the game with 0xC0000409 in Steam's crashhandler.dll).
 std::recursive_mutex g_imgui_mu;
-bool g_f8_down = false;
+std::atomic<bool> g_f8_pressed{false};
 
 LRESULT CALLBACK HkWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  static ULONGLONG pressed = 0;  // window thread only
+  if (msg == WM_KILLFOCUS || IsVisible()) pressed = 0;
+  if (!IsVisible() && wp == 'F' && GetForegroundWindow() == hwnd) {
+    if (msg == WM_KEYDOWN && !(lp & (1L << 30))) pressed = GetTickCount64();
+    if (msg == WM_KEYUP && pressed) {
+      if (GetTickCount64() - pressed < 200) game::RequestTap();
+      pressed = 0;
+    }
+  }
+  // Queue the edge even if the entire press falls between two Present calls.
+  if (msg == WM_KEYDOWN && wp == VK_F8 && !(lp & (1L << 30))) g_f8_pressed = true;
   if (g_ready && IsVisible()) {
     {
       std::lock_guard<std::recursive_mutex> lock(g_imgui_mu);
@@ -125,12 +137,10 @@ bool InitImGui(IDXGISwapChain* sc) {
 void RenderOverlay() {
   std::unique_lock<std::recursive_mutex> lock(g_imgui_mu);
   // Edge-detect F8 only while the game window has focus.
-  const bool down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-  if (down && !g_f8_down && GetForegroundWindow() == g_hwnd) {
+  if (g_f8_pressed.exchange(false) && GetForegroundWindow() == g_hwnd) {
     Toggle();
     LOG_INFO("Overlay %s", IsVisible() ? "shown" : "hidden");
   }
-  g_f8_down = down;
 
   if (!g_rtv) return;
 

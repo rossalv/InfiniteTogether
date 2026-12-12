@@ -79,6 +79,13 @@ void DrawPlayerTab() {
                      "UE: %s", s.ue_status.c_str());
   if (!s.ue_ready) return;
 
+  bool tap = game::TapUse();
+  if (ImGui::Checkbox("Tap F for pickups (CitC hub)", &tap)) {
+    game::SetTapUse(tap);
+    if (!WritePrivateProfileStringW(L"Input", L"TapUse", tap ? L"1" : L"0",
+                                    (core::paths::SelfDir() + L"\\InfiniteTogether.ini").c_str()))
+      LOG_WARN("Input: could not save TapUse");
+  }
   ImGui::Text("Map:   %s", s.has_pc ? s.map.c_str() : "(no player controller)");
   if (s.has_pc) ImGui::TextWrapped("PC:    %s", s.pc_name.c_str());
   if (!s.has_pawn) {

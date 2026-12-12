@@ -2,6 +2,9 @@
 #include "game/player.h"
 
 #include "game/game_thread.h"
+#include "game/call.h"
+#include "ui/d3d11_hook.h"
+#include "ui/overlay.h"
 #include "game/puppet.h"
 
 #include <windows.h>
@@ -256,6 +259,57 @@ void HandleDump(std::string& last_dump) {
   LOG_INFO("Dump %s", buf);
 }
 
+std::atomic<bool> g_tap{false};
+std::atomic<ULONGLONG> g_requested{0};
+
+struct Use {
+  const call::Function* start = nullptr;
+  const call::Function* stop = nullptr;
+  int target = -1;
+} use;
+
+void FinishUse(uintptr_t pc, uintptr_t target, ULONGLONG until) {
+  if (!obj::IsValid(pc) || obj::NameOf(obj::ClassOf(pc)) != "XPlayerControllerSPChallenge") return;
+  if (GetTickCount64() < until && g_tap && !ui::IsVisible() &&
+      GetForegroundWindow() == ui::d3d11::GameWindow() && obj::IsValid(target) &&
+      ue::RPtr(pc + use.target) == target) {
+    gt::Post([=] { FinishUse(pc, target, until); });
+    return;
+  }
+  call::Params stop(*use.stop);
+  if (call::Invoke(pc, stop)) LOG_INFO("Tap F: ended interaction");
+}
+
+void HandleTap(const PlayerSnapshot& s) {
+  if (!s.has_pawn || s.map != "DLCA_Master_P" || !g_tap) {
+    g_requested = 0;
+    return;
+  }
+  if (!use.start) {
+    use.start = call::Describe("XCore.XPlayerController.StartUsingButtonUseTarget");
+    use.stop = call::Describe("XCore.XPlayerController.StopUsingButtonUseTarget");
+    ue::reflection::Prop p;
+    if (obj::IsValid(s.pc) && ue::reflection::FindProp(obj::ClassOf(s.pc), "ButtonUseTarget", p) &&
+        p.type == "InterfaceProperty" && p.elem_size == 8) use.target = p.offset;
+  }
+  const auto when = g_requested.exchange(0);
+  if (!when || !use.start || !use.stop || use.start->native_index != 0 ||
+      use.stop->native_index != 0 || use.target < 0 || !obj::IsValid(s.pc)) return;
+  const auto pc = s.pc, target = ue::RPtr(pc + use.target);
+  gt::Post([=] {
+    if (!g_tap || GetTickCount64() - when > 400 || ui::IsVisible() ||
+        GetForegroundWindow() != ui::d3d11::GameWindow() || !obj::IsValid(pc) ||
+        obj::NameOf(obj::ClassOf(pc)) != "XPlayerControllerSPChallenge" ||
+        ue::RPtr(pc + use.target) != target || !obj::IsValid(target) ||
+        obj::NameOf(obj::ClassOf(target)).find("XLootContainer") != 0) return;
+    call::Params start(*use.start);
+    if (call::Invoke(pc, start)) {
+      LOG_INFO("Tap F: started interaction");
+      FinishUse(pc, target, GetTickCount64() + 850);
+    }
+  });
+}
+
 DWORD WINAPI SamplerThread(LPVOID) {
   core::crash::sampler = GetCurrentThreadId();
   LOG_INFO("Sampler thread started");
@@ -277,6 +331,7 @@ DWORD WINAPI SamplerThread(LPVOID) {
       FeedNet(s);
       puppet::Tick(s);
     }
+    HandleTap(s);
     s.ue_ready = ue::Ready();
     s.ue_status = ue::Status();
     s.last_dump = last_dump;
@@ -290,7 +345,13 @@ DWORD WINAPI SamplerThread(LPVOID) {
 
 }  // namespace
 
+bool TapUse() { return g_tap; }
+void SetTapUse(bool enabled) { g_tap = enabled; }
+void RequestTap() { if (g_tap) g_requested = GetTickCount64(); }
+
 void StartSampler() {
+  g_tap = GetPrivateProfileIntW(L"Input", L"TapUse", 1,
+      (core::paths::SelfDir() + L"\\InfiniteTogether.ini").c_str()) != 0;
   if (HANDLE t = CreateThread(nullptr, 0, SamplerThread, nullptr, 0, nullptr)) CloseHandle(t);
 }
 

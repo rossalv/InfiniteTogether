@@ -31,6 +31,10 @@ enum class DumpKind { None = 0, Names, Objects, Classes };
 // Starts the background sampler thread: initializes UE access, then samples the local
 // player ~10x per second. Read-only, SEH-guarded memory access; it never calls game code.
 void StartSampler();
+
+bool TapUse();
+void SetTapUse(bool enabled);
+void RequestTap();
 PlayerSnapshot GetSnapshot();
 void RequestDump(DumpKind kind);
 
