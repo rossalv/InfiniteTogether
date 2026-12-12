@@ -10,15 +10,28 @@
 namespace it::net::proto {
 
 inline constexpr uint32_t kMagic = 0x4F435449;  // "ITCO"
-inline constexpr uint16_t kVersion = 2;          // bump on ANY wire change
+inline constexpr uint16_t kVersion = 3;          // bump on ANY wire change (3: Phase 5 combat)
 inline constexpr size_t kMaxStr = 96;
 
 // ENet channels.
-inline constexpr uint8_t kChanReliable = 0;  // Hello, Reject
+inline constexpr uint8_t kChanReliable = 0;  // Hello, Reject, combat events (reliable, ordered)
 inline constexpr uint8_t kChanState = 1;     // State (unreliable, sequenced)
-inline constexpr uint8_t kChannels = 2;
+inline constexpr uint8_t kChanEnemies = 2;   // EnemyStates, Fire (unreliable, sequenced)
+inline constexpr uint8_t kChannels = 3;
 
-enum class Type : uint8_t { Hello = 1, Reject = 2, State = 3 };
+enum class Type : uint8_t {
+  Hello = 1,
+  Reject = 2,
+  State = 3,
+  // Phase 5 combat (protocol 3). The host's game owns every enemy; see PLAN.md "Phase 5 design".
+  EnemySpawn = 4,   // host -> client, reliable
+  EnemyStates = 5,  // host -> client, unreliable, ~20 Hz
+  EnemyDeath = 6,   // host -> client, reliable
+  WaveState = 7,    // host -> client, reliable
+  Fire = 8,         // client -> host, unreliable (cosmetic)
+  Hit = 9,          // client -> host, reliable
+};
+inline constexpr uint8_t kLastType = 9;
 
 // Both sides send Hello on connect; each side validates the other's.
 struct Hello {
@@ -45,6 +58,74 @@ struct State {
   int32_t rot[3] = {};  // pitch, yaw, roll in UE units (65536 = 360 deg)
   float health = 0, health_max = 0;
 };
+
+// ---- Phase 5 combat ---------------------------------------------------------------------
+// A host enemy, named by a net id the host assigns per pawn (never reused within a map).
+struct EnemySpawn {
+  uint16_t id = 0;
+  std::string archetype;  // full path of the pawn's ObjectArchetype (pairs it with a client pawn)
+  uint16_t order = 0;     // n-th enemy of this archetype the host has seen on this map
+  int32_t section = -1;
+  float loc[3] = {};
+  int32_t yaw = 0;
+  float health_max = 0;
+};
+
+struct EnemyEntry {
+  uint16_t id = 0;
+  float loc[3] = {};
+  int32_t yaw = 0;
+  float health = 0, shield = 0;
+  uint8_t flags = 0;          // kEnemyAlive | ...
+  uint32_t last_hit_seq = 0;  // newest Hit from the client the host has applied to this enemy
+};
+inline constexpr uint8_t kEnemyAlive = 1;
+inline constexpr size_t kMaxEnemiesPerPacket = 32;  // 32 * 31 B + header < 1200 (MTU)
+
+struct EnemyStates {
+  uint32_t time_ms = 0;  // host clock when sampled (for interpolation, like State)
+  std::vector<EnemyEntry> enemies;  // at most kMaxEnemiesPerPacket; more = several packets
+};
+
+struct EnemyDeath {
+  uint16_t id = 0;
+  uint8_t killer = 0;  // 0 host player, 1 client player, 2 other (AI, world)
+  std::string damage_type;
+};
+
+struct WaveState {
+  std::string arena;  // e.g. "DLCA_BW"
+  int32_t wave = 0;
+  uint8_t phase = 0;  // 0 none (hub), 1 fighting, 2 cleared
+  int32_t enemies_left = 0;
+};
+
+struct Fire {
+  uint32_t time_ms = 0;
+  std::string weapon;  // weapon class or archetype name
+  uint8_t mode = 0;
+};
+
+// The client's own game damaged its copy of host enemy `id`; the host applies it.
+struct Hit {
+  uint32_t seq = 0;  // increases with every Hit the client sends
+  uint16_t id = 0;
+  float health_damage = 0, shield_damage = 0;
+  uint8_t flags = 0;  // bit 0: the client saw it kill the enemy
+};
+
+std::vector<uint8_t> Encode(const EnemySpawn& m);
+std::vector<uint8_t> Encode(const EnemyStates& m);
+std::vector<uint8_t> Encode(const EnemyDeath& m);
+std::vector<uint8_t> Encode(const WaveState& m);
+std::vector<uint8_t> Encode(const Fire& m);
+std::vector<uint8_t> Encode(const Hit& m);
+bool Decode(const uint8_t* data, size_t size, EnemySpawn& out);
+bool Decode(const uint8_t* data, size_t size, EnemyStates& out);
+bool Decode(const uint8_t* data, size_t size, EnemyDeath& out);
+bool Decode(const uint8_t* data, size_t size, WaveState& out);
+bool Decode(const uint8_t* data, size_t size, Fire& out);
+bool Decode(const uint8_t* data, size_t size, Hit& out);
 
 std::vector<uint8_t> Encode(const Hello& m);
 std::vector<uint8_t> Encode(const Reject& m);

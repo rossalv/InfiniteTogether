@@ -46,6 +46,13 @@ Status g_status;
 proto::State g_local;
 bool g_has_local = false;
 Config g_cfg;
+struct OutMsg {
+  std::vector<uint8_t> bytes;
+  bool reliable;
+};
+std::deque<OutMsg> g_out;                    // combat messages to send
+std::deque<std::vector<uint8_t>> g_in;       // combat messages received
+constexpr size_t kMaxQueued = 4096;
 
 HANDLE g_thread = nullptr;
 std::atomic<bool> g_stop{false};
@@ -105,6 +112,8 @@ void CloseHost() {
   t_peer_ok = false;
   t_hosting = false;
   std::lock_guard lock(g_mutex);
+  g_out.clear();
+  g_in.clear();
   g_status.peer.clear();
   g_status.peer_mod_version.clear();
   g_status.has_remote = false;
@@ -233,6 +242,22 @@ void OnReceive(ENetPeer* peer, const uint8_t* data, size_t size) {
       SetPhase(Phase::Error, "the other player rejected us: " + why);
       return;
     }
+    case proto::Type::EnemySpawn:
+    case proto::Type::EnemyStates:
+    case proto::Type::EnemyDeath:
+    case proto::Type::WaveState:
+    case proto::Type::Fire:
+    case proto::Type::Hit: {
+      if (!t_peer_ok) return;
+      std::lock_guard lock(g_mutex);
+      if (g_in.size() >= kMaxQueued) {
+        g_in.pop_front();
+        ++g_status.game_dropped;
+      }
+      g_in.emplace_back(data, data + size);
+      ++g_status.game_received;
+      return;
+    }
     case proto::Type::State: {
       if (!t_peer_ok) return;
       proto::State s;
@@ -259,6 +284,8 @@ void OnDisconnect(ENetPeer* peer) {
     g_status.has_remote = false;
     g_status.peer.clear();
     g_status.ping_ms = 0;
+    g_out.clear();
+    g_in.clear();
   }
   if (t_hosting) {
     // Keep listening: the other player may reconnect (an open socket is never "Error").
@@ -300,6 +327,18 @@ void ProcessCommands() {
         break;
     }
   }
+}
+
+void SendGameQueued() {
+  std::deque<OutMsg> out;
+  {
+    std::lock_guard lock(g_mutex);
+    out.swap(g_out);
+    if (!t_peer || !t_peer_ok) return;  // not connected: drop them
+    g_status.game_sent += static_cast<uint32_t>(out.size());
+  }
+  for (const OutMsg& m : out)
+    Send(m.bytes, m.reliable ? proto::kChanReliable : proto::kChanEnemies, m.reliable);
 }
 
 void SendStateIfDue() {
@@ -350,6 +389,7 @@ DWORD WINAPI NetThread(LPVOID) {
       r = enet_host_check_events(t_host, &ev);
     }
     if (r < 0) Log(2, "enet_host_service failed");
+    if (t_host) SendGameQueued();
     if (t_host) SendStateIfDue();
   }
   CloseHost();
@@ -426,6 +466,23 @@ void SetLocalState(const proto::State& s) {
   std::lock_guard lock(g_mutex);
   g_local = s;
   g_has_local = true;
+}
+
+void SendGame(std::vector<uint8_t> bytes, bool reliable) {
+  std::lock_guard lock(g_mutex);
+  if (g_out.size() >= kMaxQueued) {
+    g_out.pop_front();
+    ++g_status.game_dropped;
+  }
+  g_out.push_back({std::move(bytes), reliable});
+}
+
+std::vector<std::vector<uint8_t>> TakeGame() {
+  std::lock_guard lock(g_mutex);
+  std::vector<std::vector<uint8_t>> out(std::make_move_iterator(g_in.begin()),
+                                        std::make_move_iterator(g_in.end()));
+  g_in.clear();
+  return out;
 }
 
 Status GetStatus() {

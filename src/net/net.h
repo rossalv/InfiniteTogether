@@ -43,6 +43,14 @@ uint32_t NowMs();
 // Latest local player state; the network thread sends it at 20 Hz while connected.
 void SetLocalState(const proto::State& s);
 
+// Phase 5 combat messages (proto types EnemySpawn..Hit, already encoded). Any thread.
+// Queued for the network thread, sent only while Connected (dropped otherwise). reliable=true
+// goes on the reliable ordered channel, false on the unreliable sequenced enemy channel.
+void SendGame(std::vector<uint8_t> bytes, bool reliable);
+// Combat messages received from the peer since the last call, in arrival order (raw packets;
+// decode with proto::Decode). Capped: the oldest are dropped if nobody takes them.
+std::vector<std::vector<uint8_t>> TakeGame();
+
 struct Status {
   Phase phase = Phase::Idle;
   std::string detail;  // human-readable: what we are doing / why it failed
@@ -50,6 +58,7 @@ struct Status {
   std::string peer_mod_version;
   uint32_t ping_ms = 0;
   uint32_t sent = 0, received = 0;  // state packets
+  uint32_t game_sent = 0, game_received = 0, game_dropped = 0;  // combat messages
   bool has_remote = false;
   proto::State remote;
   uint32_t remote_age_ms = 0;  // since the last remote state arrived (refreshed at 20 Hz)

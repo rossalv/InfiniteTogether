@@ -99,6 +99,12 @@ target_compile_options(interp_test PRIVATE /W4 /permissive- /utf-8)
 add_test(NAME interp COMMAND interp_test)
 set_tests_properties(interp PROPERTIES TIMEOUT 10)
 
+add_executable(protocol_test tests/protocol_test.cpp src/net/protocol.cpp)
+target_include_directories(protocol_test PRIVATE src)
+target_compile_options(protocol_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME protocol COMMAND protocol_test)
+set_tests_properties(protocol PROPERTIES TIMEOUT 10)
+
 add_executable(fakepeer tools/fakepeer/main.cpp)
 target_compile_definitions(fakepeer PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(fakepeer PRIVATE /W4 /permissive- /utf-8 /Zi)

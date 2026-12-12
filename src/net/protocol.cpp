@@ -103,7 +103,7 @@ std::optional<Type> PeekType(const uint8_t* data, size_t size) {
   uint32_t magic;
   uint8_t type;
   if (!r.U32(magic) || magic != kMagic || !r.U8(type)) return std::nullopt;
-  if (type < 1 || type > 3) return std::nullopt;
+  if (type < 1 || type > kLastType) return std::nullopt;
   return static_cast<Type>(type);
 }
 
@@ -130,6 +130,126 @@ bool Decode(const uint8_t* data, size_t size, State& out) {
   for (int32_t& v : out.rot)
     if (!r.I32(v)) return false;
   return r.F32(out.health) && r.F32(out.health_max) && r.Done();
+}
+
+// ---- Phase 5 combat ---------------------------------------------------------------------
+
+std::vector<uint8_t> Encode(const EnemySpawn& m) {
+  Writer w(Type::EnemySpawn);
+  w.U16(m.id);
+  w.Str(m.archetype);
+  w.U16(m.order);
+  w.I32(m.section);
+  for (float f : m.loc) w.F32(f);
+  w.I32(m.yaw);
+  w.F32(m.health_max);
+  return w.Take();
+}
+
+bool Decode(const uint8_t* data, size_t size, EnemySpawn& out) {
+  Reader r(data, size);
+  if (!r.Header(Type::EnemySpawn) || !r.U16(out.id) || !r.Str(out.archetype) || !r.U16(out.order) ||
+      !r.I32(out.section))
+    return false;
+  for (float& f : out.loc)
+    if (!r.F32(f)) return false;
+  return r.I32(out.yaw) && r.F32(out.health_max) && r.Done();
+}
+
+std::vector<uint8_t> Encode(const EnemyStates& m) {
+  Writer w(Type::EnemyStates);
+  w.U32(m.time_ms);
+  const size_t n = m.enemies.size() < kMaxEnemiesPerPacket ? m.enemies.size() : kMaxEnemiesPerPacket;
+  w.U8(static_cast<uint8_t>(n));
+  for (size_t i = 0; i < n; ++i) {
+    const EnemyEntry& e = m.enemies[i];
+    w.U16(e.id);
+    for (float f : e.loc) w.F32(f);
+    w.I32(e.yaw);
+    w.F32(e.health);
+    w.F32(e.shield);
+    w.U8(e.flags);
+    w.U32(e.last_hit_seq);
+  }
+  return w.Take();
+}
+
+bool Decode(const uint8_t* data, size_t size, EnemyStates& out) {
+  Reader r(data, size);
+  uint8_t n;
+  if (!r.Header(Type::EnemyStates) || !r.U32(out.time_ms) || !r.U8(n) || n > kMaxEnemiesPerPacket)
+    return false;
+  out.enemies.resize(n);
+  for (EnemyEntry& e : out.enemies) {
+    if (!r.U16(e.id)) return false;
+    for (float& f : e.loc)
+      if (!r.F32(f)) return false;
+    if (!r.I32(e.yaw) || !r.F32(e.health) || !r.F32(e.shield) || !r.U8(e.flags) ||
+        !r.U32(e.last_hit_seq))
+      return false;
+  }
+  return r.Done();
+}
+
+std::vector<uint8_t> Encode(const EnemyDeath& m) {
+  Writer w(Type::EnemyDeath);
+  w.U16(m.id);
+  w.U8(m.killer);
+  w.Str(m.damage_type);
+  return w.Take();
+}
+
+bool Decode(const uint8_t* data, size_t size, EnemyDeath& out) {
+  Reader r(data, size);
+  return r.Header(Type::EnemyDeath) && r.U16(out.id) && r.U8(out.killer) && out.killer <= 2 &&
+         r.Str(out.damage_type) && r.Done();
+}
+
+std::vector<uint8_t> Encode(const WaveState& m) {
+  Writer w(Type::WaveState);
+  w.Str(m.arena);
+  w.I32(m.wave);
+  w.U8(m.phase);
+  w.I32(m.enemies_left);
+  return w.Take();
+}
+
+bool Decode(const uint8_t* data, size_t size, WaveState& out) {
+  Reader r(data, size);
+  return r.Header(Type::WaveState) && r.Str(out.arena) && r.I32(out.wave) && r.U8(out.phase) &&
+         out.phase <= 2 && r.I32(out.enemies_left) && r.Done();
+}
+
+std::vector<uint8_t> Encode(const Fire& m) {
+  Writer w(Type::Fire);
+  w.U32(m.time_ms);
+  w.Str(m.weapon);
+  w.U8(m.mode);
+  return w.Take();
+}
+
+bool Decode(const uint8_t* data, size_t size, Fire& out) {
+  Reader r(data, size);
+  return r.Header(Type::Fire) && r.U32(out.time_ms) && r.Str(out.weapon) && r.U8(out.mode) &&
+         r.Done();
+}
+
+std::vector<uint8_t> Encode(const Hit& m) {
+  Writer w(Type::Hit);
+  w.U32(m.seq);
+  w.U16(m.id);
+  w.F32(m.health_damage);
+  w.F32(m.shield_damage);
+  w.U8(m.flags);
+  return w.Take();
+}
+
+bool Decode(const uint8_t* data, size_t size, Hit& out) {
+  Reader r(data, size);
+  // Damage must be finite (F32 checks) and not negative: a "hit" never heals.
+  return r.Header(Type::Hit) && r.U32(out.seq) && r.U16(out.id) && r.F32(out.health_damage) &&
+         out.health_damage >= 0 && r.F32(out.shield_damage) && out.shield_damage >= 0 &&
+         r.U8(out.flags) && r.Done();
 }
 
 }  // namespace it::net::proto
