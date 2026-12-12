@@ -16,6 +16,7 @@
 //   set <target> <Property> <value>    writes one reflected field
 //   get <target> <Property>[,<Property>..]
 //   list <ClassName> [max]             live instances (IsA), with distance to the player
+//   host [port] | join <ip> [port] | disconnect   networking without the overlay (host: 127.0.0.1)
 //
 // Targets: pc | pawn | weapon | =Full.Path | #GObjectsIndex | near:<Class> | first:<Class>
 // Values: numbers, objects (target syntax), names (n:Name), vectors (v:x,y,z), rotators

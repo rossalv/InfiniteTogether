@@ -230,6 +230,8 @@ void OnReceive(ENetPeer* peer, const uint8_t* data, size_t size) {
       {
         std::lock_guard lock(g_mutex);
         g_status.peer_mod_version = h.mod_version;
+        g_status.hosting = t_hosting;
+        ++g_status.session;
       }
       SetPhase(Phase::Connected, "connected to " + AddrString(peer->address));
       return;

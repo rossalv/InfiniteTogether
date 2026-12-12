@@ -334,7 +334,7 @@ bool Resolve() {
   }
   if (!r.ok) SetLast("cannot resolve SkeletalMeshActorSpawnable / its functions (see log)");
   // From here on the game thread checks and drives the puppet once per frame.
-  if (r.ok) gt::SetFrameCallback(&Frame);
+  if (r.ok) gt::AddFrameCallback(&Frame);
   return r.ok;
 }
 
@@ -974,7 +974,7 @@ void DriveFromNet() {
   }
 }
 
-// Game thread, once per frame (gt::SetFrameCallback), not during loading screens.
+// Game thread, once per frame (gt::AddFrameCallback), not during loading screens.
 void Frame() {
   if (!current.serial) return;
   if (!Alive(current)) {

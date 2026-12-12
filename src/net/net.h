@@ -53,6 +53,8 @@ std::vector<std::vector<uint8_t>> TakeGame();
 
 struct Status {
   Phase phase = Phase::Idle;
+  bool hosting = false;  // this PC listens (the host); false = joined someone, or idle
+  uint32_t session = 0;  // +1 every time a peer passes the handshake (resend per-session state)
   std::string detail;  // human-readable: what we are doing / why it failed
   std::string peer;    // "ip:port"
   std::string peer_mod_version;

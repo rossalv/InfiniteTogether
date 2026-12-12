@@ -134,7 +134,8 @@ add_library(infinitetogether SHARED
   src/game/game_thread.cpp
   src/game/call.cpp
   src/game/puppet.cpp
-  src/game/devcmd.cpp)
+  src/game/devcmd.cpp
+  src/game/combat.cpp)
 
 set_target_properties(infinitetogether PROPERTIES OUTPUT_NAME dinput8)
 target_include_directories(infinitetogether PRIVATE src)

@@ -3,7 +3,7 @@
 namespace it::core {
 
 inline constexpr const char* kModName = "InfiniteTogether";
-inline constexpr const char* kModVersion = "0.4.1 (Phase 4)";
+inline constexpr const char* kModVersion = "0.5.0-dev (Phase 5)";
 
 // The exact BioShockInfinite.exe this build was verified against.
 // Legacy Edition, Steam build 26635214, Changelist 29795, built 2026-11-12.

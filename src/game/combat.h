@@ -1,0 +1,34 @@
+#pragma once
+#include <cstdint>
+#include <string>
+
+#include "game/player.h"
+
+// Phase 5: co-op combat, host-authoritative (PLAN.md "Phase 5 design").
+//
+// Host: every AI enemy pawn on the map (an XPawn possessed by an XAIController that is not
+// Elizabeth's) gets a net id and is announced (EnemySpawn); its position, health and shield go
+// out at 20 Hz (EnemyStates); its death goes out once (EnemyDeath). Hits the client reports
+// (Hit) are applied on the game thread: shield first, then health; a lethal hit kills the
+// enemy through the game (XPawn.XKilledBy, instigator = the host's own controller), so score,
+// loot and the wave counter stay the game's own.
+//
+// Client (step 5, later): pairs its own spawns with the host's enemies, freezes their AI and
+// drives them from EnemyStates; reports health drops as Hit.
+//
+// Enemies are found and read on the sampler thread (guarded reads only); every write or call
+// runs on the game thread and re-identifies the pawn first (pointer + GObjects index + name).
+namespace it::game::combat {
+
+void Tick(const PlayerSnapshot& s);  // sampler thread, ~20 Hz
+
+struct Status {
+  std::string role;  // "off", "host", "client"
+  int tracked = 0, alive = 0;
+  uint32_t spawns_sent = 0, deaths_sent = 0, hits_applied = 0, hits_refused = 0, kills_by_client = 0;
+  uint32_t msgs_received = 0;
+  std::string last;  // newest notable event
+};
+Status GetStatus();
+
+}  // namespace it::game::combat

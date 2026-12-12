@@ -17,6 +17,7 @@
 #include "core/safe_read.h"
 #include "game/call.h"
 #include "game/game_thread.h"
+#include "net/net.h"
 #include "ue/layout.h"
 #include "ue/mem.h"
 #include "ue/names.h"
@@ -215,7 +216,9 @@ bool ParseValue(const std::string& type, int size, const std::string& v, const P
     if (idx < 0) return false;
     out.assign(8, 0);
     std::memcpy(out.data(), &idx, 4);
-  } else if (type == "StructProperty" && size == 12 && v.size() > 2 && v[1] == ':') {
+  } else if (type == "StructProperty" && (size == 12 || size == 16) && v.size() > 2 && v[1] == ':') {
+    // Vector/Rotator, or Infinite's 16-byte floating location (vector + section index, which
+    // stays 0 = the main section).
     const auto parts = Split(v.substr(2), ',');
     if (parts.size() != 3) return false;
     for (int i = 0; i < 3; ++i) {
@@ -345,6 +348,13 @@ void Run(const std::string& line, const PlayerSnapshot& s) {
     CmdGet(w, s);
   } else if (w[0] == "list") {
     CmdList(w, s);
+  } else if (w[0] == "host") {  // tests: listen on this PC only (no firewall prompt)
+    net::Host(static_cast<uint16_t>(w.size() > 1 ? std::atoi(w[1].c_str()) : net::kDefaultPort),
+              "127.0.0.1");
+  } else if (w[0] == "join" && w.size() > 1) {
+    net::Join(w[1], static_cast<uint16_t>(w.size() > 2 ? std::atoi(w[2].c_str()) : net::kDefaultPort));
+  } else if (w[0] == "disconnect") {
+    net::Disconnect();
   } else {
     LOG_WARN("[dev] unknown command");
   }

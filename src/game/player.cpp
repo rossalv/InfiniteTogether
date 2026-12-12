@@ -7,6 +7,7 @@
 #include "ui/overlay.h"
 #include "game/puppet.h"
 #include "game/devcmd.h"
+#include "game/combat.h"
 
 #include <windows.h>
 
@@ -337,6 +338,7 @@ DWORD WINAPI SamplerThread(LPVOID) {
       Sample(s);
       FeedNet(s);
       puppet::Tick(s);
+      combat::Tick(s);
       devcmd::Tick(s);
     }
     HandleTap(s);

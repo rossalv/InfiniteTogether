@@ -48,7 +48,9 @@ std::atomic<bool> g_pending{false};  // fast check so the hot path never takes t
 std::mutex g_queue_mutex;
 std::vector<std::function<void()>> g_queue;
 std::atomic<uint32_t> g_dropped{0};
-std::atomic<void (*)()> g_frame_cb{nullptr};
+constexpr int kFrameCbs = 4;
+std::atomic<void (*)()> g_frame_cb[kFrameCbs] = {};
+std::atomic<bool> g_any_frame_cb{false};
 
 // Drain point: a per-frame script event, called natively (depth 0) once per frame on the game
 // thread. Candidates are matched by FName (subclass overrides are distinct UFunctions with the
@@ -225,11 +227,13 @@ void __fastcall ProcessEventDetour(void* self, void* /*edx*/, void* function, vo
   for (int i = 0; i < kCand; ++i)
     if (name == g_cand_name[i]) Bump(g_cand_calls[i]);
   if (name != g_drain_name.load(std::memory_order_relaxed)) return;
-  const auto frame_cb = g_frame_cb.load(std::memory_order_acquire);
+  const bool any_cb = g_any_frame_cb.load(std::memory_order_acquire);
   const bool pending = g_pending.load(std::memory_order_acquire);
-  if (!frame_cb && !pending) return;
+  if (!any_cb && !pending) return;
   ++t_depth;  // tasks that call ProcessEvent must not drain recursively
-  if (frame_cb) {
+  for (auto& slot : g_frame_cb) {
+    const auto frame_cb = slot.load(std::memory_order_acquire);
+    if (!frame_cb) continue;
     try {
       frame_cb();
     } catch (...) {
@@ -521,7 +525,20 @@ std::vector<WatchHit> TakeWatchHits() {
   return out;
 }
 
-void SetFrameCallback(void (*fn)()) { g_frame_cb.store(fn, std::memory_order_release); }
+void AddFrameCallback(void (*fn)()) {
+  static std::mutex m;
+  std::lock_guard lock(m);
+  for (auto& slot : g_frame_cb)
+    if (slot.load() == fn) return;
+  for (auto& slot : g_frame_cb) {
+    if (!slot.load()) {
+      slot.store(fn, std::memory_order_release);
+      g_any_frame_cb.store(true, std::memory_order_release);
+      return;
+    }
+  }
+  LOG_ERROR("No free game-thread frame callback slot");
+}
 
 bool IsGameThread() {
   const uint32_t g = g_game_tid.load(std::memory_order_relaxed);
