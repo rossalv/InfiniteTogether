@@ -24,6 +24,8 @@
 #              brake, the standing one brake and crouch, all in section 0; both sides get the
 #              other's "game's own" wave counter
 #   nogait     host --stop-go --no-gait: no gait is sent, the join reports none
+#   section    host --section 1 --target-client 2: spawns and gaits say section 1, and the join
+#              reports the enemies it owns in section 1 too (not 0)
 #   reject     join --hash 000...: the exe mismatch is rejected, the host keeps listening
 #
 # Environment: IT_PAIR_ARCH (i686 = the game's bitness, default; or x86_64), IT_PAIR_PORT
@@ -33,7 +35,7 @@
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
-SCENARIOS=(connect wave ownership restart death request hostrequest gait nogait reject)
+SCENARIOS=(connect wave ownership restart death request hostrequest gait nogait section reject)
 ARCH="${IT_PAIR_ARCH:-i686}"
 PORT="${IT_PAIR_PORT:-7777}"
 FP="${FAKEPEER:-$OUT/fakepeer/$ARCH/fakepeer.exe}"
@@ -292,6 +294,17 @@ sc_nogait() {
   expect_num "join sees 5 spawns" "$(wc -w <<<"$(ids "$J" '^spawn  #[0-9]+')")" -eq 5
   expect_none "$J" '^gait   ' "join: no gait arrives (all zero on the wire)"
   expect_last "$J" 'enemies 5 \(owned 0\)' "join still tracks the 5 enemies"
+}
+
+sc_section() {
+  run_pair 18 12 --enemies "$WAVE" --target-client 2 --section 1 -- || return 0
+  expect_rc 0 0
+  expect_num "join: all 5 spawns say section 1" "$(cnt "$J" '^spawn  #[0-9]+ .* section 1 max 300$')" -eq 5
+  expect "$J" '^gait   #[0-9]+ (walking|braking) \(flags 0x0[13], section 1, speed [0-9]+\)$' "join: the host's gait says section 1"
+  expect_none "$J" '^gait   #[0-9]+ .*section 0' "join: nothing arrives in section 0"
+  expect "$H" '^gait   #1 \(client-driven\) walking \(flags 0x01, section 1\)$' "host: the join reports #1 in section 1"
+  expect "$H" '^gait   #2 \(client-driven\) walking \(flags 0x01, section 1\)$' "host: the join reports #2 in section 1"
+  expect_none "$H" '^gait   #[0-9]+ \(client-driven\) .*section 0' "host: no owned enemy is reported in section 0"
 }
 
 sc_reject() {

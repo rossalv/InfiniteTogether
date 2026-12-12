@@ -19,6 +19,9 @@ looking at the screen.
    2 melee). Dev commands go into `InfiniteTogether.cmd` next to the DLL, one per line.
 4. The test peer is `build\Release\fakepeer.exe`. `WAVE` below stands for
    `--enemies "DLCA_Arc_Melee.DLCA_Melee_Pawn:2,DLCA_Arc_Pistol.DLCA_PistolBeta_Pawn:3"`.
+   Add `--section 1` to a `fakepeer host` line to make it say what a real host says in The
+   O.P.S. Zeal (its enemies ride floating section 1), and `--bind 127.0.0.1` so Windows
+   Firewall does not ask.
 
 ## Check 1. The new fields resolve (2 min)
 The game joins `fakepeer host WAVE` (`join 127.0.0.1`), `copymode 2`.

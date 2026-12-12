@@ -43,6 +43,11 @@
 //                             (flag kEnemyCrouched, its centre 60 units lower)
 //            --no-gait        either mode: send no Gait (all zero, like a peer that cannot read
 //                             it): the receiver must go by the speed alone
+//            --section <n>    host only (protocol 7): the fake enemies say they are in floating
+//                             section n (default 0 = the level itself). The O.P.S. Zeal's enemies
+//                             ride section 1, so "--section 1" is what a real host sends there.
+//                             In join mode an owned enemy is reported in the section the host
+//                             gave for it.
 //
 // Protocol 7 behaviour:
 //   every enemy entry carries a Gait: kGaitAccel, plus kGaitBraking while the fake enemy is not
@@ -82,7 +87,7 @@ void Usage() {
       "         --die-after <s> (join: die, respawn 5 s later)  --request-restart-after <s> (either)\n"
       "         --enemies <Arch:n,...> --hp <n> --kill-every <s> --target-client <n> --restart-after <s>\n"
       "         (host: run a fake wave)  --stop-go --crouch (host: walk/brake/stand, crouching)\n"
-      "         --no-gait (either: send no gait)");
+      "         --no-gait (either: send no gait)  --section <n> (host: the enemies' floating section)");
 }
 
 }  // namespace
@@ -112,6 +117,7 @@ int main(int argc, char** argv) {
   int die_after = 0;      // join: seconds after start
   int request_restart_after = 0;  // either: seconds after start (protocol 6 RestartRequest)
   bool stop_go = false, crouch = false, no_gait = false;  // protocol 7
+  int section = 0;  // --section: the floating section our fake enemies say they are in
 
   int i = 2;
   if (mode == "join") {
@@ -146,6 +152,7 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--stop-go")) stop_go = true;
     else if (!std::strcmp(argv[i], "--crouch")) crouch = true;
     else if (!std::strcmp(argv[i], "--no-gait")) no_gait = true;
+    else if (!std::strcmp(argv[i], "--section") && i + 1 < argc) section = std::clamp(std::atoi(argv[++i]), 0, 127);
     else {
       Usage();
       return 2;
@@ -178,6 +185,7 @@ int main(int argc, char** argv) {
     int32_t own_yaw = 0;
     int braking = -1;  // protocol 7: the host's gait for it (-1 not seen, 0 walking, 1 braking)
     bool crouched = false;
+    int section = -1;  // protocol 7: the floating section the host says it is in (-1 not said)
   };
   std::map<uint16_t, Seen> enemies;
   uint32_t hit_seq = 0, hits_sent = 0, deaths = 0;
@@ -265,8 +273,9 @@ int main(int argc, char** argv) {
         x.health_max = e.health_max;
         x.alive = true;
         std::memcpy(x.loc, e.loc, sizeof(x.loc));
-        std::printf("spawn  #%u %s (#%u) at (%.0f, %.0f, %.0f) max %.0f\n", e.id, e.archetype.c_str(),
-                    e.order, e.loc[0], e.loc[1], e.loc[2], e.health_max);
+        x.section = e.section;
+        std::printf("spawn  #%u %s (#%u) at (%.0f, %.0f, %.0f) section %d max %.0f\n", e.id, e.archetype.c_str(),
+                    e.order, e.loc[0], e.loc[1], e.loc[2], e.section, e.health_max);
       } else if (type == p::Type::EnemyStates) {
         p::EnemyStates b;
         if (!p::Decode(m.data(), m.size(), b)) continue;
@@ -280,6 +289,11 @@ int main(int argc, char** argv) {
           x.health = e.health;
           x.acked = e.last_hit_seq;
           std::memcpy(x.loc, e.loc, sizeof(x.loc));
+          if (e.section != x.section) {
+            if (e.section >= 0 && x.section >= 0)
+              std::printf("section #%u moved from section %d to %d\n", e.id, x.section, e.section);
+            x.section = e.section;
+          }
           // Protocol 7: the host's gait, crouch and section for it.
           const int braking = !(e.gait.flags & p::kGaitAccel) ? -1 : (e.gait.flags & p::kGaitBraking) ? 1 : 0;
           if (braking != x.braking) {
@@ -404,6 +418,7 @@ int main(int argc, char** argv) {
           e.id = f.id; e.archetype = f.archetype; e.order = f.order;
           std::memcpy(e.loc, f.loc, sizeof(e.loc));
           e.yaw = f.yaw; e.health_max = enemy_hp;
+          e.section = section;
           net::SendGame(p::Encode(e), true);
         }
       }
@@ -423,6 +438,7 @@ int main(int argc, char** argv) {
           std::memcpy(f.loc, f.idx == 0 ? wave_front : wave_c, sizeof(f.loc));
           std::memcpy(e.loc, f.loc, sizeof(e.loc));
           e.health_max = enemy_hp;
+          e.section = section;
           net::SendGame(p::Encode(e), true);
           std::printf("spawn  #%u %s #%u\n", f.id, f.archetype.c_str(), f.order);
         }
@@ -493,7 +509,7 @@ int main(int argc, char** argv) {
           if (crouched) en.flags |= p::kEnemyCrouched;
           en.last_hit_seq = f.acked;
           en.gait = fake_gait(walking);
-          en.section = 0;
+          en.section = static_cast<int8_t>(section);
           b.enemies.push_back(en);
           if (b.enemies.size() == p::kMaxEnemiesPerPacket) {  // more = several packets
             net::SendGame(p::Encode(b), false);
@@ -561,6 +577,7 @@ int main(int argc, char** argv) {
           e.id = f.id; e.archetype = f.archetype; e.order = f.order;
           std::memcpy(e.loc, f.loc, sizeof(e.loc));
           e.health_max = enemy_hp;
+          e.section = section;
           net::SendGame(p::Encode(e), true);
           std::printf("spawn  #%u %s #%u (restarted wave)\n", f.id, f.archetype.c_str(), f.order);
         }
@@ -607,7 +624,8 @@ int main(int argc, char** argv) {
         x.own_vel[0] = x.own_vel[1] = x.own_vel[2] = 0.0f;
         // Its height comes to ours at up to 300 u/s (0.9.0 kept the spawn height, so the host's
         // held pawn hung in the air when the enemy had spawned on another level of the map).
-        x.own_loc[2] += std::clamp(my_loc[2] - x.own_loc[2], -300.0f * dt, 300.0f * dt);
+        // Only with --at: without it our position is the hub circle, no height for an arena.
+        if (has_at) x.own_loc[2] += std::clamp(my_loc[2] - x.own_loc[2], -300.0f * dt, 300.0f * dt);
         if (dist > 1.0f) {
           x.own_yaw = static_cast<int32_t>(std::atan2(dy, dx) / 6.28318f * 65536.0f) & 0xFFFF;
           if (dist > 150.0f) {
@@ -624,7 +642,9 @@ int main(int argc, char** argv) {
         e.yaw = x.own_yaw;
         std::memcpy(e.vel, x.own_vel, sizeof(e.vel));
         e.gait = fake_gait(dist > 150.0f);  // protocol 7: walking until it is 150 units from us
-        e.section = 0;
+        // Its position stays in the floating section the host has it in (0.9.1 always said 0,
+        // though The O.P.S. Zeal's enemies ride section 1).
+        e.section = static_cast<int8_t>(std::clamp(x.section, -1, 127));
         o.enemies.push_back(e);
         if (o.enemies.size() == p::kMaxEnemiesPerPacket) {
           net::SendGame(p::Encode(o), false);
