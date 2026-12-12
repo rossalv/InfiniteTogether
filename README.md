@@ -144,6 +144,12 @@ Contributor conventions (hard rules, code style, test tips) are in [CLAUDE.md](C
 - **Offline and single-player only.** The mod does not touch 2K account services, telemetry, Steam online features, DRM or anti-cheat code.
 - **You need your own copy of the game.** This repository contains no game files or assets.
 
+## License
+
+[MIT](LICENSE). This covers the code in this repository only. The libraries CMake downloads
+keep their own licenses: MinHook is BSD-2-Clause, Dear ImGui and ENet are MIT. BioShock
+Infinite and its files are not covered and are not included.
+
 ## Disclaimer
 
 InfiniteTogether is an unofficial fan project. It is not affiliated with or endorsed by 2K,
