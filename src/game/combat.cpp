@@ -443,7 +443,7 @@ struct Copy {  // sampler thread
   int samples = 0;
   bool dead = false;
   bool ever_paired = false;
-  ULONGLONG dead_at = 0;
+  ULONGLONG dead_at = 0, paired_at = 0;
   Ref local;  // paired local pawn (ptr 0 = none yet)
 };
 
@@ -699,9 +699,14 @@ void Pair() {
       if (c.local.ptr || (c.dead && c.ever_paired)) continue;
       for (LocalEnemy& l : g_locals) {
         if (l.paired || l.archetype != c.archetype || (pass == 0 && l.order != c.order)) continue;
+        // Never a pawn that is already dead (killed this second, not yet pruned by ScanLocal).
+        if (!Same(l.ref) || Field<float>(l.ref.ptr, r.health) <= 0.f ||
+            !Field<uintptr_t>(l.ref.ptr, r.controller))
+          continue;
         l.paired = true;
         c.local = l.ref;
         c.ever_paired = true;
+        c.paired_at = GetTickCount64();
         SetLast("client: host enemy #%u paired with %s (%s)", id, obj::NameOf(l.ref.ptr).c_str(),
                 pass == 0 ? "same order" : "other order");
         break;
@@ -814,8 +819,11 @@ void ClientTick(const PlayerSnapshot& s) {
   // one that never had a copy waits up to 2 minutes for our game to spawn it.
   for (auto it = g_copies.begin(); it != g_copies.end();) {
     const Copy& c = it->second;
+    // Paired: 3 s after the later of death and pairing (a copy claimed late must keep its
+    // pawn reserved until the game thread has killed it). Never paired: up to 2 minutes.
+    const ULONGLONG since = c.ever_paired ? std::max(c.dead_at, c.paired_at) : c.dead_at;
     const ULONGLONG keep = c.ever_paired ? 3000 : 120000;
-    if (c.dead && now - c.dead_at > keep) it = g_copies.erase(it);
+    if (c.dead && now - since > keep) it = g_copies.erase(it);
     else ++it;
   }
   std::vector<Ref> frozen;
