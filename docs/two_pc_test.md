@@ -22,8 +22,8 @@ loud, both do it, then go on. Write down anything marked **Note:**.
 9. Swap: C walks and runs, H watches. **Note:** same.
 
 ## C. Co-op wave, Phase 5 (8 min)
-10. Both: if you have not done it yet, take the free vigor at the stand ("Pick up Possession").
-    Otherwise the first painting has no prompt.
+10. Both: if the first painting shows no prompt yet, pick up the shield upgrade on the desk
+    and the free vigor at the stand ("Pick up Possession") in the hub.
 11. Both: at the red Zeppelin painting (next to the CLOSED gate) press **F**: "Go to the OPS Zeal".
     Both arenas load. Click away the tutorial boxes with Enter.
 12. Both: press **Enter** on "Prepare for battle" at about the same moment (count down 3-2-1).
