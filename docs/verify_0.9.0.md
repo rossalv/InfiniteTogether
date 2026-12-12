@@ -6,16 +6,17 @@ run found (a short height pop at a crouch change, a missing log line). 0.9.2 fix
 that only showed once the test peer said `--section 1` (step 4 below): use 0.9.2 for any rerun
 and for the two-PC test.
 
-0.9.0 (protocol 7) was written and tested in the cloud only: unit tests and two test peers
-talking to each other. Nothing in it has run in the game yet. These five checks are what is
-left before the two-PC run (docs/two_pc_test.md). Most of each check is read from the log, so
+0.9.0 (protocol 7) was written and tested in the cloud first: unit tests and two test peers
+talking to each other. These five checks are its first run in the game, on one PC, before
+the two-PC run (docs/two_pc_test.md). Most of each check is read from the log, so
 Claude can run them through the dev command file; the lines marked **Eyes** need a person
 looking at the screen.
 
 ## Setup
 1. Build with MSVC (`cmake --build build --config Release`), run
    `ctest --test-dir build -C Release` (6 tests), install the DLL (scripts/install.ps1). The
-   overlay title must say **0.9.0**.
+   overlay title must say the version under test (**0.9.2** for a rerun; the run recorded here
+   was 0.9.0).
 2. `InfiniteTogether.ini` next to the DLL: `[Dev] Commands=1`.
 3. Start the game, Clash in the Clouds, enter The O.P.S. Zeal (wave 1 = 3 pistol soldiers and
    2 melee). Dev commands go into `InfiniteTogether.cmd` next to the DLL, one per line.
@@ -100,4 +101,5 @@ Needs a second arena unlocked ($250). Enter it, start wave 1, dev command `resta
 
 ## What to write down
 For each check: pass / fail, the `NO-<part>` list from check 1, the real wave-counter numbers,
-and one sentence on how the walking copies look. Then pack 0.9.0 for the two-PC run.
+and one sentence on how the walking copies look. The package for the two-PC run is
+`InfiniteTogether-0.9.2.zip` (scripts/package.ps1).

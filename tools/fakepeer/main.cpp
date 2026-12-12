@@ -51,10 +51,10 @@
 //
 // Protocol 7 behaviour:
 //   every enemy entry carries a Gait: kGaitAccel, plus kGaitBraking while the fake enemy is not
-//   walking (no movement-model part: fakepeer has no pedal or move type), and section 0. Both
-//   modes send a WaveState with a fake "game's own" wave counter (wave 1 of 15) and print the
-//   peer's; join mode prints "gait" lines when a host enemy starts or stops braking, host mode
-//   when a client-driven one does.
+//   walking (no movement-model part: fakepeer has no pedal or move type), and the floating
+//   section given with --section (default 0). Both modes send a WaveState with a fake "game's
+//   own" wave counter (wave 1 of 15) and print the peer's; join mode prints "gait" lines when a
+//   host enemy starts or stops braking, host mode when a client-driven one does.
 // Protocol 5 behaviour:
 //   host mode (--enemies) sends each enemy's velocity in EnemyStates and a WaveState (wave 1,
 //   phase 1 while any enemy lives, 2 once all are dead) when the wave starts, on every change and
