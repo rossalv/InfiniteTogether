@@ -29,4 +29,9 @@ bool FindRestartRoom(Step& out);
 // GAME THREAD ONLY: re-validates `s` and calls ForceActivateInput(s.input) on it.
 bool Fire(const Step& s);
 
+// Sampler thread (guarded reads): is the game paused (pc.WorldInfo.Pauser set)? Kismet does not
+// run while it is: a fired step waits until the game unpauses (seen 2026-12-12: "Prepare for
+// battle" pauses the game, and a restart fired then ran the moment the box was closed).
+bool GamePaused(uintptr_t pc);
+
 }  // namespace it::game::kismet

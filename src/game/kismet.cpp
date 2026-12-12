@@ -160,6 +160,25 @@ bool LinkTarget(uintptr_t dialog, const char* link, int link_index, Step& out) {
 
 }  // namespace
 
+bool GamePaused(uintptr_t pc) {
+  static Prop world_info, pauser;  // Actor.WorldInfo, WorldInfo.Pauser (resolved once)
+  static int state = 0;
+  if (!state) {
+    const uintptr_t actor = obj::FindByPath("Engine.Actor", "Class");
+    const uintptr_t wi_cls = obj::FindByPath("Engine.WorldInfo", "Class");
+    state = actor && wi_cls && rf::FindProp(actor, "WorldInfo", world_info) &&
+                    world_info.type == "ObjectProperty" && rf::FindProp(wi_cls, "Pauser", pauser) &&
+                    pauser.type == "ObjectProperty"
+                ? 1
+                : -1;
+    if (state < 0) LOG_WARN("[kismet] Actor.WorldInfo / WorldInfo.Pauser not found: pauses are not detected");
+  }
+  if (state < 0 || !pc || !obj::IsValid(pc)) return false;
+  const uintptr_t wi = ue::RPtr(pc + world_info.offset);
+  if (!wi || !obj::IsValid(wi)) return false;
+  return ue::RPtr(wi + pauser.offset) != 0;
+}
+
 bool FindRestartRoom(Step& out) {
   out = Step{};
   if (!obj::Ready() || !rf::Ready() || !Resolve()) return false;

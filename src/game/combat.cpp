@@ -1975,7 +1975,11 @@ void RunRestarts(const PlayerSnapshot& s, bool connected) {
     SetNotice("could not restart here: no arena \"Restart room\" step in this map");
     return;
   }
-  if (found)
+  if (found && kismet::GamePaused(pc)) {
+    LOG_INFO("[combat] restarting the arena here (%s): the arena's \"Restart room\" step, which waits "
+             "until the game unpauses (a game box is open)", g_pending_restart_why.c_str());
+    SetNotice("restart queued: it runs when the game's box on screen is closed");
+  } else if (found)
     LOG_INFO("[combat] restarting the arena here (%s): the arena's \"Restart room\" step",
              g_pending_restart_why.c_str());
   else

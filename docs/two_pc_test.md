@@ -68,6 +68,8 @@ and a restart from the death screen being noticed.
   battle" (3-2-1). **Note:** did both PCs restart? After the restart, does the Client's
   Combat line show the Host's enemies alive and paired again?
   Then once more with the **Client** pressing the button. **Note:** same questions.
+  (While a game box such as "Prepare for battle" is open the game is paused, and a restart
+  waits until that box is closed: the yellow line says "restart queued".)
 - **A restart from the game's own death screen.** The Host lets the enemies win. On "You have
   died" the Host picks **Restart room from wave 1**. The Client's yellow line should say
   "the host restarted the arena: press "Restart the arena on both PCs" (F8) to restart here
