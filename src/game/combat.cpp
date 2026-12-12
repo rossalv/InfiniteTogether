@@ -1016,6 +1016,7 @@ std::vector<Ref> g_frozen;   // every local enemy (paired or not): freeze + no f
 bool g_client_on = false;    // client role active (fire block, frame callback)
 uintptr_t g_drive_pc = 0;    // the client's own controller (kill instigator)
 bool g_drive_hits_ok = false;  // our player is alive: a copy's death here may be reported
+bool g_drive_paused = false;   // the game is paused (a game box is open): no AI runs
 
 // Game thread only.
 struct GtCopy {
@@ -1305,7 +1306,7 @@ void ClientFrame() {
   std::vector<Drive> drive;
   std::vector<Ref> frozen;
   uintptr_t pc = 0;
-  bool hits_ok = false;
+  bool hits_ok = false, paused = false;
   {
     std::lock_guard lock(g_drive_mu);
     // Once, on the first frame after the client role ended (this callback stays installed; a
@@ -1331,11 +1332,19 @@ void ClientFrame() {
     frozen = g_frozen;
     pc = g_drive_pc;
     hits_ok = g_drive_hits_ok;
+    paused = g_drive_paused;
   }
   core::crash::last = "combat.client_frame";
   const ULONGLONG now = GetTickCount64();
   const bool refreeze = now >= g_next_freeze;
   if (refreeze) {
+    // The CopyMode 2 grace counts game time only: while the game is paused (a game box such as
+    // "Prepare for battle") no AI runs, so a pawn seen then has not drawn its weapon yet (seen
+    // 2026-12-12: suspended 23 s before the game ever unpaused).
+    static ULONGLONG last_refreeze = 0;
+    if (paused && last_refreeze)
+      for (auto& kv : g_first_seen) kv.second.t += now - last_refreeze;
+    last_refreeze = now;
     g_next_freeze = now + 500;
     g_no_fire.clear();
     // Copies of host enemies the host gave to us (Phase 6) are NOT frozen: a frozen pawn's AI
@@ -1802,6 +1811,7 @@ void ClientTick(const PlayerSnapshot& s, bool has_pawn) {
     g_client_on = true;
     g_drive_pc = s.pc;
     g_drive_hits_ok = has_pawn && s.has_health && s.health > 0.f;
+    g_drive_paused = kismet::GamePaused(s.pc);
   }
   std::lock_guard lock(g_mu);
   g_status.tracked = static_cast<int>(g_locals.size());
@@ -1975,11 +1985,15 @@ void RunRestarts(const PlayerSnapshot& s, bool connected) {
     SetNotice("could not restart here: no arena \"Restart room\" step in this map");
     return;
   }
+  // Not while the game is paused (a game box is open): Kismet would only run the step when the
+  // box closes, and one fired at "Prepare for battle" ended that wave at once (seen
+  // 2026-12-12: "Wave Complete" with 5 enemies left, then back to the armory).
   if (found && kismet::GamePaused(pc)) {
-    LOG_INFO("[combat] restarting the arena here (%s): the arena's \"Restart room\" step, which waits "
-             "until the game unpauses (a game box is open)", g_pending_restart_why.c_str());
-    SetNotice("restart queued: it runs when the game's box on screen is closed");
-  } else if (found)
+    LOG_WARN("[combat] restart (%s) not run: the game is paused (a game box is open)", g_pending_restart_why.c_str());
+    SetNotice("not restarted: a game box is open here. Close it, then press \"Restart the arena on both PCs\"");
+    return;
+  }
+  if (found)
     LOG_INFO("[combat] restarting the arena here (%s): the arena's \"Restart room\" step",
              g_pending_restart_why.c_str());
   else
