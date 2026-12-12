@@ -1114,7 +1114,8 @@ bool ResolveSuspend(uintptr_t pawn) {
   const bool found = BoolMask(r.ai_ctrl, "bIsSuspended", f.suspended, f.suspended_mask) ||
                      BoolMask(obj::ClassOf(ctrl), "bIsSuspended", f.suspended, f.suspended_mask);
   if (found) f.suspended_cls = obj::OuterOf(f.suspended.ptr);
-  if (found && actor && CtrlOk(ctrl)) {
+  // Not CtrlOk(): it reads g_sf, which is only filled in at the end of this function.
+  if (found && actor && f.suspended_cls && rf::IsA(obj::ClassOf(ctrl), f.suspended_cls)) {
     const bool core = rf::FindProp(actor, "Physics", f.physics) && f.physics.type == "ByteProperty" &&
                       rf::FindProp(actor, "Acceleration", f.accel) && f.accel.elem_size == 12;
     if (core) f.state = 1;
