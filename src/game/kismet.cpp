@@ -58,7 +58,12 @@ struct Fields {
   int dialog_name = -1;      // FName index of "XSeqAct_DisplayModalDialog"
   uintptr_t dialog_cls = 0;  // that class, once seen
   StructArray outputs;       // SequenceOp.OutputLinks (SeqOpOutputLink)
-  Prop desc;                 // SeqOpOutputLink.LinkDesc (string)
+  // The link's name: SeqOpOutputLink.XLinkName (FName) on this build, where the stock UE3
+  // LinkDesc string is stripped (read from the running game 2026-12-12: SeqOpOutputLink is
+  // 32 bytes: Links +0x0, XLinkName +0xC, bools +0x14, LinkedOp +0x18, ActivateDelay +0x1C).
+  // LinkDesc (FString) is the fallback for builds that keep it.
+  Prop link_name;
+  bool name_is_fname = true;
   StructArray links;         // SeqOpOutputLink.Links (SeqOpOutputInputLink)
   Prop linked_op, input_idx; // SeqOpOutputInputLink.LinkedOp / InputLinkIdx
 } g_f;
@@ -72,15 +77,17 @@ bool Resolve() {
   if (!g_f.seq_op) missing = "Engine.SequenceOp";
   else if (g_f.dialog_name < 0) missing = "the name XSeqAct_DisplayModalDialog";
   else if (!ResolveArray(g_f.seq_op, "OutputLinks", g_f.outputs)) missing = "SequenceOp.OutputLinks";
-  else if (!rf::FindProp(g_f.outputs.elem, "LinkDesc", g_f.desc) || g_f.desc.type != "StrProperty")
-    missing = "SeqOpOutputLink.LinkDesc";
+  else if (!(rf::FindProp(g_f.outputs.elem, "XLinkName", g_f.link_name) && g_f.link_name.type == "NameProperty") &&
+           !(rf::FindProp(g_f.outputs.elem, "LinkDesc", g_f.link_name) && g_f.link_name.type == "StrProperty"))
+    missing = "SeqOpOutputLink.XLinkName (or LinkDesc)";
   else if (!ResolveArray(g_f.outputs.elem, "Links", g_f.links)) missing = "SeqOpOutputLink.Links";
   else if (!rf::FindProp(g_f.links.elem, "LinkedOp", g_f.linked_op) || g_f.linked_op.type != "ObjectProperty")
     missing = "SeqOpOutputInputLink.LinkedOp";
   else if (!rf::FindProp(g_f.links.elem, "InputLinkIdx", g_f.input_idx) || g_f.input_idx.type != "IntProperty")
     missing = "SeqOpOutputInputLink.InputLinkIdx";
   // Every field must lie inside its element.
-  else if (g_f.desc.offset < 0 || g_f.desc.offset + 12 > g_f.outputs.elem_size ||
+  else if (g_f.link_name.offset < 0 ||
+           g_f.link_name.offset + (g_f.link_name.type == "NameProperty" ? 8 : 12) > g_f.outputs.elem_size ||
            g_f.links.array.offset < 0 || g_f.links.array.offset + 12 > g_f.outputs.elem_size ||
            g_f.linked_op.offset < 0 || g_f.linked_op.offset + 4 > g_f.links.elem_size ||
            g_f.input_idx.offset < 0 || g_f.input_idx.offset + 4 > g_f.links.elem_size)
@@ -89,10 +96,11 @@ bool Resolve() {
     LOG_WARN("[kismet] restart step: %s not found: the restart button cannot use the arena's restart", missing);
     return false;
   }
-  LOG_INFO("[kismet] OutputLinks +0x%X (elem %d: LinkDesc +0x%X, Links +0x%X (elem %d: LinkedOp +0x%X, "
+  g_f.name_is_fname = g_f.link_name.type == "NameProperty";
+  LOG_INFO("[kismet] OutputLinks +0x%X (elem %d: %s +0x%X, Links +0x%X (elem %d: LinkedOp +0x%X, "
            "InputLinkIdx +0x%X))",
-           g_f.outputs.array.offset, g_f.outputs.elem_size, g_f.desc.offset, g_f.links.array.offset,
-           g_f.links.elem_size, g_f.linked_op.offset, g_f.input_idx.offset);
+           g_f.outputs.array.offset, g_f.outputs.elem_size, g_f.link_name.name.c_str(), g_f.link_name.offset,
+           g_f.links.array.offset, g_f.links.elem_size, g_f.linked_op.offset, g_f.input_idx.offset);
   g_f.state = 1;
   return true;
 }
@@ -120,13 +128,19 @@ std::string ReadString(uintptr_t at) {  // an FString, ASCII only, at most 63 ch
   return out;
 }
 
-// The op that `dialog`'s output named `link` leads to (its first target).
-bool LinkTarget(uintptr_t dialog, const char* link, Step& out) {
+// The op that `dialog`'s output named `link` leads to (its first target). `link_index` is the
+// FName index of `link` (used when the link name is an FName).
+bool LinkTarget(uintptr_t dialog, const char* link, int link_index, Step& out) {
   ue::TArrayRaw outs{};
   if (!core::SafeRead(dialog + g_f.outputs.array.offset, outs) || !outs.data || outs.num > 32) return false;
   for (uint32_t i = 0; i < outs.num; ++i) {
     const uintptr_t e = outs.data + i * static_cast<uintptr_t>(g_f.outputs.elem_size);
-    if (ReadString(e + g_f.desc.offset) != link) continue;
+    if (g_f.name_is_fname) {
+      int32_t fname[2] = {-1, -1};  // {Index, Number}
+      if (!core::SafeRead(e + g_f.link_name.offset, fname) || fname[0] != link_index || fname[1] != 0) continue;
+    } else if (ReadString(e + g_f.link_name.offset) != link) {
+      continue;
+    }
     ue::TArrayRaw targets{};
     if (!core::SafeRead(e + g_f.links.array.offset, targets) || !targets.data || targets.num < 1 || targets.num > 32)
       return false;
@@ -152,6 +166,9 @@ bool FindRestartRoom(Step& out) {
   const std::vector<uintptr_t> all = obj::Snapshot();
   const uintptr_t cls = DialogClass(all);
   if (!cls) return false;  // its package is not loaded: not in an arena
+  static int restart_name = -1;  // FName index of "RestartRoom" (exists once an arena was loaded)
+  if (g_f.name_is_fname && restart_name < 0) restart_name = ue::names::IndexOf("RestartRoom");
+  if (g_f.name_is_fname && restart_name < 0) return false;
   for (const uintptr_t o : all) {
     if (!o || obj::ClassOf(o) != cls || !obj::IsValid(o)) continue;
     // Only ops placed in a loaded level ("<level>.TheWorld.PersistentLevel...."), not the
@@ -159,7 +176,7 @@ bool FindRestartRoom(Step& out) {
     const std::string path = obj::PathOf(o);
     if (path.find(".TheWorld.") == std::string::npos) continue;
     Step s;
-    if (!LinkTarget(o, "RestartRoom", s)) continue;
+    if (!LinkTarget(o, "RestartRoom", restart_name, s)) continue;
     if (!out.found) {
       out = s;
       LOG_INFO("[kismet] restart step: %s -> %s input %d", path.c_str(), s.path.c_str(), s.input);
