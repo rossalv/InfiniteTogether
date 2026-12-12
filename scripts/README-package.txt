@@ -1,8 +1,11 @@
 InfiniteTogether {VERSION} - 2-player co-op mod for BioShock Infinite (Steam, Legacy Edition)
 =========================================================================================
-Work in progress: it connects the two games and, in the Clash in the Clouds hub, shows the
-other player as a walking, running character (a stand-in body: no shooting, damage or
-items are shared yet). Elsewhere it only shows their position in the overlay.
+Work in progress: it connects the two games and, in Clash in the Clouds, shows the other
+player as a walking, running character (a stand-in body). In the first arena (The O.P.S.
+Zeal) the two players fight the host's wave together: the host's game runs the enemies, the
+joiner sees frozen copies that follow them, and the joiner's hits and kills count on the host.
+Not shared yet: the joiner cannot be hurt, and vigors, money, loot and Elizabeth are separate.
+TWO-PC-TEST.md in this folder is the step-by-step test script.
 
 INSTALL (each PC)
   1. Close the game.
@@ -53,5 +56,7 @@ TROUBLESHOOTING: joiner gets "host unreachable, closed or timed out"
        rights). It allows UDP 7777 for the game and disables Windows' own "block" rules for
        it. "Firewall.cmd -Remove" undoes exactly that.
   "different game exe": one PC has an older/newer game build. Let Steam update both.
+  Arena: both players enter the same arena and start each wave at about the same time
+  (the joiner's game spawns its own copies, which the mod then lines up with the host's).
   "protocol version": the two PCs run different mod versions. Install the same zip on both.
   Logs: <game>\Binaries\Win32\InfiniteTogether.log on each PC.

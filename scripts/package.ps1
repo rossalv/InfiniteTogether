@@ -26,6 +26,7 @@ Copy-Item (Join-Path $rel 'dinput8.dll'), (Join-Path $rel 'dinput8.pdb') $stage
 foreach ($f in 'common.ps1', 'install.ps1', 'uninstall.ps1', 'firewall.ps1', 'Install.cmd', 'Uninstall.cmd', 'Firewall.cmd') {
   Copy-Item (Join-Path $PSScriptRoot $f) $stage
 }
+Copy-Item (Join-Path $root 'docs\two_pc_test.md') (Join-Path $stage 'TWO-PC-TEST.md')
 (Get-Content (Join-Path $PSScriptRoot 'README-package.txt') -Raw).Replace('{VERSION}', $ver) |
   Set-Content (Join-Path $stage 'README.txt') -Encoding utf8
 

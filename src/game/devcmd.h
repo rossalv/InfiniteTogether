@@ -17,6 +17,7 @@
 //   get <target> <Property>[,<Property>..]
 //   list <ClassName> [max]             live instances (IsA), with distance to the player
 //   host [port] | join <ip> [port] | disconnect   networking without the overlay (host: 127.0.0.1)
+//   console <command...>              PlayerController.ConsoleCommand (e.g. "open <map>")
 //   god [off]                          refill the player's health and shield every frame
 //   ai off [tick|freeze|both] | ai on  AI enemies' brains off (re-applied every second) / on
 //

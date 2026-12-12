@@ -78,11 +78,14 @@ const Function* Describe(const char* path) {
   int end = 0;
   ue::reflection::ForEachProp(fn, false, [&](const ue::reflection::Prop& p) {
     if (p.offset < 0 || p.offset > 0x4000 || p.elem_size <= 0 || p.elem_size > 0x1000) {
-      f.pod_only = false;  // nonsense layout: refuse to call this one
+      f.pod_only = f.pod_or_str = false;  // nonsense layout: refuse to call this one
       return false;
     }
     f.params.push_back({p.name, p.type, p.offset, p.elem_size});
-    if (!IsPod(p.type)) f.pod_only = false;
+    if (!IsPod(p.type)) {
+      f.pod_only = false;
+      if (p.type != "StrProperty") f.pod_or_str = false;
+    }
     end = std::max(end, p.offset + p.elem_size);
     return f.params.size() < 64;
   });
@@ -106,13 +109,14 @@ const Function* Describe(const char* path) {
   return &g_cache.emplace(path, std::move(f)).first->second;
 }
 
-bool Invoke(uintptr_t target, Params& p) {
+namespace {
+bool InvokeImpl(uintptr_t target, Params& p, bool allow_strings) {
   const Function& f = p.Func();
   if (!gt::IsGameThread()) {
     LOG_ERROR("Call: %s invoked off the game thread (refused)", f.path.c_str());
     return false;
   }
-  if (!f.pod_only) {
+  if (!f.pod_only && !(allow_strings && f.pod_or_str)) {
     LOG_ERROR("Call: %s has non-POD params (refused)", f.path.c_str());
     return false;
   }
@@ -127,5 +131,9 @@ bool Invoke(uintptr_t target, Params& p) {
   }
   return gt::CallProcessEvent(target, f.ptr, p.Data());
 }
+}  // namespace
+
+bool Invoke(uintptr_t target, Params& p) { return InvokeImpl(target, p, false); }
+bool InvokeWithStrings(uintptr_t target, Params& p) { return InvokeImpl(target, p, true); }
 
 }  // namespace it::game::call

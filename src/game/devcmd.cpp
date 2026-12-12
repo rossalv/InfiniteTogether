@@ -425,6 +425,32 @@ void TickAi(const PlayerSnapshot& s) {
   ApplyAi(s, g_ai_mode);
 }
 
+// console <command...>: PlayerController.ConsoleCommand on the game thread, e.g.
+// "open DLCA_Master_P" to travel without the menus. The FString points at our own buffer for
+// the duration of the call (an input parameter: the engine copies it).
+void CmdConsole(const std::string& line, const PlayerSnapshot& s) {
+  const size_t at = line.find("console") + 7;
+  std::string text = line.substr(at);
+  while (!text.empty() && text.front() == ' ') text.erase(text.begin());
+  if (text.empty()) return LOG_WARN("[dev] usage: console <command>");
+  static const call::Function* fn = call::Describe("Engine.PlayerController.ConsoleCommand");
+  if (!fn || fn->native_index != 0) return LOG_WARN("[dev] console: PlayerController.ConsoleCommand not callable");
+  const uintptr_t pc = s.pc;
+  gt::Post([=] {
+    if (!obj::IsValid(pc)) return LOG_WARN("[dev] console: no player controller");
+    std::wstring w(text.begin(), text.end());
+    struct FString {
+      const wchar_t* data;
+      int32_t num, max;
+    } str{w.c_str(), static_cast<int32_t>(w.size() + 1), static_cast<int32_t>(w.size() + 1)};
+    call::Params pr(*fn);
+    if (!pr.Set("Command", str)) return LOG_WARN("[dev] console: no Command parameter");
+    pr.Set("bWriteToLog", static_cast<uint32_t>(1));
+    const bool ok = call::InvokeWithStrings(pc, pr);
+    LOG_INFO("[dev] console '%s' -> %s", text.c_str(), ok ? "called" : "REFUSED");
+  });
+}
+
 void Run(const std::string& line, const PlayerSnapshot& s) {
   const auto w = Words(line);
   if (w.empty() || w[0][0] == '#') return;
@@ -461,6 +487,8 @@ void Run(const std::string& line, const PlayerSnapshot& s) {
     net::Join(w[1], static_cast<uint16_t>(w.size() > 2 ? std::atoi(w[2].c_str()) : net::kDefaultPort));
   } else if (w[0] == "disconnect") {
     net::Disconnect();
+  } else if (w[0] == "console") {
+    CmdConsole(line, s);
   } else if (w[0] == "god") {
     CmdGod(w, s);
   } else if (w[0] == "ai" && w.size() > 1) {

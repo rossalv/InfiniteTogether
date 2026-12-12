@@ -25,6 +25,7 @@ struct Function {
   std::vector<Param> params;
   int buffer_size = 0;  // covers every child property, plus slack
   bool pod_only = true;
+  bool pod_or_str = true;  // every non-POD parameter is a StrProperty (see InvokeWithStrings)
   // UFunction::iNative: >0 = a numbered native (stock UE3 "native(N)"). Those read their
   // parameters from the script bytecode stream, not from the ProcessEvent buffer, so calling
   // them this way passes garbage: Invoke refuses them. -1 = header layout not verified.
@@ -74,5 +75,11 @@ class Params {
 // Calls `f` on `obj` via the original (unhooked) ProcessEvent. GAME THREAD ONLY. Validates
 // obj and the UFunction first; returns false (and logs) instead of calling on anything stale.
 bool Invoke(uintptr_t obj, Params& p);
+
+// Like Invoke, but also allows StrProperty parameters (and nothing else non-POD). For
+// developer tools only (devcmd "console"). Input strings must point at caller memory that
+// outlives the call (the engine copies them); an FString the engine writes back (e.g. a
+// ReturnValue) is engine-allocated and deliberately leaked: never free it with our allocator.
+bool InvokeWithStrings(uintptr_t obj, Params& p);
 
 }  // namespace it::game::call
