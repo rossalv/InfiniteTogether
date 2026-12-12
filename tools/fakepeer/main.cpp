@@ -21,8 +21,22 @@
 //                             walk circles 900 units ahead. Client hits are applied and acked;
 //                             lethal ones kill. --hp <n> sets their health (default 300)
 //            --kill-every <s> host only: the host kills one alive enemy every s seconds
-//            --target-client <n> host only: the first n enemies target the client (may shoot it)
+//            --target-client <n> host only: the first n enemies are given to the client
+//                             (kEnemyTargetsClient; protocol 5: the client OWNS them). While the
+//                             client streams OwnedStates for one, its position comes from the
+//                             client instead of the circle (printed as "owner" switches)
+//            --restart-after <s> host only: s seconds after the wave starts, send PlayerEvent
+//                             WaveRestart and announce a fresh wave (all enemies, new net ids)
+//            --die-after <s>  join only: after s seconds send PlayerEvent Died, Respawned 5 s later
 //            --at <x,y,z>     stand still at this point (e.g. next to the host's enemies)
+//
+// Protocol 5 behaviour:
+//   host mode (--enemies) sends each enemy's velocity in EnemyStates and a WaveState (wave 1,
+//   phase 1 while any enemy lives, 2 once all are dead) when the wave starts, on every change and
+//   on a rejoin.
+//   join mode owns every enemy the host flags kEnemyTargetsClient: it walks each one toward its
+//   own position at 150 u/s (stopping 150 units short) and sends OwnedStates at 20 Hz.
+//   Both modes print received WaveStates and PlayerEvents.
 #include <windows.h>
 
 #include <cmath>
@@ -45,7 +59,9 @@ void Usage() {
       "       fakepeer join <ip> [port]\n"
       "options: --hash <sha256>  --seconds <n>  --still  --tour  --bind <ip> (host)\n"
       "         --shoot <dmg> --every <ms> (join: hit the host's enemies)\n"
-      "         --enemies <Arch:n,...> --hp <n> --kill-every <s> --target-client <n> (host: run a fake wave)");
+      "         --die-after <s> (join: die, respawn 5 s later)\n"
+      "         --enemies <Arch:n,...> --hp <n> --kill-every <s> --target-client <n> --restart-after <s>\n"
+      "         (host: run a fake wave)");
 }
 
 }  // namespace
@@ -71,6 +87,8 @@ int main(int argc, char** argv) {
   float enemy_hp = 300;
   int kill_every = 0;
   int target_client = 0;
+  int restart_after = 0;  // host: seconds after the wave starts
+  int die_after = 0;      // join: seconds after start
 
   int i = 2;
   if (mode == "join") {
@@ -98,6 +116,8 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--hp") && i + 1 < argc) enemy_hp = static_cast<float>(std::atof(argv[++i]));
     else if (!std::strcmp(argv[i], "--kill-every") && i + 1 < argc) kill_every = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--target-client") && i + 1 < argc) target_client = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--restart-after") && i + 1 < argc) restart_after = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--die-after") && i + 1 < argc) die_after = std::atoi(argv[++i]);
     else {
       Usage();
       return 2;
@@ -124,25 +144,49 @@ int main(int argc, char** argv) {
     float health = 0, health_max = 0, loc[3] = {};
     bool alive = true;
     uint32_t acked = 0;
+    // Protocol 5: the host gave this enemy to us (kEnemyTargetsClient); we move it.
+    bool owned = false;
+    float own_loc[3] = {}, own_vel[3] = {};
+    int32_t own_yaw = 0;
   };
   std::map<uint16_t, Seen> enemies;
   uint32_t hit_seq = 0, hits_sent = 0, deaths = 0;
   ULONGLONG next_hit = start + 3000;
+  ULONGLONG next_owned = 0, last_owned_tick = 0;
+  float my_loc[3] = {};  // the State we sent last (owned enemies walk toward it)
+  int32_t last_wave = 0;  // from the host's WaveState
+  // --die-after: 0 alive, 1 dead (Respawned due at respawn_at), 2 respawned.
+  int death_phase = 0;
+  ULONGLONG respawn_at = 0;
   // --enemies: our own fake wave (host mode).
   struct Fake {
     uint16_t id = 0;
+    size_t idx = 0;  // position in the wave: #0 stands still, the first --target-client are the client's
     std::string archetype;
     uint16_t order = 0;
-    float health = 0, loc[3] = {};
+    float health = 0, loc[3] = {}, vel[3] = {};
     int32_t yaw = 0;
     uint32_t acked = 0;
     bool alive = true;
+    // Ownership flip (protocol 5): the client's last OwnedStates entry for this enemy.
+    bool client_driven = false;
+    ULONGLONG owned_at = 0;  // when it arrived (0 = never)
+    float owned_loc[3] = {}, owned_vel[3] = {};
+    int32_t owned_yaw = 0;
   };
   std::vector<Fake> wave;
   bool wave_started = false;
   float wave_c[3] = {}, wave_front[3] = {}, wave_face = 0;
   uint32_t wave_session = 0;
-  ULONGLONG next_states = 0, next_kill = 0;
+  ULONGLONG next_states = 0, next_kill = 0, restart_at = 0;
+  bool restarted = false;
+  const int32_t kWaveNumber = 1;
+  // The WaveState we sent last (resend on change or on a new session).
+  bool wave_state_sent = false;
+  uint8_t sent_phase = 0;
+  int32_t sent_left = -1;
+  uint32_t sent_session = 0;
+  uint32_t owned_ignored = 0;
   if (!enemy_spec.empty()) {
     std::map<std::string, uint16_t> order;
     size_t pos = 0;
@@ -156,6 +200,7 @@ int main(int argc, char** argv) {
       for (int k = 0; k < n; ++k) {
         Fake f;
         f.id = static_cast<uint16_t>(wave.size() + 1);
+        f.idx = wave.size();
         f.archetype = arch;
         f.order = order[arch]++;
         f.health = enemy_hp;
@@ -191,11 +236,28 @@ int main(int argc, char** argv) {
           x.health = e.health;
           x.acked = e.last_hit_seq;
           std::memcpy(x.loc, e.loc, sizeof(x.loc));
+          // Ownership flip: the host gives us this enemy; we run it from where the host had it.
+          const bool ours = (e.flags & p::kEnemyAlive) && (e.flags & p::kEnemyTargetsClient) && x.alive;
+          if (ours && !x.owned) {
+            x.owned = true;
+            std::memcpy(x.own_loc, e.loc, sizeof(x.own_loc));
+            std::memset(x.own_vel, 0, sizeof(x.own_vel));
+            x.own_yaw = e.yaw;
+            std::printf("owner  #%u is ours now (client-driven) at (%.0f, %.0f, %.0f) vel (%.0f, %.0f, %.0f)\n",
+                        e.id, e.loc[0], e.loc[1], e.loc[2], e.vel[0], e.vel[1], e.vel[2]);
+          } else if (!ours && x.owned) {
+            x.owned = false;
+            std::printf("owner  #%u back to the host\n", e.id);
+          }
         }
       } else if (type == p::Type::EnemyDeath) {
         p::EnemyDeath d;
         if (!p::Decode(m.data(), m.size(), d)) continue;
         enemies[d.id].alive = false;
+        if (enemies[d.id].owned) {
+          enemies[d.id].owned = false;
+          std::printf("owner  #%u released (dead)\n", d.id);
+        }
         ++deaths;
         std::printf("death  #%u killer %s\n", d.id, d.killer == 1 ? "client (us)" : d.killer == 0 ? "host" : "other");
       } else if (type == p::Type::Hit && !wave.empty()) {
@@ -223,8 +285,38 @@ int main(int argc, char** argv) {
         }
       } else if (type == p::Type::WaveState) {
         p::WaveState w;
-        if (p::Decode(m.data(), m.size(), w))
+        if (p::Decode(m.data(), m.size(), w)) {
+          last_wave = w.wave;
           std::printf("wave   %s %d phase %u left %d\n", w.arena.c_str(), w.wave, w.phase, w.enemies_left);
+        }
+      } else if (type == p::Type::PlayerEvent) {
+        p::PlayerEvent ev;
+        if (!p::Decode(m.data(), m.size(), ev)) continue;
+        const char* kind = ev.kind == p::PlayerEventKind::Died        ? "Died"
+                           : ev.kind == p::PlayerEventKind::Respawned ? "Respawned"
+                                                                      : "WaveRestart";
+        std::printf("event  peer %s (wave %d, map %s)\n", kind, ev.wave, ev.map.c_str());
+        if (ev.kind == p::PlayerEventKind::WaveRestart) {  // the host starts over: drop our copies
+          enemies.clear();
+          std::printf("event  enemy table cleared for the restarted wave\n");
+        }
+      } else if (type == p::Type::OwnedStates && !wave.empty()) {
+        p::OwnedStates o;
+        if (!p::Decode(m.data(), m.size(), o)) continue;
+        for (const auto& e : o.enemies) {
+          Fake* f = nullptr;
+          for (Fake& c : wave)
+            if (c.id == e.id) f = &c;
+          // Only enemies we gave to the client and that still live may be client-driven.
+          if (!f || !f->alive || f->idx >= static_cast<size_t>(target_client)) {
+            ++owned_ignored;
+            continue;
+          }
+          f->owned_at = now;
+          std::memcpy(f->owned_loc, e.loc, sizeof(f->owned_loc));
+          std::memcpy(f->owned_vel, e.vel, sizeof(f->owned_vel));
+          f->owned_yaw = e.yaw;
+        }
       }
     }
     if (!wave.empty()) {
@@ -244,6 +336,7 @@ int main(int argc, char** argv) {
       }
       if (connected && !wave_started && st.has_remote && st.remote.has_pawn) {
         wave_started = true;
+        if (restart_after > 0) restart_at = now + static_cast<ULONGLONG>(restart_after) * 1000;
         wave_session = st.session;
         wave_face = static_cast<float>(st.remote.rot[1] & 0xFFFF) / 65536.0f * 6.28318f;
         for (int k = 0; k < 3; ++k) wave_front[k] = wave_c[k] = st.remote.loc[k];
@@ -254,7 +347,7 @@ int main(int argc, char** argv) {
         for (Fake& f : wave) {
           p::EnemySpawn e;
           e.id = f.id; e.archetype = f.archetype; e.order = f.order;
-          std::memcpy(f.loc, f.id == 1 ? wave_front : wave_c, sizeof(f.loc));
+          std::memcpy(f.loc, f.idx == 0 ? wave_front : wave_c, sizeof(f.loc));
           std::memcpy(e.loc, f.loc, sizeof(e.loc));
           e.health_max = enemy_hp;
           net::SendGame(p::Encode(e), true);
@@ -269,32 +362,56 @@ int main(int argc, char** argv) {
         const float tt = static_cast<float>(now - start) / 1000.0f;
         for (Fake& f : wave) {
           if (!f.alive) continue;
-          if (f.id == 1) {  // stands still, facing the player
+          const bool to_client = f.idx < static_cast<size_t>(target_client);
+          // Client-driven while the client's OwnedStates for it are fresh (< 1 s old).
+          const bool driven = to_client && f.owned_at != 0 && now - f.owned_at < 1000;
+          if (driven != f.client_driven) {
+            f.client_driven = driven;
+            if (driven)
+              std::printf("owner  #%u client-driven at (%.0f, %.0f, %.0f)\n", f.id, f.owned_loc[0],
+                          f.owned_loc[1], f.owned_loc[2]);
+            else
+              std::printf("owner  #%u back to host-driven (no OwnedStates for 1 s)\n", f.id);
+          }
+          if (driven) {  // the ownership flip: the client's copy decides where it is
+            std::memcpy(f.loc, f.owned_loc, sizeof(f.loc));
+            std::memcpy(f.vel, f.owned_vel, sizeof(f.vel));
+            f.yaw = f.owned_yaw;
+          } else if (f.idx == 0) {  // stands still, facing the player
             std::memcpy(f.loc, wave_front, sizeof(f.loc));
+            std::memset(f.vel, 0, sizeof(f.vel));
             f.yaw = static_cast<int32_t>((wave_face + 3.14159f) / 6.28318f * 65536.0f) & 0xFFFF;
-          } else {  // circles of 250 units at ~150 u/s, spread around
-            const float a = tt * 0.6f + static_cast<float>(f.id) * 1.3f;
+          } else {  // circles of 250 units at 150 u/s (250 * 0.6 rad/s), spread around
+            const float a = tt * 0.6f + static_cast<float>(f.idx + 1) * 1.3f;
             f.loc[0] = wave_c[0] + 250.0f * std::cos(a);
             f.loc[1] = wave_c[1] + 250.0f * std::sin(a);
             f.loc[2] = wave_c[2];
+            f.vel[0] = -150.0f * std::sin(a);  // d/dt of the position above
+            f.vel[1] = 150.0f * std::cos(a);
+            f.vel[2] = 0.0f;
             f.yaw = static_cast<int32_t>((a + 1.5708f) / 6.28318f * 65536.0f) & 0xFFFF;
           }
           p::EnemyEntry en;
           en.id = f.id;
           std::memcpy(en.loc, f.loc, sizeof(en.loc));
           en.yaw = f.yaw;
+          std::memcpy(en.vel, f.vel, sizeof(en.vel));
           en.health = f.health;
           en.flags = p::kEnemyAlive;
-          if (f.id <= target_client) en.flags |= p::kEnemyTargetsClient;
+          if (to_client) en.flags |= p::kEnemyTargetsClient;
           en.last_hit_seq = f.acked;
           b.enemies.push_back(en);
+          if (b.enemies.size() == p::kMaxEnemiesPerPacket) {  // more = several packets
+            net::SendGame(p::Encode(b), false);
+            b.enemies.clear();
+          }
         }
         if (!b.enemies.empty()) net::SendGame(p::Encode(b), false);
       }
       if (wave_started && kill_every > 0 && now >= next_kill) {
         next_kill = now + static_cast<ULONGLONG>(kill_every) * 1000;
         for (Fake& f : wave) {
-          if (!f.alive || f.id == 1) continue;  // #1 is the shooting target
+          if (!f.alive || f.idx == 0) continue;  // the first is the shooting target
           f.alive = false;
           p::EnemyDeath d;
           d.id = f.id;
@@ -303,6 +420,103 @@ int main(int argc, char** argv) {
           std::printf("death  #%u killed by the host\n", f.id);
           break;
         }
+      }
+      if (wave_started && connected && restart_at != 0 && !restarted && now >= restart_at) {
+        // --restart-after: tell the client, then the same wave again with fresh net ids (ids are
+        // never reused within a map).
+        restarted = true;
+        p::PlayerEvent ev;
+        ev.kind = p::PlayerEventKind::WaveRestart;
+        ev.wave = kWaveNumber;
+        ev.map = "DLCA_Master_P";
+        net::SendGame(p::Encode(ev), true);
+        std::printf("event  sent WaveRestart (wave %d)\n", kWaveNumber);
+        const uint16_t id_base = static_cast<uint16_t>(wave.size());
+        for (Fake& f : wave) {
+          f.id = static_cast<uint16_t>(f.id + id_base);
+          f.health = enemy_hp;
+          f.alive = true;
+          f.acked = 0;
+          f.client_driven = false;
+          f.owned_at = 0;
+          std::memcpy(f.loc, f.idx == 0 ? wave_front : wave_c, sizeof(f.loc));
+          p::EnemySpawn e;
+          e.id = f.id; e.archetype = f.archetype; e.order = f.order;
+          std::memcpy(e.loc, f.loc, sizeof(e.loc));
+          e.health_max = enemy_hp;
+          net::SendGame(p::Encode(e), true);
+          std::printf("spawn  #%u %s #%u (restarted wave)\n", f.id, f.archetype.c_str(), f.order);
+        }
+        wave_state_sent = false;  // announce the fresh wave below
+      }
+      if (wave_started && connected) {  // WaveState on start, on change and on a rejoin
+        int32_t left = 0;
+        for (const Fake& f : wave) left += f.alive ? 1 : 0;
+        const uint8_t phase = left > 0 ? 1 : 2;
+        if (!wave_state_sent || phase != sent_phase || left != sent_left || st.session != sent_session) {
+          wave_state_sent = true;
+          sent_phase = phase;
+          sent_left = left;
+          sent_session = st.session;
+          p::WaveState ws;
+          ws.arena = "DLCA_BW";
+          ws.wave = kWaveNumber;
+          ws.phase = phase;
+          ws.enemies_left = left;
+          net::SendGame(p::Encode(ws), true);
+          std::printf("wave   sent wave %d phase %u left %d\n", ws.wave, ws.phase, ws.enemies_left);
+        }
+      }
+    }
+    if (!enemies.empty() && now >= next_owned) {
+      // Join mode, protocol 5: we own the enemies the host flags kEnemyTargetsClient. Walk each
+      // toward our own position at 150 u/s (stop 150 units short) and report them at 20 Hz.
+      namespace p = net::proto;
+      next_owned = now + 50;
+      const float dt = last_owned_tick ? static_cast<float>(now - last_owned_tick) / 1000.0f : 0.0f;
+      last_owned_tick = now;
+      p::OwnedStates o;
+      o.time_ms = net::NowMs();
+      for (auto& [id, x] : enemies) {
+        if (!x.owned || !x.alive) continue;
+        const float dx = my_loc[0] - x.own_loc[0], dy = my_loc[1] - x.own_loc[1];
+        const float dist = std::sqrt(dx * dx + dy * dy);
+        x.own_vel[0] = x.own_vel[1] = x.own_vel[2] = 0.0f;
+        if (dist > 1.0f) {
+          x.own_yaw = static_cast<int32_t>(std::atan2(dy, dx) / 6.28318f * 65536.0f) & 0xFFFF;
+          if (dist > 150.0f) {
+            const float step = std::min(150.0f * dt, dist - 150.0f);
+            x.own_loc[0] += dx / dist * step;
+            x.own_loc[1] += dy / dist * step;
+            x.own_vel[0] = dx / dist * 150.0f;
+            x.own_vel[1] = dy / dist * 150.0f;
+          }
+        }
+        p::OwnedEntry e;
+        e.id = id;
+        std::memcpy(e.loc, x.own_loc, sizeof(e.loc));
+        e.yaw = x.own_yaw;
+        std::memcpy(e.vel, x.own_vel, sizeof(e.vel));
+        o.enemies.push_back(e);
+        if (o.enemies.size() == p::kMaxEnemiesPerPacket) {
+          net::SendGame(p::Encode(o), false);
+          o.enemies.clear();
+        }
+      }
+      if (!o.enemies.empty()) net::SendGame(p::Encode(o), false);
+    }
+    if (mode == "join" && die_after > 0 && net::GetStatus().phase == net::Phase::Connected) {
+      namespace p = net::proto;
+      if (death_phase == 0 && now - start >= static_cast<ULONGLONG>(die_after) * 1000) {
+        death_phase = 1;
+        respawn_at = now + 5000;
+        net::SendGame(p::Encode(p::PlayerEvent{p::PlayerEventKind::Died, last_wave, "DLCA_Master_P"}), true);
+        std::printf("event  sent Died (wave %d); Respawned in 5 s\n", last_wave);
+      } else if (death_phase == 1 && now >= respawn_at) {
+        death_phase = 2;
+        net::SendGame(p::Encode(p::PlayerEvent{p::PlayerEventKind::Respawned, last_wave, "DLCA_Master_P"}),
+                      true);
+        std::printf("event  sent Respawned (wave %d)\n", last_wave);
       }
     }
     if (shoot > 0 && now >= next_hit) {
@@ -369,6 +583,8 @@ int main(int argc, char** argv) {
       s.rot[1] = static_cast<int32_t>(yaw_deg / 360.0f * 65536.0f) & 0xFFFF;
     }
     s.health = s.health_max = 1600.0f;
+    if (death_phase == 1) s.health = 0.0f;  // --die-after: dead until Respawned
+    std::memcpy(my_loc, s.loc, sizeof(my_loc));
     net::SetLocalState(s);
 
     if (now >= next_print) {
@@ -382,8 +598,17 @@ int main(int argc, char** argv) {
                     st.remote.map.c_str(), st.remote.loc[0], st.remote.loc[1], st.remote.loc[2],
                     (st.remote.rot[1] & 0xFFFF) * 360.0 / 65536.0, st.remote.health,
                     st.remote.health_max, st.remote_age_ms);
-      if (shoot > 0 || !enemies.empty())
-        std::printf(" | enemies %zu, deaths %u, hits sent %u", enemies.size(), deaths, hits_sent);
+      if (shoot > 0 || !enemies.empty()) {
+        size_t owned = 0;
+        for (const auto& [id, x] : enemies) owned += x.owned ? 1 : 0;
+        std::printf(" | enemies %zu (owned %zu), deaths %u, hits sent %u", enemies.size(), owned, deaths,
+                    hits_sent);
+      }
+      if (!wave.empty()) {
+        size_t driven = 0;
+        for (const Fake& f : wave) driven += f.client_driven ? 1 : 0;
+        std::printf(" | client-driven %zu, ignored owned %u", driven, owned_ignored);
+      }
       std::printf("\n");
       std::fflush(stdout);
       if (st.phase == net::Phase::Error && mode == "join") exit_code = 3;

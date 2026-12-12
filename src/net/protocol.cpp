@@ -67,6 +67,21 @@ class Reader {
   size_t n_, p_ = 0;
 };
 
+// Packet header: u32 magic + u8 type. Batched packets add u32 time_ms + u8 count.
+constexpr size_t kHeaderBytes = 4 + 1;
+constexpr size_t kBatchHeaderBytes = kHeaderBytes + 4 + 1;
+// EnemyEntry: u16 id, 3 x f32 loc, i32 yaw, 3 x f32 vel, f32 health, f32 shield, u8 flags,
+// u32 last_hit_seq.
+constexpr size_t kEnemyEntryBytes = 2 + 3 * 4 + 4 + 3 * 4 + 4 + 4 + 1 + 4;
+// OwnedEntry: u16 id, 3 x f32 loc, i32 yaw, 3 x f32 vel.
+constexpr size_t kOwnedEntryBytes = 2 + 3 * 4 + 4 + 3 * 4;
+// A full batch must fit in one ENet packet without fragmenting (MTU ~1200 B of payload).
+static_assert(kBatchHeaderBytes + kMaxEnemiesPerPacket * kEnemyEntryBytes < 1200,
+              "full EnemyStates packet exceeds 1200 bytes");
+static_assert(kBatchHeaderBytes + kMaxEnemiesPerPacket * kOwnedEntryBytes < 1200,
+              "full OwnedStates packet exceeds 1200 bytes");
+static_assert(kMaxEnemiesPerPacket <= 255, "count is a u8 on the wire");
+
 }  // namespace
 
 std::vector<uint8_t> Encode(const Hello& m) {
@@ -166,6 +181,7 @@ std::vector<uint8_t> Encode(const EnemyStates& m) {
     w.U16(e.id);
     for (float f : e.loc) w.F32(f);
     w.I32(e.yaw);
+    for (float f : e.vel) w.F32(f);
     w.F32(e.health);
     w.F32(e.shield);
     w.U8(e.flags);
@@ -184,7 +200,10 @@ bool Decode(const uint8_t* data, size_t size, EnemyStates& out) {
     if (!r.U16(e.id)) return false;
     for (float& f : e.loc)
       if (!r.F32(f)) return false;
-    if (!r.I32(e.yaw) || !r.F32(e.health) || !r.F32(e.shield) || !r.U8(e.flags) ||
+    if (!r.I32(e.yaw)) return false;
+    for (float& f : e.vel)
+      if (!r.F32(f)) return false;
+    if (!r.F32(e.health) || !r.F32(e.shield) || !r.U8(e.flags) ||
         !r.U32(e.last_hit_seq))
       return false;
   }
@@ -250,6 +269,57 @@ bool Decode(const uint8_t* data, size_t size, Hit& out) {
   return r.Header(Type::Hit) && r.U32(out.seq) && r.U16(out.id) && r.F32(out.health_damage) &&
          out.health_damage >= 0 && r.F32(out.shield_damage) && out.shield_damage >= 0 &&
          r.U8(out.flags) && r.Done();
+}
+
+// ---- Phase 6 (protocol 5) -----------------------------------------------------------------
+
+std::vector<uint8_t> Encode(const OwnedStates& m) {
+  Writer w(Type::OwnedStates);
+  w.U32(m.time_ms);
+  const size_t n = m.enemies.size() < kMaxEnemiesPerPacket ? m.enemies.size() : kMaxEnemiesPerPacket;
+  w.U8(static_cast<uint8_t>(n));
+  for (size_t i = 0; i < n; ++i) {
+    const OwnedEntry& e = m.enemies[i];
+    w.U16(e.id);
+    for (float f : e.loc) w.F32(f);
+    w.I32(e.yaw);
+    for (float f : e.vel) w.F32(f);
+  }
+  return w.Take();
+}
+
+bool Decode(const uint8_t* data, size_t size, OwnedStates& out) {
+  Reader r(data, size);
+  uint8_t n;
+  if (!r.Header(Type::OwnedStates) || !r.U32(out.time_ms) || !r.U8(n) || n > kMaxEnemiesPerPacket)
+    return false;
+  out.enemies.resize(n);
+  for (OwnedEntry& e : out.enemies) {
+    if (!r.U16(e.id)) return false;
+    for (float& f : e.loc)
+      if (!r.F32(f)) return false;
+    if (!r.I32(e.yaw)) return false;
+    for (float& f : e.vel)
+      if (!r.F32(f)) return false;
+  }
+  return r.Done();
+}
+
+std::vector<uint8_t> Encode(const PlayerEvent& m) {
+  Writer w(Type::PlayerEvent);
+  w.U8(static_cast<uint8_t>(m.kind));
+  w.I32(m.wave);
+  w.Str(m.map);
+  return w.Take();
+}
+
+bool Decode(const uint8_t* data, size_t size, PlayerEvent& out) {
+  Reader r(data, size);
+  uint8_t kind;
+  if (!r.Header(Type::PlayerEvent) || !r.U8(kind) || kind < 1 || kind > kLastPlayerEventKind)
+    return false;
+  out.kind = static_cast<PlayerEventKind>(kind);
+  return r.I32(out.wave) && r.Str(out.map) && r.Done();
 }
 
 }  // namespace it::net::proto

@@ -99,6 +99,12 @@ target_compile_options(interp_test PRIVATE /W4 /permissive- /utf-8)
 add_test(NAME interp COMMAND interp_test)
 set_tests_properties(interp PROPERTIES TIMEOUT 10)
 
+add_executable(assign_test tests/assign_test.cpp)
+target_include_directories(assign_test PRIVATE src)
+target_compile_options(assign_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME assign COMMAND assign_test)
+set_tests_properties(assign PROPERTIES TIMEOUT 10)
+
 add_executable(protocol_test tests/protocol_test.cpp src/net/protocol.cpp)
 target_include_directories(protocol_test PRIVATE src)
 target_compile_options(protocol_test PRIVATE /W4 /permissive- /utf-8)

@@ -55,19 +55,36 @@ int main() {
       EnemyEntry e;
       e.id = i;
       e.loc[0] = i * 10.0f;
+      e.yaw = -100 * i;
+      e.vel[0] = 150.0f;
+      e.vel[1] = -2.5f * i;
       e.health = 540.0f - static_cast<float>(i);
       e.flags = i % 2 ? (kEnemyAlive | kEnemyTargetsClient) : kEnemyAlive;
       e.last_hit_seq = 1000u + i;
       a.enemies.push_back(e);
     }
     const auto b = Encode(a);
-    CHECK(b.size() <= 1200);
+    CHECK(b.size() < 1200);
+    CHECK(b.size() == 10 + kMaxEnemiesPerPacket * 43);  // header + 24 full entries
     EnemyStates c;
     CHECK(Decode(b.data(), b.size(), c));
     CHECK(c.time_ms == 123456 && c.enemies.size() == kMaxEnemiesPerPacket);
-    CHECK(c.enemies[31].id == 31 && c.enemies[31].health == 509 && c.enemies[31].last_hit_seq == 1031);
-    CHECK(c.enemies[31].flags == 3 && c.enemies[30].flags == 1);
+    CHECK(c.enemies[23].id == 23 && c.enemies[23].health == 517 && c.enemies[23].last_hit_seq == 1023);
+    CHECK(c.enemies[23].yaw == -2300 && c.enemies[23].vel[0] == 150 && c.enemies[23].vel[1] == -57.5f &&
+          c.enemies[23].vel[2] == 0);
+    CHECK(c.enemies[23].flags == 3 && c.enemies[22].flags == 1);
     CHECK(Truncations<EnemyStates>(b));
+    // Count over the limit is rejected (hand-patch the u8 count, then append a 25th entry).
+    std::vector<uint8_t> over = b;
+    over[9] = static_cast<uint8_t>(kMaxEnemiesPerPacket + 1);
+    over.insert(over.end(), b.end() - 43, b.end());
+    CHECK(!Decode(over.data(), over.size(), c));
+    // Non-finite velocity is rejected.
+    EnemyStates nf;
+    nf.enemies.push_back(EnemyEntry{});
+    nf.enemies[0].vel[2] = std::numeric_limits<float>::infinity();
+    const auto bnf = Encode(nf);
+    CHECK(!Decode(bnf.data(), bnf.size(), c));
     EnemyStates empty;
     const auto b0 = Encode(empty);
     CHECK(Decode(b0.data(), b0.size(), c) && c.enemies.empty());
@@ -121,8 +138,69 @@ int main() {
     CHECK(!PeekType(junk, sizeof(junk)));
   }
   {
+    OwnedStates a;
+    a.time_ms = 98765;
+    for (uint16_t i = 0; i < 30; ++i) {  // more than fit: the encoder caps
+      OwnedEntry e;
+      e.id = static_cast<uint16_t>(100 + i);
+      e.loc[0] = -6475.0f + i;
+      e.loc[1] = 884.5f;
+      e.loc[2] = 11815;
+      e.yaw = 16384 + i;
+      e.vel[0] = -150.0f;
+      e.vel[2] = 0.25f * i;
+      a.enemies.push_back(e);
+    }
+    const auto b = Encode(a);
+    CHECK(b.size() < 1200);
+    CHECK(b.size() == 10 + kMaxEnemiesPerPacket * 30);
+    OwnedStates c;
+    CHECK(PeekType(b.data(), b.size()) == Type::OwnedStates);
+    CHECK(Decode(b.data(), b.size(), c));
+    CHECK(c.time_ms == 98765 && c.enemies.size() == kMaxEnemiesPerPacket);
+    CHECK(c.enemies[23].id == 123 && c.enemies[23].loc[0] == -6452 && c.enemies[23].loc[1] == 884.5f);
+    CHECK(c.enemies[23].yaw == 16407 && c.enemies[23].vel[0] == -150 && c.enemies[23].vel[2] == 5.75f);
+    CHECK(Truncations<OwnedStates>(b));
+    std::vector<uint8_t> over = b;
+    over[9] = static_cast<uint8_t>(kMaxEnemiesPerPacket + 1);
+    over.insert(over.end(), b.end() - 30, b.end());
+    CHECK(!Decode(over.data(), over.size(), c));
+    OwnedStates empty;
+    const auto b0 = Encode(empty);
+    CHECK(Decode(b0.data(), b0.size(), c) && c.enemies.empty());
+    OwnedStates nf;
+    nf.enemies.push_back(OwnedEntry{});
+    nf.enemies[0].loc[1] = std::nanf("");
+    const auto bnf = Encode(nf);
+    CHECK(!Decode(bnf.data(), bnf.size(), c));
+    // An EnemyStates packet is not an OwnedStates.
+    EnemyStates es;
+    const auto bes = Encode(es);
+    CHECK(!Decode(bes.data(), bes.size(), c));
+  }
+  {
+    PlayerEvent a{PlayerEventKind::WaveRestart, 3, "DLCA_Master_P"};
+    const auto b = Encode(a);
+    PlayerEvent c;
+    CHECK(PeekType(b.data(), b.size()) == Type::PlayerEvent);
+    CHECK(Decode(b.data(), b.size(), c) && c.kind == PlayerEventKind::WaveRestart && c.wave == 3 &&
+          c.map == "DLCA_Master_P");
+    CHECK(Truncations<PlayerEvent>(b));
+    PlayerEvent d{PlayerEventKind::Died, 0, ""};
+    const auto bd = Encode(d);
+    CHECK(Decode(bd.data(), bd.size(), c) && c.kind == PlayerEventKind::Died && c.wave == 0 && c.map.empty());
+    // Bad kinds: 0 and one past the last.
+    std::vector<uint8_t> bad = b;
+    bad[5] = 0;
+    CHECK(!Decode(bad.data(), bad.size(), c));
+    bad[5] = static_cast<uint8_t>(kLastPlayerEventKind + 1);
+    CHECK(!Decode(bad.data(), bad.size(), c));
+    bad[5] = 2;  // Respawned is valid
+    CHECK(Decode(bad.data(), bad.size(), c) && c.kind == PlayerEventKind::Respawned);
+  }
+  {
     Hello h;
-    CHECK(h.version == 4);
+    CHECK(h.version == 5);
   }
   if (g_fail) {
     std::printf("%d check(s) failed\n", g_fail);

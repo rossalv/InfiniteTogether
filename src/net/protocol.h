@@ -10,7 +10,8 @@
 namespace it::net::proto {
 
 inline constexpr uint32_t kMagic = 0x4F435449;  // "ITCO"
-inline constexpr uint16_t kVersion = 4;          // bump on ANY wire change (3: Phase 5 combat, 4: enemy targets)
+inline constexpr uint16_t kVersion = 5;          // bump on ANY wire change (3: Phase 5 combat, 4: enemy targets,
+                                                 // 5: client-owned enemies, velocities, player events)
 inline constexpr size_t kMaxStr = 96;
 
 // ENet channels.
@@ -30,8 +31,11 @@ enum class Type : uint8_t {
   WaveState = 7,    // host -> client, reliable
   Fire = 8,         // client -> host, unreliable (cosmetic)
   Hit = 9,          // client -> host, reliable
+  // Phase 6 (protocol 5).
+  OwnedStates = 10,  // client -> host, unreliable, ~20 Hz: enemies the client owns (runs their AI)
+  PlayerEvent = 11,  // both ways, reliable: death, respawn, wave restart
 };
-inline constexpr uint8_t kLastType = 9;
+inline constexpr uint8_t kLastType = 11;
 
 // Both sides send Hello on connect; each side validates the other's.
 struct Hello {
@@ -75,16 +79,19 @@ struct EnemyEntry {
   uint16_t id = 0;
   float loc[3] = {};
   int32_t yaw = 0;
+  float vel[3] = {};  // Actor.Velocity (protocol 5): lets a frozen copy play its move animation
   float health = 0, shield = 0;
   uint8_t flags = 0;          // kEnemyAlive | ...
   uint32_t last_hit_seq = 0;  // newest Hit from the client the host has applied to this enemy
 };
 inline constexpr uint8_t kEnemyAlive = 1;
-// The host has given this enemy to the client player (Phase 6): on the host its weapon may not
-// fire (the host's AI still aims at the host), on the client its local copy may fire at the
-// client. Chosen by the host: the nearer player, with hysteresis.
+// The host has given this enemy to the client player (Phase 6). Protocol 5 ("ownership flip"):
+// the client OWNS it: the client's copy runs its own AI (fights the client) and the client
+// sends its position back (OwnedStates); the host freezes its own pawn, blocks its weapon and
+// moves it to the client's reported position. Health and death stay the host's. Chosen by the
+// host (game/assign.h).
 inline constexpr uint8_t kEnemyTargetsClient = 2;
-inline constexpr size_t kMaxEnemiesPerPacket = 32;  // 32 * 31 B + header < 1200 (MTU)
+inline constexpr size_t kMaxEnemiesPerPacket = 24;  // 24 * 43 B + header < 1200 (MTU)
 
 struct EnemyStates {
   uint32_t time_ms = 0;  // host clock when sampled (for interpolation, like State)
@@ -117,6 +124,36 @@ struct Hit {
   float health_damage = 0, shield_damage = 0;
   uint8_t flags = 0;  // bit 0: the client saw it kill the enemy
 };
+
+// ---- Phase 6 (protocol 5) -----------------------------------------------------------------
+// The client's copies of the enemies it owns (kEnemyTargetsClient), as its own game moves them.
+struct OwnedEntry {
+  uint16_t id = 0;  // the host's net id
+  float loc[3] = {};
+  int32_t yaw = 0;
+  float vel[3] = {};
+};
+struct OwnedStates {
+  uint32_t time_ms = 0;  // client clock when sampled
+  std::vector<OwnedEntry> enemies;  // at most kMaxEnemiesPerPacket
+};
+
+enum class PlayerEventKind : uint8_t {
+  Died = 1,         // the sender's player died
+  Respawned = 2,    // the sender's player is alive again
+  WaveRestart = 3,  // host only: the host restarted the wave/checkpoint; the client should too
+};
+inline constexpr uint8_t kLastPlayerEventKind = 3;
+struct PlayerEvent {
+  PlayerEventKind kind = PlayerEventKind::Died;
+  int32_t wave = 0;   // the sender's current wave (0 = unknown / hub)
+  std::string map;    // the sender's map, e.g. "DLCA_Master_P"
+};
+
+std::vector<uint8_t> Encode(const OwnedStates& m);
+std::vector<uint8_t> Encode(const PlayerEvent& m);
+bool Decode(const uint8_t* data, size_t size, OwnedStates& out);
+bool Decode(const uint8_t* data, size_t size, PlayerEvent& out);
 
 std::vector<uint8_t> Encode(const EnemySpawn& m);
 std::vector<uint8_t> Encode(const EnemyStates& m);
