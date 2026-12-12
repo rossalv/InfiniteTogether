@@ -1,6 +1,9 @@
 #include "ue/reflection.h"
 
+#include <bit>
+
 #include "core/log.h"
+#include "core/safe_read.h"
 #include "ue/layout.h"
 #include "ue/mem.h"
 #include "ue/objects.h"
@@ -179,6 +182,40 @@ bool FindProp(uintptr_t cls, const char* name, Prop& out) {
     return false;
   });
   return found;
+}
+
+namespace {
+bool ClassNamed(uintptr_t o, const char* name) {
+  return o && objects::IsValid(o) && objects::NameOf(objects::ClassOf(o)) == name;
+}
+}  // namespace
+
+bool FindBool(uintptr_t cls, const char* name, Prop& out, uint32_t& mask) {
+  return FindProp(cls, name, out) && out.type == "BoolProperty" && out.elem_size == 4 && out.offset >= 0 &&
+         objects::IsValid(out.ptr) && core::SafeRead(out.ptr + kPropDetailOffset, mask) &&
+         std::has_single_bit(mask);
+}
+
+uintptr_t StructOf(const Prop& p) {
+  uintptr_t st = 0;
+  if (p.type != "StructProperty" || !objects::IsValid(p.ptr) || !core::SafeRead(p.ptr + kPropDetailOffset, st) ||
+      !ClassNamed(st, "ScriptStruct"))
+    return 0;
+  return st;
+}
+
+bool FindStructArray(uintptr_t owner, const char* name, StructArray& out) {
+  if (!FindProp(owner, name, out.array) || out.array.type != "ArrayProperty" || out.array.elem_size != 12)
+    return false;
+  uintptr_t inner = 0, elem = 0;
+  int32_t size = 0;
+  if (!core::SafeRead(out.array.ptr + kPropDetailOffset, inner) || !ClassNamed(inner, "StructProperty")) return false;
+  if (!core::SafeRead(inner + kPropDetailOffset, elem) || !ClassNamed(elem, "ScriptStruct")) return false;
+  if (L().prop_elem_size < 0 || !core::SafeRead(inner + L().prop_elem_size, size) || size < 8 || size > 512)
+    return false;
+  out.elem = elem;
+  out.elem_size = size;
+  return true;
 }
 
 }  // namespace it::ue::reflection

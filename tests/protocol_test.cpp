@@ -61,11 +61,17 @@ int main() {
       e.health = 540.0f - static_cast<float>(i);
       e.flags = i % 2 ? (kEnemyAlive | kEnemyTargetsClient) : kEnemyAlive;
       e.last_hit_seq = 1000u + i;
+      e.gait.flags = static_cast<uint8_t>(i % 2 ? (kGaitAccel | kGaitBraking) : (kGaitAccel | kGaitModel | kGaitManage));
+      e.gait.pedal = static_cast<uint8_t>(0x20 | (i % 3));
+      e.gait.move = static_cast<uint8_t>(i % 5);
+      e.gait.intent = static_cast<uint8_t>(i % 4);
+      e.section = static_cast<int8_t>(i % 2 ? -1 : i);
       a.enemies.push_back(e);
     }
     const auto b = Encode(a);
     CHECK(b.size() < 1200);
-    CHECK(b.size() == 10 + kMaxEnemiesPerPacket * 43);  // header + 24 full entries
+    CHECK(kEnemyEntryWireBytes == 48);
+    CHECK(b.size() == 10 + kMaxEnemiesPerPacket * kEnemyEntryWireBytes);  // header + 24 full entries
     EnemyStates c;
     CHECK(Decode(b.data(), b.size(), c));
     CHECK(c.time_ms == 123456 && c.enemies.size() == kMaxEnemiesPerPacket);
@@ -73,12 +79,37 @@ int main() {
     CHECK(c.enemies[23].yaw == -2300 && c.enemies[23].vel[0] == 150 && c.enemies[23].vel[1] == -57.5f &&
           c.enemies[23].vel[2] == 0);
     CHECK(c.enemies[23].flags == 3 && c.enemies[22].flags == 1);
+    // Protocol 7: gait and section.
+    CHECK(c.enemies[23].gait.flags == (kGaitAccel | kGaitBraking) && c.enemies[23].section == -1);
+    CHECK(c.enemies[22].gait.flags == (kGaitAccel | kGaitModel | kGaitManage) && c.enemies[22].section == 22);
+    CHECK(c.enemies[22].gait.pedal == 0x21 && c.enemies[22].gait.move == 2 && c.enemies[22].gait.intent == 2);
     CHECK(Truncations<EnemyStates>(b));
     // Count over the limit is rejected (hand-patch the u8 count, then append a 25th entry).
     std::vector<uint8_t> over = b;
     over[9] = static_cast<uint8_t>(kMaxEnemiesPerPacket + 1);
-    over.insert(over.end(), b.end() - 43, b.end());
+    over.insert(over.end(), b.end() - 48, b.end());
     CHECK(!Decode(over.data(), over.size(), c));
+    // A default entry says "nothing read": no gait, section unknown.
+    {
+      EnemyStates one;
+      one.enemies.push_back(EnemyEntry{});
+      const auto b1 = Encode(one);
+      CHECK(Decode(b1.data(), b1.size(), c) && c.enemies.size() == 1 && c.enemies[0].gait.flags == 0 &&
+            c.enemies[0].section == -1);
+      // Unknown gait flag bits and a section below -1 are malformed (the entry's last 5 bytes
+      // are gait flags, pedal, move, intent, section).
+      std::vector<uint8_t> bad = b1;
+      bad[bad.size() - 5] = 0x40;
+      CHECK(!Decode(bad.data(), bad.size(), c));
+      bad = b1;
+      bad[bad.size() - 5] = kGaitKnownFlags;
+      CHECK(Decode(bad.data(), bad.size(), c) && c.enemies[0].gait.flags == kGaitKnownFlags);
+      bad = b1;
+      bad.back() = 0xFE;  // section -2
+      CHECK(!Decode(bad.data(), bad.size(), c));
+      bad.back() = 127;
+      CHECK(Decode(bad.data(), bad.size(), c) && c.enemies[0].section == 127);
+    }
     // Non-finite velocity is rejected.
     EnemyStates nf;
     nf.enemies.push_back(EnemyEntry{});
@@ -103,8 +134,32 @@ int main() {
     WaveState a{"DLCA_BW", 1, 1, 5};
     const auto b = Encode(a);
     WaveState c;
+    c.game_known = c.game_active = true;  // must be overwritten
     CHECK(Decode(b.data(), b.size(), c) && c.arena == "DLCA_BW" && c.wave == 1 && c.phase == 1 && c.enemies_left == 5);
+    CHECK(!c.game_known && !c.game_active && c.game_wave == 0 && c.game_waves == 0 && c.game_left == 0);
     CHECK(Truncations<WaveState>(b));
+    // Protocol 7: the game's own counter.
+    a.game_known = true;
+    a.game_active = true;
+    a.game_wave = 7;
+    a.game_waves = 15;
+    a.game_left = 3;
+    const auto b7 = Encode(a);
+    CHECK(Decode(b7.data(), b7.size(), c) && c.game_known && c.game_active && c.game_wave == 7 &&
+          c.game_waves == 15 && c.game_left == 3 && c.wave == 1);
+    a.game_active = false;
+    const auto b7b = Encode(a);
+    CHECK(Decode(b7b.data(), b7b.size(), c) && c.game_known && !c.game_active);
+    CHECK(Truncations<WaveState>(b7));
+    // The game byte (after arena, wave, phase, left): only bits 0 and 1.
+    std::vector<uint8_t> bad = b7;
+    bad[bad.size() - 13] = 4;
+    CHECK(!Decode(bad.data(), bad.size(), c));
+    bad[bad.size() - 13] = 3;
+    CHECK(Decode(bad.data(), bad.size(), c));
+    bad = b7;
+    bad[5 + 1 + 7 + 4] = 3;  // phase out of range (header, arena string, wave)
+    CHECK(!Decode(bad.data(), bad.size(), c));
   }
   {
     Fire a{42, "XWeapon_Pistol", 0};
@@ -149,22 +204,46 @@ int main() {
       e.yaw = 16384 + i;
       e.vel[0] = -150.0f;
       e.vel[2] = 0.25f * i;
+      e.flags = i % 2 ? kEnemyCrouched : 0;
+      e.gait.flags = kGaitAccel | kGaitModel | kGaitArrived | kGaitOverride;
+      e.gait.pedal = 0x02;
+      e.gait.move = 0x31;
+      e.gait.intent = 1;
+      e.section = static_cast<int8_t>(i % 3);
       a.enemies.push_back(e);
     }
     const auto b = Encode(a);
     CHECK(b.size() < 1200);
-    CHECK(b.size() == 10 + kMaxEnemiesPerPacket * 30);
+    CHECK(kOwnedEntryWireBytes == 36);
+    CHECK(b.size() == 10 + kMaxEnemiesPerPacket * kOwnedEntryWireBytes);
     OwnedStates c;
     CHECK(PeekType(b.data(), b.size()) == Type::OwnedStates);
     CHECK(Decode(b.data(), b.size(), c));
     CHECK(c.time_ms == 98765 && c.enemies.size() == kMaxEnemiesPerPacket);
     CHECK(c.enemies[23].id == 123 && c.enemies[23].loc[0] == -6452 && c.enemies[23].loc[1] == 884.5f);
     CHECK(c.enemies[23].yaw == 16407 && c.enemies[23].vel[0] == -150 && c.enemies[23].vel[2] == 5.75f);
+    CHECK(c.enemies[23].flags == kEnemyCrouched && c.enemies[22].flags == 0);
+    CHECK(c.enemies[23].gait.flags == (kGaitAccel | kGaitModel | kGaitArrived | kGaitOverride) &&
+          c.enemies[23].gait.pedal == 2 && c.enemies[23].gait.move == 0x31 && c.enemies[23].gait.intent == 1 &&
+          c.enemies[23].section == 2);
     CHECK(Truncations<OwnedStates>(b));
     std::vector<uint8_t> over = b;
     over[9] = static_cast<uint8_t>(kMaxEnemiesPerPacket + 1);
-    over.insert(over.end(), b.end() - 30, b.end());
+    over.insert(over.end(), b.end() - 36, b.end());
     CHECK(!Decode(over.data(), over.size(), c));
+    {
+      // Only the crouch flag is valid in an owned entry (its last 6 bytes: flags, gait, section).
+      OwnedStates one;
+      one.enemies.push_back(OwnedEntry{});
+      auto b1 = Encode(one);
+      CHECK(Decode(b1.data(), b1.size(), c) && c.enemies[0].flags == 0 && c.enemies[0].section == -1);
+      b1[b1.size() - 6] = kEnemyAlive;
+      CHECK(!Decode(b1.data(), b1.size(), c));
+      b1[b1.size() - 6] = kEnemyCrouched;
+      CHECK(Decode(b1.data(), b1.size(), c) && c.enemies[0].flags == kEnemyCrouched);
+      b1[b1.size() - 5] = 0x80;  // unknown gait flag
+      CHECK(!Decode(b1.data(), b1.size(), c));
+    }
     OwnedStates empty;
     const auto b0 = Encode(empty);
     CHECK(Decode(b0.data(), b0.size(), c) && c.enemies.empty());
@@ -205,7 +284,7 @@ int main() {
   }
   {
     Hello h;
-    CHECK(h.version == 6);
+    CHECK(h.version == 7);
   }
   if (g_fail) {
     std::printf("%d check(s) failed\n", g_fail);

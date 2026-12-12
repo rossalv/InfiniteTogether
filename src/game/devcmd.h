@@ -20,6 +20,9 @@
 //   console <command...>              PlayerController.ConsoleCommand (e.g. "open <map>")
 //   god [off]                          refill the player's health and shield every frame
 //   restart                            the overlay's "Restart the arena on both PCs" button
+//   copymode <0|1|2>                   how the other PC's enemies are held here (saved, like the overlay)
+//   steer <mask>                       game/steer.h options for suspended copies (kOpt* bits, not saved)
+//   combat                             logs the combat and steering status (what the overlay shows)
 //   ai off [tick|freeze|both] | ai on  AI enemies' brains off (re-applied every second) / on
 //
 // Targets: pc | pawn | weapon | =Full.Path | #GObjectsIndex | near:<Class> | first:<Class>
@@ -28,6 +31,10 @@
 namespace it::game::devcmd {
 
 void Tick(const PlayerSnapshot& s);  // sampler thread
+
+// The dev "god" mode is on (the player's health and shield are refilled every frame, so a hit
+// leaves no health drop to see). Any thread.
+bool GodOn();
 
 // Shared helpers (also used by Phase 5 code): resolve a target / find live instances.
 uintptr_t ResolveTarget(const std::string& spec, const PlayerSnapshot& s);

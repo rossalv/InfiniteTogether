@@ -20,6 +20,10 @@
 #              host gets RestartRequest, follows with EnemiesReset and a fresh wave (#6-#10)
 #   hostrequest host --request-restart-after 8: the join gets RestartRequest, clears its table
 #              and sees the fresh wave (#6-#10)
+#   gait       host --stop-go --crouch (protocol 7): the join sees every circling enemy walk and
+#              brake, the standing one brake and crouch, all in section 0; both sides get the
+#              other's "game's own" wave counter
+#   nogait     host --stop-go --no-gait: no gait is sent, the join reports none
 #   reject     join --hash 000...: the exe mismatch is rejected, the host keeps listening
 #
 # Environment: IT_PAIR_ARCH (i686 = the game's bitness, default; or x86_64), IT_PAIR_PORT
@@ -29,7 +33,7 @@
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
-SCENARIOS=(connect wave ownership restart death request hostrequest reject)
+SCENARIOS=(connect wave ownership restart death request hostrequest gait nogait reject)
 ARCH="${IT_PAIR_ARCH:-i686}"
 PORT="${IT_PAIR_PORT:-7777}"
 FP="${FAKEPEER:-$OUT/fakepeer/$ARCH/fakepeer.exe}"
@@ -148,7 +152,8 @@ sc_wave() {
   expect_num "join sees 5 spawns ($spawned)" "$(wc -w <<<"$spawned")" -eq 5
   expect_num "3 of them DLCA_PistolBeta_Pawn" "$(cnt "$J" '^spawn  #[0-9]+ DLCA_Arc_Pistol\.DLCA_PistolBeta_Pawn \(#[0-2]\) .* max 300$')" -eq 3
   expect_num "2 of them DLCA_Melee_Pawn" "$(cnt "$J" '^spawn  #[0-9]+ DLCA_Arc_Melee\.DLCA_Melee_Pawn \(#[01]\) .* max 300$')" -eq 2
-  expect "$J" '^wave   DLCA_BW 1 phase 1 left 5$' "join gets WaveState: wave 1 fighting, 5 left"
+  expect "$J" '^wave   DLCA_BW 1 phase 1 left 5 \| game wave 1 of 15 active left 5$' "join gets WaveState: wave 1 fighting, 5 left, and the host's game counter"
+  expect "$H" '^wave   DLCA_Master_P 0 phase 0 left 0 \| game wave 1 of 15 active left 5$' "host gets the join's game counter"
   # 300 hp, 120 per hit: two hits leave 180 then 60 (acked in EnemyStates), the third kills.
   expect_num "host applies 15 hits of 120" "$(cnt "$H" '^hit    #[0-9]+ on #[0-9]+: 120 \+ 0 shield -> health')" -eq 15
   expect_none "$H" 'refused: dead' "host refuses no hit (none sent at the dead)"
@@ -164,7 +169,8 @@ sc_wave() {
   else bad "the dead are the spawned" "spawned $spawned, dead $dead"; fi
   expect_num "host: 5 killed by the client" "$(cnt "$H" '^death  #[0-9]+ killed by the client$')" -eq 5
   expect "$H" '^wave   sent wave 1 phase 2 left 0$' "host sends wave cleared"
-  expect "$J" '^wave   DLCA_BW 1 phase 2 left 0$' "join gets wave cleared"
+  expect "$J" '^wave   DLCA_BW 1 phase 2 left 0 \| game wave 1 of 15 not active left 0$' "join gets wave cleared"
+  expect "$H" '^wave   DLCA_Master_P 0 phase 0 left 0 \| game wave 1 of 15 not active left 0$' "host gets the join's counter at 0 left"
   expect_last "$J" 'enemies 5 \(owned 0\), deaths 5, hits sent 15' "join's final tally"
 }
 
@@ -180,6 +186,9 @@ sc_ownership() {
   expect_none "$H" '^owner  #[3-9][0-9]* client-driven' "host drives the others itself"
   expect_none "$H" 'back to host-driven' "host never falls back while the join reports"
   expect_last "$H" 'client-driven 2, ignored owned 0$' "host at the end: 2 client-driven, 0 reports ignored"
+  # Protocol 7: the join's gait for the enemies it owns reaches the host (they walk toward it).
+  expect "$H" '^gait   #1 \(client-driven\) walking \(flags 0x01, section 0\)$' "host gets the join's gait for #1"
+  expect "$H" '^gait   #2 \(client-driven\) walking \(flags 0x01, section 0\)$' "host gets the join's gait for #2"
   expect_last "$J" 'enemies 5 \(owned 2\)' "join at the end: 5 enemies, 2 owned"
 }
 
@@ -252,6 +261,37 @@ sc_hostrequest() {
   after=$(ids "$D/join_after_request.txt" '^spawn  #[0-9]+')
   if [[ "$after" == "6 7 8 9 10" ]]; then ok "join spawns #6-#10 after the request" "$after"
   else bad "join spawns #6-#10 after the request" "got: $after"; fi
+}
+
+sc_gait() {
+  run_pair 24 18 --enemies "$WAVE" --stop-go --crouch -- || return 0
+  expect_rc 0 0
+  # The standing enemy never walks; it crouches 3 s of every 6, its centre 60 units lower.
+  expect "$J" '^gait   #1 braking \(flags 0x03, section 0, speed 0\)$' "join: the standing #1 brakes (not walking)"
+  expect_none "$J" '^gait   #1 walking' "join: #1 never walks"
+  expect "$J" '^crouch #1 crouches at z ' "join: #1 crouches"
+  expect "$J" '^crouch #1 stands at z ' "join: #1 stands up again"
+  local id both=0 zc zs
+  for id in 2 3 4 5; do  # each circler: 4 s walking, then braking, on its own clock
+    grep -qE "^gait   #$id walking \(flags 0x01, section 0, speed 1[0-9]{2}\)$" "$J" &&
+      grep -qE "^gait   #$id braking \(flags 0x03, section 0, speed [0-9]+\)$" "$J" && both=$((both + 1))
+  done
+  expect_num "join: each of the 4 circling enemies walks and brakes" "$both" -eq 4
+  zc=$(sed -nE 's/^crouch #1 crouches at z (-?[0-9]+)$/\1/p' "$J" | head -n1)
+  zs=$(sed -nE 's/^crouch #1 stands at z (-?[0-9]+)$/\1/p' "$J" | head -n1)
+  # Printed with %.0f, so the difference is 60 give or take the rounding.
+  expect_num "join: #1's centre is ~60 lower while it crouches (stands $zs, crouches $zc)" "$(( ${zs:-0} - ${zc:-0} ))" -ge 59
+  expect_num "join: ...and not more" "$(( ${zs:-0} - ${zc:-0} ))" -le 61
+  expect "$H" '^wave   DLCA_Master_P 0 phase 0 left 0 \| game wave 1 of 15 active left 5$' "host gets the join's game counter"
+  expect "$J" '^wave   DLCA_BW 1 phase 1 left 5 \| game wave 1 of 15 active left 5$' "join gets the host's game counter"
+}
+
+sc_nogait() {
+  run_pair 16 10 --enemies "$WAVE" --stop-go --no-gait -- || return 0
+  expect_rc 0 0
+  expect_num "join sees 5 spawns" "$(wc -w <<<"$(ids "$J" '^spawn  #[0-9]+')")" -eq 5
+  expect_none "$J" '^gait   ' "join: no gait arrives (all zero on the wire)"
+  expect_last "$J" 'enemies 5 \(owned 0\)' "join still tracks the 5 enemies"
 }
 
 sc_reject() {

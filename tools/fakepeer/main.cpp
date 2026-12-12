@@ -36,7 +36,20 @@
 //            wave the way the real host does after following it: EnemiesReset, then the same
 //            wave again with fresh net ids.
 //            --at <x,y,z>     stand still at this point (e.g. next to the host's enemies)
+//            --stop-go        host only (protocol 7): the circling enemies walk 4 s, brake (0.4 s,
+//                             still moving) and stand 1.6 s, each on its own clock, so a copy's
+//                             stops and starts can be judged
+//            --crouch         host only (protocol 7): the standing enemy crouches 3 s of every 6
+//                             (flag kEnemyCrouched, its centre 60 units lower)
+//            --no-gait        either mode: send no Gait (all zero, like a peer that cannot read
+//                             it): the receiver must go by the speed alone
 //
+// Protocol 7 behaviour:
+//   every enemy entry carries a Gait: kGaitAccel, plus kGaitBraking while the fake enemy is not
+//   walking (no movement-model part: fakepeer has no pedal or move type), and section 0. Both
+//   modes send a WaveState with a fake "game's own" wave counter (wave 1 of 15) and print the
+//   peer's; join mode prints "gait" lines when a host enemy starts or stops braking, host mode
+//   when a client-driven one does.
 // Protocol 5 behaviour:
 //   host mode (--enemies) sends each enemy's velocity in EnemyStates and a WaveState (wave 1,
 //   phase 1 while any enemy lives, 2 once all are dead) when the wave starts, on every change and
@@ -68,7 +81,8 @@ void Usage() {
       "         --shoot <dmg> --every <ms> (join: hit the host's enemies)\n"
       "         --die-after <s> (join: die, respawn 5 s later)  --request-restart-after <s> (either)\n"
       "         --enemies <Arch:n,...> --hp <n> --kill-every <s> --target-client <n> --restart-after <s>\n"
-      "         (host: run a fake wave)");
+      "         (host: run a fake wave)  --stop-go --crouch (host: walk/brake/stand, crouching)\n"
+      "         --no-gait (either: send no gait)");
 }
 
 }  // namespace
@@ -97,6 +111,7 @@ int main(int argc, char** argv) {
   int restart_after = 0;  // host: seconds after the wave starts
   int die_after = 0;      // join: seconds after start
   int request_restart_after = 0;  // either: seconds after start (protocol 6 RestartRequest)
+  bool stop_go = false, crouch = false, no_gait = false;  // protocol 7
 
   int i = 2;
   if (mode == "join") {
@@ -128,6 +143,9 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--die-after") && i + 1 < argc) die_after = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--request-restart-after") && i + 1 < argc)
       request_restart_after = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--stop-go")) stop_go = true;
+    else if (!std::strcmp(argv[i], "--crouch")) crouch = true;
+    else if (!std::strcmp(argv[i], "--no-gait")) no_gait = true;
     else {
       Usage();
       return 2;
@@ -158,6 +176,8 @@ int main(int argc, char** argv) {
     bool owned = false;
     float own_loc[3] = {}, own_vel[3] = {};
     int32_t own_yaw = 0;
+    int braking = -1;  // protocol 7: the host's gait for it (-1 not seen, 0 walking, 1 braking)
+    bool crouched = false;
   };
   std::map<uint16_t, Seen> enemies;
   uint32_t hit_seq = 0, hits_sent = 0, deaths = 0;
@@ -183,7 +203,17 @@ int main(int argc, char** argv) {
     ULONGLONG owned_at = 0;  // when it arrived (0 = never)
     float owned_loc[3] = {}, owned_vel[3] = {};
     int32_t owned_yaw = 0;
+    int owned_braking = -1;  // protocol 7: the client's gait for it
   };
+  // Protocol 7: a fake enemy's gait: it "accelerates" unless it is not walking.
+  auto fake_gait = [&](bool walking) {
+    net::proto::Gait g;
+    if (!no_gait) g.flags = static_cast<uint8_t>(net::proto::kGaitAccel | (walking ? 0 : net::proto::kGaitBraking));
+    return g;
+  };
+  // The fake "game's own" wave counter we sent last (WaveState, both modes).
+  int32_t game_left_sent = -2;
+  uint32_t game_session_sent = 0;
   std::vector<Fake> wave;
   bool wave_started = false;
   float wave_c[3] = {}, wave_front[3] = {}, wave_face = 0;
@@ -250,6 +280,19 @@ int main(int argc, char** argv) {
           x.health = e.health;
           x.acked = e.last_hit_seq;
           std::memcpy(x.loc, e.loc, sizeof(x.loc));
+          // Protocol 7: the host's gait, crouch and section for it.
+          const int braking = !(e.gait.flags & p::kGaitAccel) ? -1 : (e.gait.flags & p::kGaitBraking) ? 1 : 0;
+          if (braking != x.braking) {
+            x.braking = braking;
+            std::printf("gait   #%u %s (flags 0x%02X, section %d, speed %.0f)\n", e.id,
+                        braking < 0 ? "none sent" : braking ? "braking" : "walking", e.gait.flags, e.section,
+                        std::sqrt(e.vel[0] * e.vel[0] + e.vel[1] * e.vel[1]));
+          }
+          const bool crouched = (e.flags & p::kEnemyCrouched) != 0;
+          if (crouched != x.crouched) {
+            x.crouched = crouched;
+            std::printf("crouch #%u %s at z %.0f\n", e.id, crouched ? "crouches" : "stands", e.loc[2]);
+          }
           // Ownership flip: the host gives us this enemy; we run it from where the host had it.
           const bool ours = (e.flags & p::kEnemyAlive) && (e.flags & p::kEnemyTargetsClient) && x.alive;
           if (ours && !x.owned) {
@@ -300,8 +343,12 @@ int main(int argc, char** argv) {
       } else if (type == p::Type::WaveState) {
         p::WaveState w;
         if (p::Decode(m.data(), m.size(), w)) {
-          last_wave = w.wave;
-          std::printf("wave   %s %d phase %u left %d\n", w.arena.c_str(), w.wave, w.phase, w.enemies_left);
+          if (mode == "join") last_wave = w.wave;
+          char game[80] = "no game counter";
+          if (w.game_known)
+            std::snprintf(game, sizeof(game), "game wave %d of %d %s left %d", w.game_wave, w.game_waves,
+                          w.game_active ? "active" : "not active", w.game_left);
+          std::printf("wave   %s %d phase %u left %d | %s\n", w.arena.c_str(), w.wave, w.phase, w.enemies_left, game);
         }
       } else if (type == p::Type::PlayerEvent) {
         p::PlayerEvent ev;
@@ -336,6 +383,12 @@ int main(int argc, char** argv) {
           std::memcpy(f->owned_loc, e.loc, sizeof(f->owned_loc));
           std::memcpy(f->owned_vel, e.vel, sizeof(f->owned_vel));
           f->owned_yaw = e.yaw;
+          const int braking = !(e.gait.flags & p::kGaitAccel) ? -1 : (e.gait.flags & p::kGaitBraking) ? 1 : 0;
+          if (braking != f->owned_braking) {
+            f->owned_braking = braking;
+            std::printf("gait   #%u (client-driven) %s (flags 0x%02X, section %d)\n", f->id,
+                        braking < 0 ? "none sent" : braking ? "braking" : "walking", e.gait.flags, e.section);
+          }
         }
       }
     }
@@ -393,21 +446,39 @@ int main(int argc, char** argv) {
             else
               std::printf("owner  #%u back to host-driven (no OwnedStates for 1 s)\n", f.id);
           }
+          bool walking = false, crouched = false;
           if (driven) {  // the ownership flip: the client's copy decides where it is
             std::memcpy(f.loc, f.owned_loc, sizeof(f.loc));
             std::memcpy(f.vel, f.owned_vel, sizeof(f.vel));
             f.yaw = f.owned_yaw;
+            walking = f.owned_braking == 0;
           } else if (f.idx == 0) {  // stands still, facing the player
             std::memcpy(f.loc, wave_front, sizeof(f.loc));
             std::memset(f.vel, 0, sizeof(f.vel));
             f.yaw = static_cast<int32_t>((wave_face + 3.14159f) / 6.28318f * 65536.0f) & 0xFFFF;
+            // --crouch: 3 s of every 6, its centre 60 units lower (as the game does, see gait.h).
+            crouched = crouch && std::fmod(tt, 6.0f) >= 3.0f;
+            if (crouched) f.loc[2] -= 60.0f;
           } else {  // circles of 250 units at 150 u/s (250 * 0.6 rad/s), spread around
-            const float a = tt * 0.6f + static_cast<float>(f.idx + 1) * 1.3f;
+            // --stop-go: a 6 s cycle on the enemy's own clock: 4 s walking, 0.4 s braking (the
+            // speed falls to 0, as a real enemy's does once it stops accelerating), 1.6 s
+            // standing. `w` = the angular speed now, `turned` = its integral over the cycle.
+            float w = 0.6f, turned = tt * 0.6f;
+            walking = true;
+            if (stop_go) {
+              const float local = tt + static_cast<float>(f.idx) * 1.7f;
+              const float cycle = std::floor(local / 6.0f), in = local - cycle * 6.0f;
+              const float brake = std::min(std::max(in - 4.0f, 0.0f), 0.4f);
+              walking = in < 4.0f;
+              w = walking ? 0.6f : in < 4.4f ? 0.6f * (1.0f - brake / 0.4f) : 0.0f;
+              turned = cycle * 2.52f + 0.6f * (std::min(in, 4.0f) + brake - brake * brake / 0.8f);
+            }
+            const float a = turned + static_cast<float>(f.idx + 1) * 1.3f;
             f.loc[0] = wave_c[0] + 250.0f * std::cos(a);
             f.loc[1] = wave_c[1] + 250.0f * std::sin(a);
             f.loc[2] = wave_c[2];
-            f.vel[0] = -150.0f * std::sin(a);  // d/dt of the position above
-            f.vel[1] = 150.0f * std::cos(a);
+            f.vel[0] = -250.0f * w * std::sin(a);  // d/dt of the position above
+            f.vel[1] = 250.0f * w * std::cos(a);
             f.vel[2] = 0.0f;
             f.yaw = static_cast<int32_t>((a + 1.5708f) / 6.28318f * 65536.0f) & 0xFFFF;
           }
@@ -419,7 +490,10 @@ int main(int argc, char** argv) {
           en.health = f.health;
           en.flags = p::kEnemyAlive;
           if (to_client) en.flags |= p::kEnemyTargetsClient;
+          if (crouched) en.flags |= p::kEnemyCrouched;
           en.last_hit_seq = f.acked;
+          en.gait = fake_gait(walking);
+          en.section = 0;
           b.enemies.push_back(en);
           if (b.enemies.size() == p::kMaxEnemiesPerPacket) {  // more = several packets
             net::SendGame(p::Encode(b), false);
@@ -506,6 +580,12 @@ int main(int argc, char** argv) {
           ws.wave = kWaveNumber;
           ws.phase = phase;
           ws.enemies_left = left;
+          // Protocol 7: a fake "game's own" counter, as a real host in an arena sends it.
+          ws.game_known = true;
+          ws.game_active = left > 0;
+          ws.game_wave = kWaveNumber;
+          ws.game_waves = 15;
+          ws.game_left = left;
           net::SendGame(p::Encode(ws), true);
           std::printf("wave   sent wave %d phase %u left %d\n", ws.wave, ws.phase, ws.enemies_left);
         }
@@ -540,6 +620,8 @@ int main(int argc, char** argv) {
         std::memcpy(e.loc, x.own_loc, sizeof(e.loc));
         e.yaw = x.own_yaw;
         std::memcpy(e.vel, x.own_vel, sizeof(e.vel));
+        e.gait = fake_gait(dist > 150.0f);  // protocol 7: walking until it is 150 units from us
+        e.section = 0;
         o.enemies.push_back(e);
         if (o.enemies.size() == p::kMaxEnemiesPerPacket) {
           net::SendGame(p::Encode(o), false);
@@ -547,6 +629,27 @@ int main(int argc, char** argv) {
         }
       }
       if (!o.enemies.empty()) net::SendGame(p::Encode(o), false);
+    }
+    if (mode == "join" && net::GetStatus().phase == net::Phase::Connected) {
+      // Protocol 7: our fake game's own wave counter goes to the host (on a change, and to a new
+      // host), as the real client sends it.
+      namespace p = net::proto;
+      int32_t left = 0;
+      for (const auto& [id, x] : enemies) left += x.alive ? 1 : 0;
+      const uint32_t session = net::GetStatus().session;
+      if (left != game_left_sent || session != game_session_sent) {
+        game_left_sent = left;
+        game_session_sent = session;
+        p::WaveState ws;
+        ws.arena = "DLCA_Master_P";
+        ws.game_known = true;
+        ws.game_active = left > 0;
+        ws.game_wave = 1;
+        ws.game_waves = 15;
+        ws.game_left = left;
+        net::SendGame(p::Encode(ws), true);
+        std::printf("wave   sent our game wave 1 of 15, left %d\n", left);
+      }
     }
     if (mode == "join" && request_restart_after > 0 && !restart_requested &&
         net::GetStatus().phase == net::Phase::Connected &&

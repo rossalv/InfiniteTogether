@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <string>
 
+#include "game/arena.h"
 #include "game/player.h"
 
 // Phase 5: co-op combat, host-authoritative (PLAN.md "Phase 5 design").
@@ -36,8 +37,17 @@ struct Status {
   // Phase 6: the other player (died, back, wave restarted), and the host's wave as seen.
   std::string notice;
   unsigned long long notice_ms = 0;  // GetTickCount64 when `notice` was set
-  int wave = 0, wave_left = 0;  // client: from the host's WaveState
+  // The host's wave as the mod counts it from the enemies it sees (client: from WaveState).
+  int wave = 0, wave_left = 0;
   int wave_phase = 0;           // 0 none, 1 fighting, 2 cleared
+  // The game's own wave counter (game/arena.h), here and on the other PC (protocol 7).
+  arena::GameWave game, other_game;
+  // Host: how enemy deaths showed (PLAN.md open question on gibbed enemies): the pawn still
+  // there (health 0 or unpossessed), gone after a kill we saw, gone with no kill seen.
+  uint32_t deaths_seen_dead = 0, deaths_gone_killed = 0, deaths_gone = 0;
+  // The damage log: hits our player took; from enemies this PC's AI runs against us (expected),
+  // from copies that only follow the other PC (must stay 0), and how many came from melee enemies.
+  uint32_t dmg_hits = 0, dmg_ours = 0, dmg_held = 0, dmg_melee = 0;
 };
 Status GetStatus();
 

@@ -16,6 +16,7 @@
 #include "game/game_thread.h"
 #include "game/player.h"
 #include "game/puppet.h"
+#include "game/steer.h"
 #include "net/net.h"
 
 namespace it::ui {
@@ -182,19 +183,48 @@ void DrawPlayerTab() {
     if (cs.role == "client" && cs.wave > 0)
       ImGui::Text("  Host's wave %d: %s, %d enemies left", cs.wave,
                   cs.wave_phase == 1 ? "fighting" : cs.wave_phase == 2 ? "cleared" : "-", cs.wave_left);
+    // The game's own wave counter on both PCs (protocol 7).
+    if (cs.role != "off" && (cs.game.known || cs.other_game.known)) {
+      char here[64] = "not in an arena", there[64] = "not in an arena";
+      if (cs.game.known)
+        std::snprintf(here, sizeof(here), "wave %d of %d%s, %d left", cs.game.wave, cs.game.waves,
+                      cs.game.active ? "" : " (not started)", cs.game.left);
+      if (cs.other_game.known)
+        std::snprintf(there, sizeof(there), "wave %d of %d%s, %d left", cs.other_game.wave, cs.other_game.waves,
+                      cs.other_game.active ? "" : " (not started)", cs.other_game.left);
+      const bool differ = cs.game.known && cs.other_game.known && cs.game.wave != cs.other_game.wave;
+      const ImVec4 col = differ ? ImVec4(1.f, 0.8f, 0.2f, 1.f) : ImGui::GetStyleColorVec4(ImGuiCol_Text);
+      ImGui::TextColored(col, "  Game's wave here: %s | other PC: %s", here, there);
+    }
+    if (cs.role != "off" && cs.dmg_hits > 0) {
+      ImGui::Text("  Hits on you: %u (%u from enemies fighting you, %u melee)", cs.dmg_hits, cs.dmg_ours, cs.dmg_melee);
+      if (cs.dmg_held > 0) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(1.f, 0.4f, 0.3f, 1.f), "%u from held copies (a bug: see the log)", cs.dmg_held);
+      }
+    }
     if (!cs.notice.empty() && GetTickCount64() - cs.notice_ms < 20000)
       ImGui::TextColored(ImVec4(1.f, 0.8f, 0.2f, 1.f), "  %s", cs.notice.c_str());
     if (!cs.last.empty()) ImGui::TextWrapped("  %s", cs.last.c_str());
     // How the other PC's enemies are held on this screen (Phase 6; 1 and 2 are experiments).
+    // Mode 1 (frozen + velocity) is no longer offered: a pawn's legs do not follow its Velocity
+    // (the notes cited in game/steer.h); an ini that still says 1 keeps working.
     int mode = game::combat::CopyMode();
     ImGui::TextUnformatted("Other PC's enemies here:");
     ImGui::SameLine();
     bool changed = ImGui::RadioButton("frozen (slide)", &mode, 0);
     ImGui::SameLine();
-    changed |= ImGui::RadioButton("frozen + velocity", &mode, 1);
-    ImGui::SameLine();
-    changed |= ImGui::RadioButton("suspended (walk, experimental)", &mode, 2);
+    changed |= ImGui::RadioButton("walking (experimental)", &mode, 2);
     if (changed) game::combat::SetCopyMode(mode);
+    if (mode == 2) {
+      const auto st = game::steer::GetStats();
+      if (!st.resolved)
+        ImGui::TextDisabled("  walking copies: waiting for the game's movement fields");
+      else
+        ImGui::TextDisabled("  walking copies: %d (%d standing, %u with the other PC's gait) | starts %u, stops %u | "
+                            "turn actions blocked %d",
+                            st.steered, st.idle, st.with_gait, st.starts, st.stops, st.turn_actions);
+    }
     // Restarts in sync (Phase 6): one button restarts the arena here and on the other PC.
     if (ImGui::Button("Restart the arena on both PCs")) game::combat::RequestRestartBoth();
     ImGui::SameLine();

@@ -13,6 +13,7 @@ class Writer {
     U8(static_cast<uint8_t>(t));
   }
   void U8(uint8_t v) { b_.push_back(v); }
+  void I8(int8_t v) { b_.push_back(static_cast<uint8_t>(v)); }
   void U16(uint16_t v) { Raw(&v, 2); }
   void U32(uint32_t v) { Raw(&v, 4); }
   void I32(int32_t v) { Raw(&v, 4); }
@@ -36,6 +37,7 @@ class Reader {
  public:
   Reader(const uint8_t* d, size_t n) : d_(d), n_(n) {}
   bool U8(uint8_t& v) { return Raw(&v, 1); }
+  bool I8(int8_t& v) { return Raw(&v, 1); }
   bool U16(uint16_t& v) { return Raw(&v, 2); }
   bool U32(uint32_t& v) { return Raw(&v, 4); }
   bool I32(int32_t& v) { return Raw(&v, 4); }
@@ -70,17 +72,35 @@ class Reader {
 // Packet header: u32 magic + u8 type. Batched packets add u32 time_ms + u8 count.
 constexpr size_t kHeaderBytes = 4 + 1;
 constexpr size_t kBatchHeaderBytes = kHeaderBytes + 4 + 1;
+// Gait: u8 flags, u8 pedal, u8 move, u8 intent.
+constexpr size_t kGaitBytes = 4;
 // EnemyEntry: u16 id, 3 x f32 loc, i32 yaw, 3 x f32 vel, f32 health, f32 shield, u8 flags,
-// u32 last_hit_seq.
-constexpr size_t kEnemyEntryBytes = 2 + 3 * 4 + 4 + 3 * 4 + 4 + 4 + 1 + 4;
-// OwnedEntry: u16 id, 3 x f32 loc, i32 yaw, 3 x f32 vel.
-constexpr size_t kOwnedEntryBytes = 2 + 3 * 4 + 4 + 3 * 4;
+// u32 last_hit_seq, Gait, i8 section.
+constexpr size_t kEnemyEntryBytes = 2 + 3 * 4 + 4 + 3 * 4 + 4 + 4 + 1 + 4 + kGaitBytes + 1;
+// OwnedEntry: u16 id, 3 x f32 loc, i32 yaw, 3 x f32 vel, u8 flags, Gait, i8 section.
+constexpr size_t kOwnedEntryBytes = 2 + 3 * 4 + 4 + 3 * 4 + 1 + kGaitBytes + 1;
+static_assert(kEnemyEntryBytes == kEnemyEntryWireBytes && kOwnedEntryBytes == kOwnedEntryWireBytes,
+              "protocol.h's entry sizes are out of date");
 // A full batch must fit in one ENet packet without fragmenting (MTU ~1200 B of payload).
 static_assert(kBatchHeaderBytes + kMaxEnemiesPerPacket * kEnemyEntryBytes < 1200,
               "full EnemyStates packet exceeds 1200 bytes");
 static_assert(kBatchHeaderBytes + kMaxEnemiesPerPacket * kOwnedEntryBytes < 1200,
               "full OwnedStates packet exceeds 1200 bytes");
 static_assert(kMaxEnemiesPerPacket <= 255, "count is a u8 on the wire");
+
+void PutGait(Writer& w, const Gait& g, int8_t section) {
+  w.U8(g.flags);
+  w.U8(g.pedal);
+  w.U8(g.move);
+  w.U8(g.intent);
+  w.I8(section);
+}
+
+// Unknown flag bits and sections below -1 are malformed.
+bool GetGait(Reader& r, Gait& g, int8_t& section) {
+  return r.U8(g.flags) && (g.flags & ~kGaitKnownFlags) == 0 && r.U8(g.pedal) && r.U8(g.move) &&
+         r.U8(g.intent) && r.I8(section) && section >= -1;
+}
 
 }  // namespace
 
@@ -186,6 +206,7 @@ std::vector<uint8_t> Encode(const EnemyStates& m) {
     w.F32(e.shield);
     w.U8(e.flags);
     w.U32(e.last_hit_seq);
+    PutGait(w, e.gait, e.section);
   }
   return w.Take();
 }
@@ -204,7 +225,7 @@ bool Decode(const uint8_t* data, size_t size, EnemyStates& out) {
     for (float& f : e.vel)
       if (!r.F32(f)) return false;
     if (!r.F32(e.health) || !r.F32(e.shield) || !r.U8(e.flags) ||
-        !r.U32(e.last_hit_seq))
+        !r.U32(e.last_hit_seq) || !GetGait(r, e.gait, e.section))
       return false;
   }
   return r.Done();
@@ -230,13 +251,23 @@ std::vector<uint8_t> Encode(const WaveState& m) {
   w.I32(m.wave);
   w.U8(m.phase);
   w.I32(m.enemies_left);
+  w.U8(static_cast<uint8_t>((m.game_known ? 1 : 0) | (m.game_active ? 2 : 0)));
+  w.I32(m.game_wave);
+  w.I32(m.game_waves);
+  w.I32(m.game_left);
   return w.Take();
 }
 
 bool Decode(const uint8_t* data, size_t size, WaveState& out) {
   Reader r(data, size);
-  return r.Header(Type::WaveState) && r.Str(out.arena) && r.I32(out.wave) && r.U8(out.phase) &&
-         out.phase <= 2 && r.I32(out.enemies_left) && r.Done();
+  uint8_t game = 0;
+  if (!r.Header(Type::WaveState) || !r.Str(out.arena) || !r.I32(out.wave) || !r.U8(out.phase) ||
+      out.phase > 2 || !r.I32(out.enemies_left) || !r.U8(game) || game > 3 || !r.I32(out.game_wave) ||
+      !r.I32(out.game_waves) || !r.I32(out.game_left) || !r.Done())
+    return false;
+  out.game_known = (game & 1) != 0;
+  out.game_active = (game & 2) != 0;
+  return true;
 }
 
 std::vector<uint8_t> Encode(const Fire& m) {
@@ -284,6 +315,8 @@ std::vector<uint8_t> Encode(const OwnedStates& m) {
     for (float f : e.loc) w.F32(f);
     w.I32(e.yaw);
     for (float f : e.vel) w.F32(f);
+    w.U8(e.flags);
+    PutGait(w, e.gait, e.section);
   }
   return w.Take();
 }
@@ -301,6 +334,7 @@ bool Decode(const uint8_t* data, size_t size, OwnedStates& out) {
     if (!r.I32(e.yaw)) return false;
     for (float& f : e.vel)
       if (!r.F32(f)) return false;
+    if (!r.U8(e.flags) || (e.flags & ~kEnemyCrouched) != 0 || !GetGait(r, e.gait, e.section)) return false;
   }
   return r.Done();
 }

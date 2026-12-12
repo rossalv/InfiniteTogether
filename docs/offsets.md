@@ -52,7 +52,7 @@ Derived 2026-12-11 by reading `Engine.Actor.Spawn`, `SkeletalMeshComponent.SetSk
 | PropertyFlags (low) | +0x34 |
 | Offset | +0x48 |
 | UBoolProperty bitmask | +0x58 |
-| UArrayProperty Inner / UStructProperty Struct / UObjectProperty PropertyClass | +0x58 (same slot as the bitmask; used with a live-object class check each time; the bitmask is verified; Struct (SuspendFields) and Inner (game/kismet.cpp, 0.8.1) not yet seen in game) |
+| UArrayProperty Inner / UStructProperty Struct / UObjectProperty PropertyClass | +0x58 (same slot as the bitmask; used with a live-object class check each time; the bitmask is verified; Inner and Struct were exercised in game by the 0.8.1 restart step lookup (game/kismet.cpp, OutputLinks); helpers `FindBool` / `StructOf` / `FindStructArray` in ue/reflection.h since 0.9.0) |
 
 ## Gameplay fields found by reflection
 | Field | Offset | Type | Notes |
@@ -64,6 +64,23 @@ Derived 2026-12-11 by reading `Engine.Actor.Spawn`, `SkeletalMeshComponent.SetSk
 | SkeletalMeshActor.SkeletalMeshComponent | +0x214 | ComponentProperty | |
 | Pawn.Health | +0x2AC | FloatProperty | Stock field; the player uses XHealth below |
 | XPawn: XHealth / XHealthMax / XShield / XShieldMax | (see ClassDump.txt) | float | 1600/1600 and 0/0 in the CitC hub |
+
+### Fields used since 0.9.0 (from ClassDump.txt, CL 29795; the code finds each one by name)
+The offsets are documentation only. "In game" says whether the running game has confirmed the value's meaning.
+| Field | Offset | Type | Used by | In game |
+|---|---|---|---|---|
+| Actor.Physics / XFloatingSectionIndex / Velocity / Acceleration | +0x84 / +0xBC / +0xE8 / +0xF4 | byte / int / FVector / FVector | suspend, section, steering | Physics, Velocity, Acceleration writes seen (0.8.1); the section value not yet |
+| Pawn.bIsCrouched / CrouchHeight / AccelRate / CylinderComponent | +0x22C / +0x23C / +0x268 / +0x2E8 | bool / float / float / ComponentProperty | crouch lift, steering | not yet |
+| XPawn.LastTakeHitInfo / LastDamager | +0x2720 (72 B) / +0x27BC | struct / object | damage log (combat.cpp TrackDamage) | not yet |
+| XPawn.ActionModel | +0x5400 | object (XActionModel) | steering | yes (0.8.1) |
+| XActionModel.MovementModel / AimTracker / LookTracker / FaceTracker | +0xE30 / +0xE44 / +0xE4C / +0xE54 | objects | steering, trackers | MovementModel yes (0.8.1); trackers not yet |
+| XAIController.bIsSuspended | +0x254 | bool | suspend | yes (0.8.1) |
+| XAIMovementModel.DesiredMovementIntention / DesiredMovementType / OverrideDesiredMovementType / DesiredPedalType / ActualPedalType | +0x2A / +0x2B / +0x2D / +0x2E / +0x2F | bytes (enums) | gait (protocol 7) | not yet |
+| XAIMovementModel bools: HasArrived, IsOverridingDesiredMovementType, bMovementIsFrozen, bManualSteeringMode, bManageSmartCombatTrackPedalMoveType | all in the word at +0x58 | bools | steering, gait | HasArrived, frozen, manual yes (0.8.1) |
+| XAIMovementModel.TargetLocation / ManualSteeringModeDestination | +0x7C / +0x2F8 (16 B: XFloatingPosition {LocalVector, SectionIndex}) | FVector / struct | steering | TargetLocation yes (0.8.1); the destination not yet |
+| XAnimationTrackerBase.TrackTargetEntries | +0x14C | TArray of XAnimationTrackerTargetEntry {Handle, TurnToThresholdOverride, TrackTarget.TrackTargetActor, ...} | trackers | not yet |
+| XAction_TurnTo.MoveDirectionTurnTresholdDeg | +0xE8 | float | turn block | not yet |
+| XPlayerControllerSPChallenge.CurrentScore / NumberOfEnemiesLeft / CurrentWaveNumber / MaxWaveNumber / bWaveIsActive | +0x1C04 / +0x1C0C / +0x1C10 / +0x1C14 / +0x1C54 | int / int / int / int / bool | the game's wave counter (game/arena.cpp) | not yet |
 
 Player classes in CitC: controller `XPlayerControllerSPChallenge`, pawn `XHuman > XHumanoid > XPawn > Pawn > Actor`.
 Maps: main menu `XEntry_P`, Clash in the Clouds `DLCA_Master_P`.

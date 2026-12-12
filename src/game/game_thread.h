@@ -22,7 +22,7 @@ void Post(std::function<void()> task);
 bool IsGameThread();
 
 // `fn` runs on the game thread once per frame at the drain point, before queued tasks, for
-// as long as the hook lives (not during loading screens). Up to 4 callbacks, run in the order
+// as long as the hook lives (not during loading screens). Up to 6 callbacks, run in the order
 // added; adding one twice is a no-op. Each must be short, must not block and must
 // re-validate every game pointer it uses.
 void AddFrameCallback(void (*fn)());

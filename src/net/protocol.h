@@ -10,9 +10,11 @@
 namespace it::net::proto {
 
 inline constexpr uint32_t kMagic = 0x4F435449;  // "ITCO"
-inline constexpr uint16_t kVersion = 6;          // bump on ANY wire change (3: Phase 5 combat, 4: enemy targets,
+inline constexpr uint16_t kVersion = 7;          // bump on ANY wire change (3: Phase 5 combat, 4: enemy targets,
                                                  // 5: client-owned enemies, velocities, player events,
-                                                 // 6: restart request, enemy list reset)
+                                                 // 6: restart request, enemy list reset,
+                                                 // 7: enemy gait, section and crouch; the game's own
+                                                 //    wave counter, both ways)
 inline constexpr size_t kMaxStr = 96;
 
 // ENet channels.
@@ -29,7 +31,8 @@ enum class Type : uint8_t {
   EnemySpawn = 4,   // host -> client, reliable
   EnemyStates = 5,  // host -> client, unreliable, ~20 Hz
   EnemyDeath = 6,   // host -> client, reliable
-  WaveState = 7,    // host -> client, reliable
+  WaveState = 7,    // reliable; host -> client, and (protocol 7) client -> host with only the
+                    // game's own counter filled in
   Fire = 8,         // client -> host, unreliable (cosmetic)
   Hit = 9,          // client -> host, reliable
   // Phase 6 (protocol 5).
@@ -76,6 +79,26 @@ struct EnemySpawn {
   float health_max = 0;
 };
 
+// How an enemy walks on the PC that runs its AI (protocol 7), so the other PC's copy can start,
+// stop and walk backward at the same moments (game/steer.h). All zero = nothing could be read
+// (or a peer that does not send it, like tools/fakepeer --no-gait): the receiver then goes
+// by the speed alone.
+struct Gait {
+  uint8_t flags = 0;   // kGait*
+  uint8_t pedal = 0;   // low nibble DesiredPedalType, high nibble ActualPedalType
+  uint8_t move = 0;    // low nibble DesiredMovementType, high nibble OverrideDesiredMovementType
+  uint8_t intent = 0;  // DesiredMovementIntention
+};
+inline constexpr uint8_t kGaitAccel = 1;     // Actor.Acceleration was read: kGaitBraking is meaningful
+inline constexpr uint8_t kGaitBraking = 2;   // its Acceleration is zero: it is not walking (stopping,
+                                             // standing, or carried by an animation)
+inline constexpr uint8_t kGaitModel = 4;     // pedal/move/intent and the three bits below were read
+                                             // from its movement model (XAIMovementModel)
+inline constexpr uint8_t kGaitArrived = 8;   // HasArrived
+inline constexpr uint8_t kGaitManage = 16;   // bManageSmartCombatTrackPedalMoveType
+inline constexpr uint8_t kGaitOverride = 32; // IsOverridingDesiredMovementType
+inline constexpr uint8_t kGaitKnownFlags = 63;
+
 struct EnemyEntry {
   uint16_t id = 0;
   float loc[3] = {};
@@ -84,7 +107,11 @@ struct EnemyEntry {
   float health = 0, shield = 0;
   uint8_t flags = 0;          // kEnemyAlive | ...
   uint32_t last_hit_seq = 0;  // newest Hit from the client the host has applied to this enemy
+  // Protocol 7.
+  Gait gait;
+  int8_t section = -1;  // Actor.XFloatingSectionIndex (loc is in that space); -1 = not read
 };
+inline constexpr int8_t kMaxSection = 127;
 inline constexpr uint8_t kEnemyAlive = 1;
 // The host has given this enemy to the client player (Phase 6). Protocol 5 ("ownership flip"):
 // the client OWNS it: the client's copy runs its own AI (fights the client) and the client
@@ -92,7 +119,12 @@ inline constexpr uint8_t kEnemyAlive = 1;
 // moves it to the client's reported position. Health and death stay the host's. Chosen by the
 // host (game/assign.h).
 inline constexpr uint8_t kEnemyTargetsClient = 2;
-inline constexpr size_t kMaxEnemiesPerPacket = 24;  // 24 * 43 B + header < 1200 (MTU)
+// Protocol 7: Pawn.bIsCrouched on the sender. Its collision cylinder is shorter then and its
+// location (the cylinder's centre) lower: a copy that stands is raised by the difference.
+inline constexpr uint8_t kEnemyCrouched = 4;
+inline constexpr size_t kMaxEnemiesPerPacket = 24;  // 24 * 48 B + header < 1200 (MTU)
+// One entry on the wire (checked against the encoder in protocol.cpp).
+inline constexpr size_t kEnemyEntryWireBytes = 48, kOwnedEntryWireBytes = 36;
 
 struct EnemyStates {
   uint32_t time_ms = 0;  // host clock when sampled (for interpolation, like State)
@@ -107,9 +139,17 @@ struct EnemyDeath {
 
 struct WaveState {
   std::string arena;  // e.g. "DLCA_BW"
+  // The host's wave as the mod counts it from the enemies it sees (0 from a client).
   int32_t wave = 0;
   uint8_t phase = 0;  // 0 none (hub), 1 fighting, 2 cleared
   int32_t enemies_left = 0;
+  // Protocol 7: the game's own counter on the sender's player controller
+  // (XPlayerControllerSPChallenge). game_known false: not read (not in an arena).
+  bool game_known = false;
+  bool game_active = false;  // bWaveIsActive
+  int32_t game_wave = 0;     // CurrentWaveNumber
+  int32_t game_waves = 0;    // MaxWaveNumber
+  int32_t game_left = 0;     // NumberOfEnemiesLeft
 };
 
 struct Fire {
@@ -133,6 +173,10 @@ struct OwnedEntry {
   float loc[3] = {};
   int32_t yaw = 0;
   float vel[3] = {};
+  // Protocol 7 (as in EnemyEntry).
+  uint8_t flags = 0;  // kEnemyCrouched only
+  Gait gait;
+  int8_t section = -1;
 };
 struct OwnedStates {
   uint32_t time_ms = 0;  // client clock when sampled

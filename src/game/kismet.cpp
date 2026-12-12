@@ -23,33 +23,7 @@ namespace obj = ue::objects;
 namespace rf = ue::reflection;
 using rf::Prop;
 
-// UArrayProperty::Inner and UStructProperty::Struct: the first field after UProperty, at the
-// same offset as UBoolProperty::BitMask (+0x58, docs/offsets.md, used by combat.cpp). Every
-// pointer read there is checked to be a live object of the expected class before use.
-constexpr uintptr_t kPropTargetOff = 0x58;
-
-// An array-of-structs property: the array field and its element struct.
-struct StructArray {
-  Prop array;
-  uintptr_t elem = 0;  // the element's ScriptStruct
-  int elem_size = 0;   // the element's size (Inner's ElementSize)
-};
-
-bool ClassNamed(uintptr_t o, const char* name) { return o && obj::IsValid(o) && obj::NameOf(obj::ClassOf(o)) == name; }
-
-bool ResolveArray(uintptr_t owner, const char* name, StructArray& out) {
-  if (!rf::FindProp(owner, name, out.array) || out.array.type != "ArrayProperty" || out.array.elem_size != 12)
-    return false;
-  uintptr_t inner = 0, elem = 0;
-  int32_t size = 0;
-  if (!core::SafeRead(out.array.ptr + kPropTargetOff, inner) || !ClassNamed(inner, "StructProperty")) return false;
-  if (!core::SafeRead(inner + kPropTargetOff, elem) || !ClassNamed(elem, "ScriptStruct")) return false;
-  if (ue::L().prop_elem_size < 0 || !core::SafeRead(inner + ue::L().prop_elem_size, size) || size < 8 || size > 512)
-    return false;
-  out.elem = elem;
-  out.elem_size = size;
-  return true;
-}
+using rf::StructArray;  // an array-of-structs field: the array, its element struct and size
 
 // Fields, resolved once by name (sampler thread).
 struct Fields {
@@ -76,11 +50,11 @@ bool Resolve() {
   g_f.dialog_name = ue::names::IndexOf("XSeqAct_DisplayModalDialog");
   if (!g_f.seq_op) missing = "Engine.SequenceOp";
   else if (g_f.dialog_name < 0) missing = "the name XSeqAct_DisplayModalDialog";
-  else if (!ResolveArray(g_f.seq_op, "OutputLinks", g_f.outputs)) missing = "SequenceOp.OutputLinks";
+  else if (!rf::FindStructArray(g_f.seq_op, "OutputLinks", g_f.outputs)) missing = "SequenceOp.OutputLinks";
   else if (!(rf::FindProp(g_f.outputs.elem, "XLinkName", g_f.link_name) && g_f.link_name.type == "NameProperty") &&
            !(rf::FindProp(g_f.outputs.elem, "LinkDesc", g_f.link_name) && g_f.link_name.type == "StrProperty"))
     missing = "SeqOpOutputLink.XLinkName (or LinkDesc)";
-  else if (!ResolveArray(g_f.outputs.elem, "Links", g_f.links)) missing = "SeqOpOutputLink.Links";
+  else if (!rf::FindStructArray(g_f.outputs.elem, "Links", g_f.links)) missing = "SeqOpOutputLink.Links";
   else if (!rf::FindProp(g_f.links.elem, "LinkedOp", g_f.linked_op) || g_f.linked_op.type != "ObjectProperty")
     missing = "SeqOpOutputInputLink.LinkedOp";
   else if (!rf::FindProp(g_f.links.elem, "InputLinkIdx", g_f.input_idx) || g_f.input_idx.type != "IntProperty")

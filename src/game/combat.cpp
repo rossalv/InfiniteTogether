@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <bit>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -18,11 +17,17 @@
 #include "core/log.h"
 #include "core/paths.h"
 #include "core/safe_read.h"
+#include "game/arena.h"
 #include "game/assign.h"
 #include "game/call.h"
+#include "game/devcmd.h"
+#include "game/gait.h"
 #include "game/game_thread.h"
+#include "game/ident.h"
 #include "game/interp.h"
+#include "game/killers.h"
 #include "game/kismet.h"
+#include "game/steer.h"
 #include "net/net.h"
 #include "ue/layout.h"
 #include "ue/mem.h"
@@ -39,20 +44,21 @@ using ue::reflection::Prop;
 
 // ---- identity -----------------------------------------------------------------------------
 // A pawn we hold: pointer + GObjects index + FName + class, all re-checked before each use
-// (a destroyed pawn's address can be reused by a new one, see PLAN.md Q8).
-struct Ref {
-  uintptr_t ptr{}, cls{};
-  int32_t index{-1}, name{}, number{};
-};
+// (a destroyed pawn's address can be reused by a new one, see PLAN.md Q8; game/ident.h).
+using ident::Capture;
+using ident::Ref;
+using ident::SameRef;
 
 // ---- reflection (resolved once, sampler thread) ---------------------------------------------
 struct Resolved {
   bool ok = false;
-  uintptr_t xpawn = 0, ai_ctrl = 0, liz_ctrl = 0, game_info = 0;
+  uintptr_t xpawn = 0, ai_ctrl = 0, liz_ctrl = 0, game_info = 0, actor = 0;
   Prop controller, health, health_max, shield, loc, rot, archetype, delete_me;
   uint32_t delete_mask = 0;
   Prop instigator;                            // Actor.Instigator (who fires a weapon)
   Prop velocity;                              // Actor.Velocity (optional: copy animation)
+  Prop last_damager;                          // XPawn.LastDamager (optional: the damage log)
+  Prop hit_info;                              // XPawn.LastTakeHitInfo (optional: the damage log)
   const call::Function* freeze = nullptr;     // XPawn.FreezePawn(bEnabled)
   const call::Function* set_loc = nullptr;    // Actor.XSetFloatingLocationAndMoveActor
   const call::Function* set_rot = nullptr;    // Actor.XSetFloatingRotationAndMoveActor
@@ -64,9 +70,7 @@ struct Resolved {
 } r;
 
 bool BoolMask(uintptr_t cls, const char* name, Prop& p, uint32_t& mask) {
-  constexpr uintptr_t kBoolMask = 0x58;  // UBoolProperty::BitMask (docs/offsets.md)
-  return ue::reflection::FindProp(cls, name, p) && p.type == "BoolProperty" && p.elem_size == 4 &&
-         obj::IsValid(p.ptr) && core::SafeRead(p.ptr + kBoolMask, mask) && std::has_single_bit(mask);
+  return ue::reflection::FindBool(cls, name, p, mask);
 }
 
 bool Resolve() {
@@ -81,6 +85,7 @@ bool Resolve() {
   x.game_info = obj::FindByPath("Engine.GameInfo", "Class");
   const uintptr_t object = obj::FindByPath("Core.Object", "Class");
   const uintptr_t actor = obj::FindByPath("Engine.Actor", "Class");
+  x.actor = actor;
   namespace rf = ue::reflection;
   const bool props = x.xpawn && x.ai_ctrl && x.game_info && object && actor &&
                      rf::FindProp(x.xpawn, "Controller", x.controller) &&
@@ -93,6 +98,11 @@ bool Resolve() {
   BoolMask(actor, "bDeleteMe", x.delete_me, x.delete_mask);  // optional
   rf::FindProp(actor, "Instigator", x.instigator);           // optional (client fire block)
   if (!rf::FindProp(actor, "Velocity", x.velocity) || x.velocity.type != "StructProperty") x.velocity = {};
+  if (!rf::FindProp(x.xpawn, "LastDamager", x.last_damager) || x.last_damager.type != "ObjectProperty")
+    x.last_damager = {};
+  if (!rf::FindProp(x.xpawn, "LastTakeHitInfo", x.hit_info) || x.hit_info.type != "StructProperty" ||
+      x.hit_info.elem_size < 8 || x.hit_info.elem_size > 128)
+    x.hit_info = {};
   x.freeze = call::Describe("XCore.XPawn.FreezePawn");
   x.set_loc = call::Describe("Engine.Actor.XSetFloatingLocationAndMoveActor");
   x.set_rot = call::Describe("Engine.Actor.XSetFloatingRotationAndMoveActor");
@@ -121,32 +131,9 @@ bool Resolve() {
   return true;
 }
 
-Ref Capture(uintptr_t o) {
-  Ref a;
-  const auto& l = ue::L();
-  if (!obj::IsValid(o) || !core::SafeRead(o + static_cast<uintptr_t>(l.obj_index), a.index) ||
-      !core::SafeRead(o + static_cast<uintptr_t>(l.obj_name), a.name) ||
-      !core::SafeRead(o + static_cast<uintptr_t>(l.obj_name) + 4, a.number))
-    return {};
-  a.ptr = o;
-  a.cls = obj::ClassOf(o);
-  return a;
-}
-
-// The same object identity (both captured by Capture; no memory read).
-bool SameRef(const Ref& a, const Ref& b) {
-  return a.ptr == b.ptr && a.cls == b.cls && a.index == b.index && a.name == b.name && a.number == b.number;
-}
-
+// Still that pawn, and not being destroyed (Actor.bDeleteMe).
 bool Same(const Ref& a) {
-  if (!a.ptr || !obj::IsValid(a.ptr) || obj::ClassOf(a.ptr) != a.cls) return false;
-  const auto& l = ue::L();
-  int32_t index = -1, name = 0, number = 0;
-  if (!core::SafeRead(a.ptr + static_cast<uintptr_t>(l.obj_index), index) ||
-      !core::SafeRead(a.ptr + static_cast<uintptr_t>(l.obj_name), name) ||
-      !core::SafeRead(a.ptr + static_cast<uintptr_t>(l.obj_name) + 4, number) ||
-      index != a.index || name != a.name || number != a.number)
-    return false;
+  if (!ident::Live(a)) return false;
   if (r.delete_mask) {
     uint32_t flags = 0;
     if (!core::SafeRead(a.ptr + static_cast<uintptr_t>(r.delete_me.offset), flags) ||
@@ -187,6 +174,9 @@ struct Enemy {
   // client's clock (the same snapshot interpolation as the player puppet).
   Interp owned;
   float owned_vel[3] = {};
+  proto::Gait owned_gait;     // protocol 7: how the client's copy walks
+  bool owned_crouched = false;
+  int owned_section = -1;
   ULONGLONG owned_at = 0;  // GetTickCount64 of the newest report (0 = none for this owner)
   // Not dead yet: its pawn vanished (not killed) at this time. Held ~1 s to tell a wave restart
   // (all of them vanish) from a normal removal (send its death).
@@ -202,6 +192,9 @@ struct HostDrive {
   Ref ref;
   Interp track;  // the client's reports
   float vel[3] = {};
+  proto::Gait gait;
+  bool crouched = false;
+  int section = -1;
 };
 
 // What the game thread learns from applying hits, by net id.
@@ -213,7 +206,7 @@ struct HitInfo {
 std::mutex g_mu;  // guards g_hits, g_status, g_killers
 std::vector<Enemy> g_enemies;  // sampler thread only
 std::unordered_map<uint16_t, HitInfo> g_hits;
-std::unordered_map<uintptr_t, uintptr_t> g_killers;  // pawn -> Killer, from XGameInfo.Killed
+Killers g_killers;  // pawn -> Killer, from XGameInfo.Killed (bounded, game/killers.h)
 Status g_status;
 uint16_t g_next_id = 1;
 std::map<std::string, uint16_t> g_order;  // per archetype: how many seen on this map
@@ -240,6 +233,25 @@ int32_t g_wave = 0;
 uint8_t g_wave_phase = 0;
 int g_wave_left = -1;
 uint32_t g_wave_session = 0;
+// Both roles, sampler thread: the game's own wave counter as we last sent it (game/arena.h).
+arena::GameWave g_game_sent;
+uint32_t g_game_sent_session = 0;  // client
+void FillGameWave(proto::WaveState& w, const arena::GameWave& g) {
+  w.game_known = g.known;
+  w.game_active = g.active;
+  w.game_wave = g.wave;
+  w.game_waves = g.waves;
+  w.game_left = g.left;
+}
+arena::GameWave GameWaveOf(const proto::WaveState& w) {
+  arena::GameWave g;
+  g.known = w.game_known;
+  g.active = w.game_active;
+  g.wave = w.game_wave;
+  g.waves = w.game_waves;
+  g.left = w.game_left;
+  return g;
+}
 // Both roles: our own player's life, for PlayerEvent Died/Respawned.
 int g_life = -1;  // -1 unknown, 0 dead, 1 alive
 ULONGLONG g_dead_since = 0;
@@ -304,14 +316,56 @@ void SetNotice(const char* fmt, ...) {
   g_status.notice_ms = GetTickCount64();
 }
 
+// Sampler thread: the other PC's game's own wave counter arrived (protocol 7).
+void NoteOtherWave(const arena::GameWave& g, const char* who) {
+  arena::GameWave before;
+  {
+    std::lock_guard lock(g_mu);
+    before = g_status.other_game;
+    g_status.other_game = g;
+  }
+  if (g.known == before.known && g.wave == before.wave && g.active == before.active) return;
+  if (g.known)
+    LOG_INFO("[combat] the %s's game: wave %d of %d, %s, %d enemies left", who, g.wave, g.waves,
+             g.active ? "active" : "not active", g.left);
+  else
+    LOG_INFO("[combat] the %s's game has no wave counter now (not in an arena)", who);
+}
+
+// Sampler thread, while connected: say so when the two games stay on different waves (each
+// player starts the next wave in their own game, so a short difference is normal).
+void CheckWaves(ULONGLONG now) {
+  static ULONGLONG since = 0;
+  static bool told = false;
+  arena::GameWave a, b;
+  {
+    std::lock_guard lock(g_mu);
+    a = g_status.game;
+    b = g_status.other_game;
+  }
+  if (!(a.known && b.known && a.wave != b.wave && (a.active || b.active))) {
+    since = 0;
+    told = false;
+    return;
+  }
+  if (!since) since = now;
+  if (told || now - since < 8000) return;
+  told = true;
+  SetNotice("the two games are on different waves: wave %d here, wave %d on the other PC", a.wave, b.wave);
+}
+
 // ---- options ([Combat] in InfiniteTogether.ini; the overlay changes and saves them) ----------
 // CopyMode: how a copy of an enemy the OTHER PC runs is held still here (see Hold):
 //   0 freeze (default, verified 2026-12-12): XPawn.FreezePawn; the pose freezes, it slides.
-//   1 freeze + velocity (unverified): also write the other PC's Actor.Velocity every frame, in
-//     the hope that a speed-driven animation blend plays walk/run.
-//   2 suspend + steer (unverified on this build): see SuspendFields. The AI stops deciding but
-//     its animation keeps running and its legs follow the other PC's movement.
+//   1 freeze + velocity: also write the other PC's Actor.Velocity every frame. Kept for old ini
+//     files only (the overlay no longer offers it): a pawn's legs do not follow its Velocity.
+//   2 suspend + steer (the walking copies): see SuspendFields. The AI stops deciding but its
+//     animation keeps running and its legs follow the other PC's movement (game/steer.h,
+//     protocol 7). Suspending and following were seen in game with 0.8.1; the 0.9.0 stops, turns
+//     and gait are to be checked in game (docs/two_pc_test.md).
 //   Older ini files: CopyVelocity=1 means CopyMode 1.
+// CopySteer (default 31, read by game/steer.h): which parts of the steering are on, a bit mask:
+//   1 the other PC's gait, 2 trackers, 4 turn block, 8 manual destination, 16 crouch lift.
 // SuspendDelayMs (default 2500, at most 5000): CopyMode 2 leaves a newly seen local enemy to its
 //   own AI (its weapon blocked) this long first, so it draws its weapon (a pawn held from its
 //   spawn stays empty-handed, per the notes cited at SuspendFields). Melee is not blocked in
@@ -392,7 +446,7 @@ void Reset(const char* why, bool tell = false) {
   g_next_scan = 0;  // look for enemies again at once
   SetHostBlock({});
   std::lock_guard lock(g_mu);
-  g_killers.clear();
+  g_killers.Clear();
   g_hits.clear();
 }
 
@@ -406,11 +460,10 @@ bool OnKilled(uintptr_t self, uintptr_t /*fn*/, void* parms) {
   core::SafeRead(reinterpret_cast<uintptr_t>(parms) + static_cast<uintptr_t>(r.killed_killer), killer);
   core::SafeRead(reinterpret_cast<uintptr_t>(parms) + static_cast<uintptr_t>(r.killed_pawn), pawn);
   if (pawn) {
-    std::lock_guard lock(g_mu);
     // Entries are erased when a tracked enemy's death is sent; kills of pawns we never tracked
-    // stay, so start over if the map ever grows large (an address can be reused: overwrite).
-    if (g_killers.size() >= 256 && !g_killers.count(pawn)) g_killers.clear();
-    g_killers[pawn] = killer;
+    // stay until the table needs room (game/killers.h: old ones go first, never a fresh one).
+    std::lock_guard lock(g_mu);
+    g_killers.Put(pawn, killer, GetTickCount64());
   }
   return true;
 }
@@ -420,7 +473,9 @@ proto::EnemySpawn SpawnMsg(const Enemy& e) {
   m.id = e.id;
   m.archetype = e.archetype;
   m.order = e.order;
-  m.section = 0;  // arena enemies seen so far are all in the main section (see PLAN.md)
+  // Its floating section (-1 if not read; arena enemies seen so far are all in section 0, the
+  // level itself, see PLAN.md). The location is in that space.
+  m.section = steer::SectionOf(e.ref.ptr);
   float loc[3] = {};
   core::SafeCopy(loc, reinterpret_cast<const void*>(e.ref.ptr + static_cast<uintptr_t>(r.loc.offset)), 12);
   for (int i = 0; i < 3; ++i) m.loc[i] = std::isfinite(loc[i]) ? loc[i] : 0.f;
@@ -491,7 +546,7 @@ void HostRestartDetected(const PlayerSnapshot& s, int vanished) {
     std::lock_guard lock(g_mu);
     for (const Enemy& e : g_enemies)
       if (e.vanished_at) {
-        g_killers.erase(e.ref.ptr);
+        g_killers.Erase(e.ref.ptr);
         g_hits.erase(e.id);
       }
   }
@@ -548,7 +603,7 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
       {
         std::lock_guard lock(g_mu);
         auto h = g_hits.find(e.id);
-        killed = g_killers.count(e.ref.ptr) != 0 || (h != g_hits.end() && h->second.client_kill);
+        killed = g_killers.Has(e.ref.ptr) || (h != g_hits.end() && h->second.client_kill);
       }
       if (!killed) e.vanished_at = now;
     }
@@ -562,21 +617,29 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
       proto::EnemyDeath d;
       d.id = e.id;
       uintptr_t killer = 0;
-      bool client = false;
+      bool client = false, game_kill = false;
       {
         std::lock_guard lock(g_mu);
         if (auto h = g_hits.find(e.id); h != g_hits.end()) client = h->second.client_kill;
-        if (auto k = g_killers.find(e.ref.ptr); k != g_killers.end()) killer = k->second;
+        game_kill = g_killers.Has(e.ref.ptr);  // XGameInfo.Killed ran for it (the killer can be none)
+        killer = g_killers.Get(e.ref.ptr);
         // Never needed again (and the address may be reused by a new pawn).
-        g_killers.erase(e.ref.ptr);
+        g_killers.Erase(e.ref.ptr);
         g_hits.erase(e.id);
         ++g_status.deaths_sent;
         if (client) ++g_status.kills_by_client;
+        // How the death showed (PLAN.md open question: do gibbed enemies vanish before their
+        // health reads 0?): the pawn still there, gone after a kill we saw, or just gone.
+        if (same) ++g_status.deaths_seen_dead;
+        else if (game_kill || client) ++g_status.deaths_gone_killed;
+        else ++g_status.deaths_gone;
       }
       d.killer = client ? 1 : (killer && killer == host_pc) ? 0 : 2;
-      if (same || killer || client) g_last_kill = now;
+      if (same || game_kill || client) g_last_kill = now;
       net::SendGame(proto::Encode(d), true);
-      SetLast("enemy #%u died (%s, killer %s)", e.id, same ? "health 0" : "pawn gone",
+      SetLast("enemy #%u died (%s, killer %s)", e.id,
+              same ? (health <= 0.f ? "health 0" : "no controller")
+                   : (game_kill || client) ? "pawn gone after its kill" : "pawn gone, no kill seen",
               d.killer == 1 ? "client" : d.killer == 0 ? "host" : "other");
       continue;
     }
@@ -594,6 +657,13 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
     en.shield = std::isfinite(shield) ? shield : 0.f;
     en.flags = proto::kEnemyAlive;
     ReadVec(e.ref.ptr, r.velocity, en.vel);
+    // Protocol 7: how it walks (for the client's suspended copy), its crouch and its section.
+    // An enemy the client owns is held here and walks as the client says: no gait of ours.
+    const bool led_by_client = e.targets_client && e.owned_at && now - e.owned_at < 1000;
+    const steer::Walk walk = steer::Read(e.ref.ptr, !led_by_client);
+    en.gait = walk.gait;
+    en.section = gait::WireSection(walk.section);
+    if (walk.crouched) en.flags |= proto::kEnemyCrouched;
     // A health drop the client's hits do not explain is the host's (or the world's) doing.
     if (e.prev_health >= 0.f && health < e.prev_health - 0.5f && now - e.hit_by_client > 400)
       e.hit_by_host = now;
@@ -646,6 +716,9 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
           hd.id = e.id;
           hd.track = e.owned;
           std::memcpy(hd.vel, e.owned_vel, sizeof(hd.vel));
+          hd.gait = e.owned_gait;
+          hd.crouched = e.owned_crouched;
+          hd.section = e.owned_section;
           drive.push_back(hd);
         } else if (now >= e.target_since && now - std::max(e.target_since, e.owned_at) > kNoReportMs) {
           // Back off before the next try (after 6, 9, 15, 27, then 30 s): a client with no copy of this
@@ -674,10 +747,12 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
     g_host_drive = std::move(drive);
     g_host_drive_on = true;
   }
-  // Wave state from what we see (the game's own wave counter is not read yet): a wave starts
-  // when enemies appear and is cleared when the last one dies. Restart: every tracked enemy
-  // vanished at once without dying (the level was reset), see PLAN.md Phase 6.
+  // Wave state from what we see: a wave starts when enemies appear and is cleared when the last
+  // one dies. Restart: every tracked enemy vanished at once without dying (the level was reset),
+  // see PLAN.md Phase 6. The game's own counter (game/arena.h, protocol 7) is sent along and
+  // shown next to it; restarts are still detected from the enemies.
   {
+    const arena::GameWave game = arena::ReadGameWave(s.pc);
     const bool killed_now = now - g_last_kill < kVanishHoldMs + 500;
     // Live enemies that were already there when the first pawn vanished: a restart's new wave
     // can be found by the scan in the same tick and must not hide the reset of the old one.
@@ -705,17 +780,28 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
       vanished = 0;
       live.clear();  // pointers into g_enemies are stale after the erase
     }
-    if (phase != g_wave_phase || alive != g_wave_left || ns.session != g_wave_session) {
+    if (phase != g_wave_phase || alive != g_wave_left || ns.session != g_wave_session ||
+        !game.SameWave(g_game_sent)) {
+      if (game.known && (game.wave != g_game_sent.wave || game.active != g_game_sent.active || !g_game_sent.known))
+        LOG_INFO("[combat] the game's wave counter: wave %d of %d, %s, %d enemies left (the mod counts wave %d, "
+                 "%d alive)", game.wave, game.waves, game.active ? "active" : "not active", game.left, g_wave, alive);
       g_wave_phase = phase;
       g_wave_left = alive;
       g_wave_session = ns.session;
+      g_game_sent = game;
       proto::WaveState w;
       w.arena = s.map;
       w.wave = g_wave;
       w.phase = phase;
       w.enemies_left = alive;
+      FillGameWave(w, game);
       net::SendGame(proto::Encode(w), true);
     }
+    std::lock_guard lock(g_mu);
+    g_status.wave = g_wave;
+    g_status.wave_phase = phase;
+    g_status.wave_left = alive;
+    g_status.game = game;
   }
   // Dead enemies are forgotten once announced; their ids are never reused.
   std::erase_if(g_enemies, [](const Enemy& e) { return !e.alive; });
@@ -911,8 +997,16 @@ void HandleClientMessages(uintptr_t pc, const std::string& map) {
         pose.yaw = o.yaw;
         e->owned.Push(os.time_ms, m.recv_ms, pose);
         std::memcpy(e->owned_vel, o.vel, sizeof(o.vel));
+        e->owned_gait = o.gait;
+        e->owned_crouched = (o.flags & proto::kEnemyCrouched) != 0;
+        e->owned_section = o.section;
         e->owned_at = now;
       }
+      continue;
+    }
+    if (type == proto::Type::WaveState) {  // protocol 7: the client's game's own wave counter
+      proto::WaveState w;
+      if (proto::Decode(m.data(), m.size(), w)) NoteOtherWave(GameWaveOf(w), "client");
       continue;
     }
     if (type == proto::Type::PlayerEvent) {
@@ -969,6 +1063,9 @@ struct Sample {
 struct Copy {  // sampler thread
   uint16_t id = 0;
   float vel[3] = {};  // the host's Actor.Velocity for it (copy animation)
+  proto::Gait gait;   // protocol 7: how the host's enemy walks, whether it crouches, its section
+  bool crouched = false;
+  int section = -1;
   Interp track;       // host positions on the host's clock (EnemyStates.time_ms)
   std::string archetype;
   uint16_t order = 0;
@@ -1001,6 +1098,9 @@ struct Drive {
   bool dead = false;
   bool targets_client = false;
   float vel[3] = {};
+  proto::Gait gait;
+  bool crouched = false;
+  int section = -1;
   Interp track;
 };
 
@@ -1044,65 +1144,33 @@ void Freeze(uintptr_t pawn, bool on) {
   call::Invoke(pawn, pr);
 }
 
-// ---- suspended copies (CopyMode 2, Phase 6, UNVERIFIED on this exe) --------------------------
+// ---- suspended copies (CopyMode 2, Phase 6) --------------------------------------------------
 // Source: the published notes of another BioShock Infinite co-op project, verified there on a
-// different exe build (Steam build 10404041), so every name below is looked up by reflection
-// and the mode falls back to freezing if any core one is missing:
-//   https://github.com/cranebeaker/coop-anything (games/bioshock-infinite/NOTES.md, "v18" and
-//   "v24": "brainless enemies on the client", "Enemy locomotion, stops and turns").
+// different exe build (Steam build 10404041), so every name is looked up by reflection and the
+// mode falls back to freezing if a core one is missing:
+//   https://github.com/cranebeaker/coop-anything (games/bioshock-infinite/NOTES.md, "v18":
+//   "brainless enemies on the client").
 // - XAIController.bIsSuspended = true and the pawn's Physics = 0 (PHYS_None): the AI stops
-//   deciding (no moves, no targets, no shots) but the Morpheme animation keeps running.
-// - Writing Velocity does not make a pawn walk; its legs follow its movement model,
-//   XPawn.ActionModel.MovementModel: moving = bManualSteeringMode with TargetLocation about 1 s
-//   ahead along the velocity, plus the pawn's Acceleration; idle = HasArrived and
-//   bMovementIsFrozen, zero Acceleration.
-// - Not done here yet (the notes do it): the other PC's pedal type / move type / intent and a
-//   "braking" bit, clearing ActionModel.FaceTracker.TrackTargetEntries (else it keeps turning
-//   toward the target its AI had), turn-in-place thresholds. The first run logs every field of
-//   the movement model so the next step can use the real names.
+//   deciding (no moves, no targets, no shots) but the Morpheme animation keeps running. Seen
+//   working on this exe 2026-12-12 (0.8.1 control run).
+// - Its legs follow its movement model, which game/steer.h writes every frame from what the
+//   other PC sends (protocol 7: walking or braking, pedal, move type), together with the
+//   trackers and the turn thresholds that would otherwise turn it on the spot.
 struct SuspendFields {
   int state = 0;  // 0 not tried, 1 ok, -1 missing (CopyMode 2 then freezes instead)
   Prop suspended;  // XAIController.bIsSuspended (BoolProperty)
   uint32_t suspended_mask = 0;
   uintptr_t suspended_cls = 0;  // the class declaring it: a controller is written only if it is one
   Prop physics;            // Actor.Physics (ByteProperty)
-  Prop accel;              // Actor.Acceleration (Vector)
-  // Steering (optional: without it a suspended copy still slides, but animated in place).
-  bool steer = false;
-  Prop action_model;           // XPawn.ActionModel (ObjectProperty)
-  Prop movement;               // <action model class>.MovementModel (object, or inline struct)
-  uintptr_t movement_cls = 0;  // the class declaring MovementModel: an action model must be one
-  bool movement_is_object = false;
-  Prop arrived, frozen, manual, target;  // in the movement model
-  uint32_t arrived_mask = 0, frozen_mask = 0, manual_mask = 0;
-  uintptr_t mm_cls[4] = {};    // movement model object: the classes declaring those four
 };
 SuspendFields g_sf;  // game thread
 
-constexpr uintptr_t kPropTargetOff = 0x58;  // UObjectProperty::PropertyClass / UStructProperty::Struct
-                                            // (right after UProperty, like UBoolProperty::BitMask)
-
-// The offsets above were found on the first pawn's objects. Other enemy types (Handyman,
-// Fireman, Patriot) may use other controller, action model or movement model classes: every
-// write first checks that the object is of the class that declares the field.
+// The offset above was found on XAIController (or the first pawn's controller class). Other
+// enemy types (Handyman, Fireman, Patriot) may use other controller classes: every write first
+// checks that the controller is of the class that declares the field.
 bool CtrlOk(uintptr_t ctrl) {
   return ctrl && g_sf.suspended_cls && obj::IsValid(ctrl) &&
          ue::reflection::IsA(obj::ClassOf(ctrl), g_sf.suspended_cls);
-}
-
-// The movement model of `pawn`: an object, or the inline struct's address. 0 if none, or if
-// its classes are not the ones the steering fields were found on.
-uintptr_t MovementBase(uintptr_t pawn) {
-  if (!g_sf.steer) return 0;
-  const uintptr_t am = Field<uintptr_t>(pawn, g_sf.action_model);
-  if (!am || !obj::IsValid(am) || !ue::reflection::IsA(obj::ClassOf(am), g_sf.movement_cls)) return 0;
-  if (!g_sf.movement_is_object) return am + static_cast<uintptr_t>(g_sf.movement.offset);
-  const uintptr_t mm = Field<uintptr_t>(am, g_sf.movement);
-  if (!mm || !obj::IsValid(mm)) return 0;
-  const uintptr_t c = obj::ClassOf(mm);
-  for (const uintptr_t d : g_sf.mm_cls)
-    if (!ue::reflection::IsA(c, d)) return 0;
-  return mm;
 }
 
 // Game thread, once (on the first pawn that has a controller).
@@ -1113,57 +1181,18 @@ bool ResolveSuspend(uintptr_t pawn) {
   if (!ctrl || !obj::IsValid(ctrl)) return false;  // try again on the next pawn
   SuspendFields f;
   f.state = -1;
-  const uintptr_t actor = obj::FindByPath("Engine.Actor", "Class");
   // On XAIController (every enemy controller is one, see IsEnemyController), else on this
   // controller's own class.
   const bool found = BoolMask(r.ai_ctrl, "bIsSuspended", f.suspended, f.suspended_mask) ||
                      BoolMask(obj::ClassOf(ctrl), "bIsSuspended", f.suspended, f.suspended_mask);
   if (found) f.suspended_cls = obj::OuterOf(f.suspended.ptr);
   // Not CtrlOk(): it reads g_sf, which is only filled in at the end of this function.
-  if (found && actor && f.suspended_cls && rf::IsA(obj::ClassOf(ctrl), f.suspended_cls)) {
-    const bool core = rf::FindProp(actor, "Physics", f.physics) && f.physics.type == "ByteProperty" &&
-                      rf::FindProp(actor, "Acceleration", f.accel) && f.accel.elem_size == 12;
-    if (core) f.state = 1;
-  }
-  if (f.state > 0 && rf::FindProp(r.xpawn, "ActionModel", f.action_model) && f.action_model.type == "ObjectProperty") {
-    const uintptr_t am = Field<uintptr_t>(pawn, f.action_model);
-    uintptr_t mm_struct = 0;
-    if (am && obj::IsValid(am) && rf::FindProp(obj::ClassOf(am), "MovementModel", f.movement)) {
-      f.movement_cls = obj::OuterOf(f.movement.ptr);
-      if (f.movement.type == "ObjectProperty") {
-        f.movement_is_object = true;
-        const uintptr_t mm = Field<uintptr_t>(am, f.movement);
-        if (mm && obj::IsValid(mm)) mm_struct = obj::ClassOf(mm);
-      } else if (f.movement.type == "StructProperty") {
-        uintptr_t st = 0;  // the struct's UScriptStruct, validated as a live ScriptStruct object
-        if (core::SafeRead(f.movement.ptr + kPropTargetOff, st) && st && obj::IsValid(st) &&
-            obj::NameOf(obj::ClassOf(st)) == "ScriptStruct")
-          mm_struct = st;
-      }
-    }
-    if (mm_struct && f.movement_cls) {
-      LOG_INFO("[combat] suspend: movement model %s (%s), its fields:", obj::NameOf(mm_struct).c_str(),
-               f.movement.type.c_str());
-      rf::ForEachProp(mm_struct, true, [](const Prop& p) {
-        LOG_INFO("[combat]   +0x%X %s %s", p.offset, p.type.c_str(), p.name.c_str());
-        return true;
-      });
-      f.steer = BoolMask(mm_struct, "HasArrived", f.arrived, f.arrived_mask) &&
-                BoolMask(mm_struct, "bMovementIsFrozen", f.frozen, f.frozen_mask) &&
-                BoolMask(mm_struct, "bManualSteeringMode", f.manual, f.manual_mask) &&
-                rf::FindProp(mm_struct, "TargetLocation", f.target) && f.target.elem_size == 12;
-      if (f.steer && f.movement_is_object) {
-        const Prop* ps[4] = {&f.arrived, &f.frozen, &f.manual, &f.target};
-        for (int i = 0; i < 4; ++i) {
-          f.mm_cls[i] = obj::OuterOf(ps[i]->ptr);
-          if (!f.mm_cls[i]) f.steer = false;
-        }
-      }
-    }
-  }
-  LOG_INFO("[combat] suspend mode: %s (bIsSuspended %s, steering %s)",
+  if (found && r.actor && f.suspended_cls && rf::IsA(obj::ClassOf(ctrl), f.suspended_cls) &&
+      rf::FindProp(r.actor, "Physics", f.physics) && f.physics.type == "ByteProperty")
+    f.state = 1;
+  LOG_INFO("[combat] suspend mode: %s (bIsSuspended %s, Physics %s)",
            f.state > 0 ? "available" : "NOT available, copies are frozen instead",
-           f.suspended.offset >= 0 ? "found" : "missing", f.steer ? "found" : "missing");
+           f.suspended.offset >= 0 ? "found" : "missing", f.physics.offset >= 0 ? "found" : "missing");
   g_sf = f;
   return g_sf.state > 0;
 }
@@ -1184,6 +1213,7 @@ struct Held {
   uint8_t physics = 1;  // its Physics before suspending (PHYS_Walking)
   Ref ref;              // the pawn (its address can be reused by a new pawn)
   Ref ctrl;             // the controller we suspended
+  steer::State steer;   // suspended: what game/steer.h wrote on it (undone when it is let go)
 };
 std::unordered_map<uintptr_t, Held> g_held;
 
@@ -1213,14 +1243,9 @@ void Suspend(uintptr_t pawn, Held& h, bool on) {
   const bool alive = Field<float>(pawn, r.health) > 0.f && Field<uintptr_t>(pawn, r.controller) != 0;
   if (alive && Field<uint8_t>(pawn, g_sf.physics) == 0)
     core::SafeWrite(pawn + static_cast<uintptr_t>(g_sf.physics.offset), h.physics);
-  // No leftover steering: it stops where it is, and its movement model goes back to the AI.
-  const float zero[3] = {0.f, 0.f, 0.f};
-  core::SafeWriteBytes(reinterpret_cast<void*>(pawn + static_cast<uintptr_t>(g_sf.accel.offset)), zero, sizeof(zero));
-  if (const uintptr_t mm = MovementBase(pawn)) {
-    WriteBit(mm, g_sf.manual, g_sf.manual_mask, false);
-    WriteBit(mm, g_sf.frozen, g_sf.frozen_mask, false);
-    WriteBit(mm, g_sf.arrived, g_sf.arrived_mask, true);
-  }
+  // No leftover steering: it stops where it is, and its movement model, trackers and
+  // acceleration go back to the AI.
+  steer::Release(pawn, h.steer);
 }
 
 // Game thread: hold a copy still (on) or let it run on our AI (off), the CopyMode way. Called
@@ -1258,30 +1283,66 @@ void Hold(uintptr_t pawn, bool on) {
   if (!want) g_held.erase(it);
 }
 
-bool IsSuspended(uintptr_t pawn) {
+// Game thread, every frame for a suspended copy: its legs follow the other PC's movement
+// (game/steer.h). `loc`, `yaw`: where the copy was just put; `vel`, `gait`: the other PC's.
+void Steer(uintptr_t pawn, const float loc[3], const float vel[3], int32_t yaw, const proto::Gait& gait,
+           ULONGLONG now) {
   auto it = g_held.find(pawn);
-  return it != g_held.end() && it->second.how == 2;
+  if (it == g_held.end() || it->second.how != 2) return;
+  steer::Input in;
+  std::memcpy(in.loc, loc, sizeof(in.loc));
+  std::memcpy(in.vel, vel, sizeof(in.vel));
+  in.yaw = yaw;
+  in.gait = gait;
+  steer::Apply(pawn, it->second.steer, in, now);
 }
+// A suspended copy that could not be put where the other PC has its enemy: it stands.
+void Stand(uintptr_t pawn, ULONGLONG now) {
+  const float here[3] = {}, still[3] = {};
+  proto::Gait braking;
+  braking.flags = proto::kGaitAccel | proto::kGaitBraking;
+  Steer(pawn, here, still, 0, braking, now);  // standing: the position and the yaw are not used
+}
+void SteerFrame() { steer::EndFrame(GetTickCount64()); }  // game thread, once per frame
 
-// Game thread, every frame for a suspended copy: steer its legs from the other PC's velocity.
-void Steer(uintptr_t pawn, const float loc[3], const float vel[3]) {
-  if (!g_sf.steer || !IsSuspended(pawn)) return;
-  const uintptr_t mm = MovementBase(pawn);
-  if (!mm) return;
-  const float vx = std::isfinite(vel[0]) ? vel[0] : 0.f, vy = std::isfinite(vel[1]) ? vel[1] : 0.f;
-  const float speed = std::sqrt(vx * vx + vy * vy);
-  const bool moving = speed > 40.f;  // u/s; enemies walk at 150+, idle drift stays below
-  WriteBit(mm, g_sf.manual, g_sf.manual_mask, moving);
-  WriteBit(mm, g_sf.arrived, g_sf.arrived_mask, !moving);
-  WriteBit(mm, g_sf.frozen, g_sf.frozen_mask, !moving);
-  float a[3] = {0.f, 0.f, 0.f};
-  if (moving) {
-    const float t[3] = {loc[0] + vx, loc[1] + vy, loc[2]};  // 1 s ahead
-    core::SafeWriteBytes(reinterpret_cast<void*>(mm + static_cast<uintptr_t>(g_sf.target.offset)), t, sizeof(t));
-    a[0] = vx / speed * 2048.f;  // UE3's usual AccelRate
-    a[1] = vy / speed * 2048.f;
+// Game thread: put a copy where the other PC has its enemy. `section`: the sender's floating
+// section for `loc` (-1: not sent). `crouched`: the sender's enemy crouches (a standing copy is
+// raised, gait.h CrouchLift). `yaw` null: its rotation is left alone. False if it was not moved
+// (the enemy is in a floating section our copy is not in: moving an actor into a section that
+// does not exist here could crash the game, so the copy stays where it is).
+bool MoveCopy(uintptr_t pawn, uint16_t id, const float loc[3], int section, bool crouched, const int32_t* yaw) {
+  if (!r.set_loc) return false;
+  const int here = steer::SectionOf(pawn);
+  const int to = gait::MoveSection(section, here);
+  if (to < 0) {
+    static std::unordered_map<uint16_t, int> told;  // enemy -> the section we last logged
+    if (told.size() > 256) told.clear();
+    auto [it, fresh] = told.try_emplace(id, -1);
+    if (fresh || it->second != section) {
+      it->second = section;
+      LOG_WARN("[combat] enemy #%u is in floating section %d on the other PC, our copy in %d: not moved", id,
+               section, here);
+    }
+    return false;
   }
-  core::SafeWriteBytes(reinterpret_cast<void*>(pawn + static_cast<uintptr_t>(g_sf.accel.offset)), a, sizeof(a));
+  struct Floating {  // Engine.XFloatingMath.XFloatingPosition
+    float x, y, z;
+    int32_t section;
+  } fp{loc[0], loc[1], loc[2] + steer::CrouchLift(pawn, crouched), to};
+  call::Params l(*r.set_loc);
+  bool set = l.SetAt(0, fp);
+  if (!set && to == 0) {  // a 12-byte parameter (not seen): it can only mean the level itself
+    struct V { float x, y, z; } v{fp.x, fp.y, fp.z};
+    set = l.SetAt(0, v);
+  }
+  if (!set) return false;
+  call::Invoke(pawn, l);
+  if (yaw && r.set_rot) {
+    call::Params q(*r.set_rot);
+    struct R { int32_t p, y, r; } rr{0, *yaw, 0};
+    if (q.SetAt(0, rr)) call::Invoke(pawn, q);
+  }
+  return true;
 }
 
 // Game thread, inside ProcessEvent: a frozen enemy's weapon must not fire (recon 2026-12-12:
@@ -1497,16 +1558,14 @@ void ClientFrame() {
         g.last_snap = now;
         LOG_WARN("[combat] client: our copy of enemy #%u is far from the host's: moved back", d.id);
       }
-      call::Params l(*r.set_loc), q(*r.set_rot);
-      const int32_t rot[3] = {0, yaw, 0};
-      struct V { float x, y, z; } v{loc[0], loc[1], loc[2]};
-      struct R { int32_t p, y, r; } rr{rot[0], rot[1], rot[2]};
-      if (l.SetAt(0, v)) call::Invoke(p, l);
-      // A copy that fights us turns to aim at us itself; only the frozen ones copy the yaw.
-      if (!d.targets_client && q.SetAt(0, rr)) call::Invoke(p, q);
-      if (!d.targets_client) {
-        WriteVelocity(p, d.vel);  // CopyMode 1
-        Steer(p, loc, d.vel);     // CopyMode 2
+      // A copy that fights us turns to aim at us itself; only the held ones copy the yaw.
+      const bool moved = MoveCopy(p, d.id, loc, d.section, d.crouched, d.targets_client ? nullptr : &yaw);
+      if (d.targets_client) continue;
+      if (moved) {
+        WriteVelocity(p, d.vel);                    // CopyMode 1
+        Steer(p, loc, d.vel, yaw, d.gait, now);     // CopyMode 2
+      } else {
+        Stand(p, now);  // not moved (another floating section): it must not walk on the spot
       }
     }
   }
@@ -1538,7 +1597,7 @@ LocalScan ScanLocal(const std::string& map) {
     bool killed = false;  // XGameInfo.Killed saw it die here (OnKilled runs in both roles)
     {
       std::lock_guard lock(g_mu);
-      killed = g_killers.erase(l.ref.ptr) != 0;
+      killed = g_killers.Erase(l.ref.ptr);
     }
     if (gone) {
       // Destroyed while alive at the last scan. A copy the host had killed, or one our game
@@ -1637,6 +1696,7 @@ void HandleHostMessages(const std::string& map) {
         c.order = e.order;
         c.health_max = e.health_max;
         c.dead = false;
+        if (c.samples == 0) c.section = e.section;
         if (c.samples == 0) {
           c.b.t = now;
           std::memcpy(c.b.loc, e.loc, sizeof(c.b.loc));
@@ -1664,6 +1724,9 @@ void HandleHostMessages(const std::string& map) {
           c.shield = e.shield;
           c.acked = e.last_hit_seq;
           std::memcpy(c.vel, e.vel, sizeof(c.vel));
+          c.gait = e.gait;
+          c.crouched = (e.flags & proto::kEnemyCrouched) != 0;
+          c.section = e.section;
           Pose pose;
           std::memcpy(pose.loc, e.loc, sizeof(pose.loc));
           pose.yaw = e.yaw;
@@ -1695,10 +1758,13 @@ void HandleHostMessages(const std::string& map) {
       case proto::Type::WaveState: {
         proto::WaveState w;
         if (!proto::Decode(m.data(), m.size(), w)) break;
-        std::lock_guard lock(g_mu);
-        g_status.wave = w.wave;
-        g_status.wave_phase = w.phase;
-        g_status.wave_left = w.enemies_left;
+        {
+          std::lock_guard lock(g_mu);
+          g_status.wave = w.wave;
+          g_status.wave_phase = w.phase;
+          g_status.wave_left = w.enemies_left;
+        }
+        NoteOtherWave(GameWaveOf(w), "host");
         break;
       }
       case proto::Type::PlayerEvent: {
@@ -1732,6 +1798,11 @@ void SendOwned() {
     core::SafeCopy(rot, reinterpret_cast<const void*>(p + static_cast<uintptr_t>(r.rot.offset)), 12);
     o.yaw = rot[1];
     ReadVec(p, r.velocity, o.vel);
+    // Protocol 7: how our copy walks (for the host's held pawn), its crouch and its section.
+    const steer::Walk walk = steer::Read(p, true);
+    o.gait = walk.gait;
+    o.section = gait::WireSection(walk.section);
+    if (walk.crouched) o.flags |= proto::kEnemyCrouched;
     os.enemies.push_back(o);
     if (os.enemies.size() == proto::kMaxEnemiesPerPacket) flush();
   }
@@ -1741,13 +1812,30 @@ void SendOwned() {
 // `has_pawn` false: a short gap (death screen, loading) keeps everything; host messages are
 // still handled (a reliable message taken late is better than one dropped) and the game thread
 // keeps applying host deaths, but nothing local is scanned, paired or reported.
-void ClientTick(const PlayerSnapshot& s, bool has_pawn) {
+void ClientTick(const PlayerSnapshot& s, bool has_pawn, uint32_t session) {
   if (!s.map.empty() && s.map != g_map) {
     ClientReset("map change");
     g_map = s.map;
   }
   HandleHostMessages(s.map);
   const ULONGLONG now = GetTickCount64();
+  // Protocol 7: our game's own wave counter goes to the host (on a change, and to a new host).
+  {
+    const arena::GameWave game = arena::ReadGameWave(s.has_pc ? s.pc : 0);
+    if (!game.SameWave(g_game_sent) || session != g_game_sent_session) {
+      if (game.known && (game.wave != g_game_sent.wave || game.active != g_game_sent.active || !g_game_sent.known))
+        LOG_INFO("[combat] the game's wave counter: wave %d of %d, %s, %d enemies left", game.wave, game.waves,
+                 game.active ? "active" : "not active", game.left);
+      g_game_sent = game;
+      g_game_sent_session = session;
+      proto::WaveState w;
+      w.arena = s.map;
+      FillGameWave(w, game);
+      net::SendGame(proto::Encode(w), true);
+    }
+    std::lock_guard lock(g_mu);
+    g_status.game = game;
+  }
   if (has_pawn && now >= g_next_local_scan) {
     g_next_local_scan = now + 1000;
     const LocalScan ls = ScanLocal(s.map);
@@ -1788,6 +1876,9 @@ void ClientTick(const PlayerSnapshot& s, bool has_pawn) {
     d.dead = c.dead;
     d.targets_client = c.targets_client;
     std::memcpy(d.vel, c.vel, sizeof(d.vel));
+    d.gait = c.gait;
+    d.crouched = c.crouched;
+    d.section = c.section;
     d.track = c.track;
     drive.push_back(d);
   }
@@ -1855,13 +1946,12 @@ void HostFrame() {
       }
       Pose pose;
       if (!r.set_loc || !r.set_rot || !d.track.Sample(net::NowMs(), pose)) continue;
-      call::Params l(*r.set_loc), q(*r.set_rot);
-      struct V { float x, y, z; } v{pose.loc[0], pose.loc[1], pose.loc[2]};
-      struct R { int32_t p, y, r; } rr{0, pose.yaw, 0};
-      if (l.SetAt(0, v)) call::Invoke(p, l);
-      if (q.SetAt(0, rr)) call::Invoke(p, q);
-      WriteVelocity(p, d.vel);              // CopyMode 1
-      Steer(p, pose.loc, d.vel);            // CopyMode 2
+      if (!MoveCopy(p, d.id, pose.loc, d.section, d.crouched, &pose.yaw)) {
+        Stand(p, now);  // not moved (another floating section): it must not walk on the spot
+        continue;
+      }
+      WriteVelocity(p, d.vel);                               // CopyMode 1
+      Steer(p, pose.loc, d.vel, pose.yaw, d.gait, now);      // CopyMode 2
     }
   }
   for (auto it = g_host_frozen.begin(); it != g_host_frozen.end();) {
@@ -1889,6 +1979,9 @@ void HostOff() {
 // Both roles, sampler thread: tell the other PC when our player dies and comes back.
 void TrackLife(const PlayerSnapshot& s) {
   static int votes = 0;  // samples in a row that disagree with g_life
+  // What becomes of our pawn when we die (PLAN.md open question): logged, nothing depends on it.
+  static Ref dead_pawn;
+  static bool gone_logged = false;
   const bool alive = s.has_pawn && s.has_health && s.health > 0.f;
   const int life = alive ? 1 : 0;
   const ULONGLONG now = GetTickCount64();
@@ -1896,6 +1989,11 @@ void TrackLife(const PlayerSnapshot& s) {
     g_life = life;
     votes = 0;
     return;
+  }
+  if (g_life == 0 && dead_pawn.ptr && !gone_logged && !Same(dead_pawn)) {
+    gone_logged = true;
+    LOG_INFO("[combat] dead: our pawn was destroyed %.1f s after we died",
+             static_cast<double>(now - g_dead_since) / 1000.0);
   }
   // "No pawn" also happens in menus and loading screens: only report a death we saw (health
   // reached 0), and a respawn after one.
@@ -1916,8 +2014,125 @@ void TrackLife(const PlayerSnapshot& s) {
   }
   ev.map = s.map;
   net::SendGame(proto::Encode(ev), true);
-  if (!alive) g_dead_since = now;
-  SetLast("we %s", alive ? "are alive again" : "died");
+  if (!alive) {
+    g_dead_since = now;
+    dead_pawn = Capture(s.pawn);
+    gone_logged = false;
+    SetLast("we died");
+    return;
+  }
+  const char* pawn = !dead_pawn.ptr                                   ? "pawn at death not known"
+                     : (s.pawn == dead_pawn.ptr && Same(dead_pawn))  ? "the same pawn"
+                     : Same(dead_pawn)                                ? "a new pawn; the old one still exists"
+                                                                      : "a new pawn; the old one is gone";
+  SetLast("we are alive again after %.1f s (%s)", static_cast<double>(now - g_dead_since) / 1000.0, pawn);
+  dead_pawn = {};
+}
+
+// Both roles, sampler thread: the damage log. When our player is hit, say who did it
+// (XPawn.LastDamager) and how that enemy is held here. An enemy this PC's AI runs against our
+// player may hurt us (a melee enemy given to the client must: PLAN.md Phase 6); a copy that only
+// follows the other PC (frozen or suspended, weapon blocked) must not.
+void TrackDamage(const PlayerSnapshot& s, bool we_host) {
+  static Ref pawn;
+  static float last_h = -1, last_s = -1;
+  static uint8_t last_info[128] = {};
+  static ULONGLONG next_log = 0;
+  static uint32_t skipped = 0;
+  if (!s.has_pawn || !s.has_health || !obj::IsValid(s.pawn)) {
+    pawn = {};
+    return;
+  }
+  float shield = Field<float>(s.pawn, r.shield);
+  if (!std::isfinite(shield) || shield < 0.f) shield = 0.f;
+  // XPawn.LastTakeHitInfo changes with every hit, also while the dev "god" mode refills the
+  // health between our samples, so a hit is seen in scripted tests too.
+  uint8_t info[128] = {};
+  const size_t info_size = r.hit_info.offset >= 0 ? static_cast<size_t>(r.hit_info.elem_size) : 0;
+  if (info_size)
+    core::SafeCopy(info, reinterpret_cast<const void*>(s.pawn + static_cast<uintptr_t>(r.hit_info.offset)), info_size);
+  if (pawn.ptr != s.pawn || !Same(pawn)) {  // a new pawn: start from its values
+    pawn = Capture(s.pawn);
+    last_h = s.health;
+    last_s = shield;
+    std::memcpy(last_info, info, sizeof(info));
+    return;
+  }
+  const float dh = last_h - s.health, ds = last_s - shield;
+  // Without a drop, a changed hit record only counts while the dev "god" mode refills us (it
+  // hides the drop), and not when the game merely cleared the record.
+  const bool new_info = info_size && devcmd::GodOn() && std::memcmp(last_info, info, info_size) != 0 &&
+                        std::any_of(info, info + info_size, [](uint8_t b) { return b != 0; });
+  last_h = s.health;
+  last_s = shield;
+  std::memcpy(last_info, info, sizeof(info));
+  const bool drop = dh > 0.5f || ds > 0.5f;
+  if (!drop && !new_info) return;
+  // Who: the pawn or the controller of an enemy we know.
+  const uintptr_t who = r.last_damager.offset >= 0 ? Field<uintptr_t>(s.pawn, r.last_damager) : 0;
+  const bool who_ok = who && who != s.pawn && who != s.pc && obj::IsValid(who);
+  char desc[200] = "something else";
+  int kind = 2;  // 0 an enemy this PC runs against us, 1 a copy that only follows the other PC, 2 other
+  bool melee = false;
+  float dist = -1;
+  auto matches = [&](const Ref& ref) {
+    return ref.ptr && Same(ref) && (ref.ptr == who || Field<uintptr_t>(ref.ptr, r.controller) == who);
+  };
+  auto away = [&](const Ref& ref) {
+    float loc[3] = {};
+    ReadVec(ref.ptr, r.loc, loc);
+    return std::sqrt(Dist2(loc, s.location));
+  };
+  if (who_ok && we_host) {
+    for (const Enemy& e : g_enemies) {
+      if (!matches(e.ref)) continue;
+      const bool led_by_client = e.targets_client && e.owned_at != 0;
+      kind = led_by_client ? 1 : 0;
+      melee = e.archetype.find("Melee") != std::string::npos;
+      dist = away(e.ref);
+      std::snprintf(desc, sizeof(desc), "enemy #%u %s (%s)", e.id, e.archetype.c_str(),
+                    led_by_client ? "the client's: held here, should NOT hurt us" : "ours");
+      break;
+    }
+  } else if (who_ok) {
+    for (const LocalEnemy& l : g_locals) {
+      if (!matches(l.ref)) continue;
+      melee = l.archetype.find("Melee") != std::string::npos;
+      dist = away(l.ref);
+      kind = 1;
+      const Copy* copy = nullptr;
+      for (const auto& [id, c] : g_copies)
+        if (c.local.ptr == l.ref.ptr && !c.dead) copy = &c;
+      if (copy && copy->targets_client) kind = 0;
+      if (copy)
+        std::snprintf(desc, sizeof(desc), "our copy of host enemy #%u %s (%s)", copy->id, l.archetype.c_str(),
+                      kind == 0 ? "given to us: fights us" : "the host's: held here, should NOT hurt us");
+      else
+        std::snprintf(desc, sizeof(desc), "local enemy %s (not paired with a host enemy, should NOT hurt us)",
+                      l.archetype.c_str());
+      break;
+    }
+  }
+  if (kind == 2 && who_ok) std::snprintf(desc, sizeof(desc), "%s", obj::FullName(who).substr(0, 150).c_str());
+  {
+    std::lock_guard lock(g_mu);
+    ++g_status.dmg_hits;
+    if (kind == 0) ++g_status.dmg_ours;
+    else if (kind == 1) ++g_status.dmg_held;
+    if (melee && kind != 2) ++g_status.dmg_melee;
+  }
+  const ULONGLONG now = GetTickCount64();
+  if (now < next_log) {  // at most 4 lines a second
+    ++skipped;
+    return;
+  }
+  next_log = now + 250;
+  char more[40] = "";
+  if (skipped) std::snprintf(more, sizeof(more), " (+%u hits not logged)", skipped);
+  skipped = 0;
+  LOG_INFO("[combat] we were hit: health %.0f (-%.0f), shield %.0f (-%.0f)%s, by %s%s, %.0f units away%s",
+           s.health, std::max(dh, 0.f), shield, std::max(ds, 0.f), drop ? "" : " (no drop seen: god mode)", desc,
+           melee ? " [melee]" : "", dist, more);
 }
 
 // Both roles: who killed whom (host: death messages; client: a killed pawn is not a restart).
@@ -1993,6 +2208,9 @@ void RunRestarts(const PlayerSnapshot& s, bool connected) {
     SetNotice("not restarted: a game box is open here. Close it, then press \"Restart the arena on both PCs\"");
     return;
   }
+  if (found && step.found > 1)
+    LOG_WARN("[combat] %d \"Restart room\" steps are loaded (one per arena is expected): the first is used, %s",
+             step.found, step.path.c_str());
   if (found)
     LOG_INFO("[combat] restarting the arena here (%s): the arena's \"Restart room\" step",
              g_pending_restart_why.c_str());
@@ -2016,7 +2234,10 @@ void Tick(const PlayerSnapshot& s) {
   {
     std::lock_guard lock(g_mu);
     if (g_status.role != role) g_status.role = role;
+    if (!connected) g_status.other_game = {};
   }
+  // The copy-steering fields (and, while copies walk, the turn actions) are found on this thread.
+  if (connected) steer::Tick();
   // A restart window stays open while we have no pawn (the restart's load) and 10 s after:
   // the reset is only seen once we are back.
   if (!s.has_pawn && now < g_restart_quiet_until)
@@ -2030,6 +2251,7 @@ void Tick(const PlayerSnapshot& s) {
     if (!hooked) {
       hooked = true;
       gt::AddFrameCallback(&ClientFrame);
+      gt::AddFrameCallback(&SteerFrame);
       LOG_INFO("[combat] client: frame callback installed");
     }
     HostOff();
@@ -2053,8 +2275,10 @@ void Tick(const PlayerSnapshot& s) {
       }
     }
     TrackLife(s);
+    TrackDamage(s, false);
+    CheckWaves(now);
     RunRestarts(s, true);
-    ClientTick(s, s.has_pawn);
+    ClientTick(s, s.has_pawn, ns.session);
     return;
   }
   ClientOff();
@@ -2090,6 +2314,7 @@ void Tick(const PlayerSnapshot& s) {
     if (!frame) {
       frame = true;
       gt::AddFrameCallback(&HostFrame);
+      gt::AddFrameCallback(&SteerFrame);
       LOG_INFO("[combat] host: frame callback installed (ownership flip)");
     }
   }
@@ -2100,6 +2325,7 @@ void Tick(const PlayerSnapshot& s) {
     g_wave = 0;
     g_wave_phase = 0;
     g_wave_left = -1;
+    g_game_sent = {};
   }
   if (ns.session != g_session) {  // a (re)joined client: tell it every enemy again
     g_session = ns.session;
@@ -2115,6 +2341,8 @@ void Tick(const PlayerSnapshot& s) {
   }
   HandleClientMessages(s.pc, s.map);
   SendStates(s, ns);
+  TrackDamage(s, true);
+  CheckWaves(now);
 }
 
 int CopyMode() { return CopyModeNow(); }

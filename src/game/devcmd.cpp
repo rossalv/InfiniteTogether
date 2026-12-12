@@ -19,6 +19,7 @@
 #include "game/call.h"
 #include "game/combat.h"
 #include "game/game_thread.h"
+#include "game/steer.h"
 #include "net/net.h"
 #include "ue/layout.h"
 #include "ue/mem.h"
@@ -480,6 +481,27 @@ void Run(const std::string& line, const PlayerSnapshot& s) {
     CmdGod(w, s);
   } else if (w[0] == "restart") {
     combat::RequestRestartBoth();
+  } else if (w[0] == "copymode" && w.size() > 1) {
+    combat::SetCopyMode(std::atoi(w[1].c_str()));
+  } else if (w[0] == "steer" && w.size() > 1) {
+    steer::SetOptions(std::atoi(w[1].c_str()));
+  } else if (w[0] == "combat") {
+    const combat::Status c = combat::GetStatus();
+    const steer::Stats st = steer::GetStats();
+    LOG_INFO("[dev] combat %s: tracked %d alive %d | wave (mod) %d phase %d left %d | game wave %s%d of %d, "
+             "%s, %d left | other PC %s%d of %d, %s, %d left",
+             c.role.c_str(), c.tracked, c.alive, c.wave, c.wave_phase, c.wave_left, c.game.known ? "" : "(none) ",
+             c.game.wave, c.game.waves, c.game.active ? "active" : "not active", c.game.left,
+             c.other_game.known ? "" : "(none) ", c.other_game.wave, c.other_game.waves,
+             c.other_game.active ? "active" : "not active", c.other_game.left);
+    LOG_INFO("[dev] combat hits on us %u: %u by enemies we run, %u by held copies, %u melee | deaths seen: %u "
+             "dead pawn, %u gone after a kill, %u gone | shots blocked %u",
+             c.dmg_hits, c.dmg_ours, c.dmg_held, c.dmg_melee, c.deaths_seen_dead, c.deaths_gone_killed,
+             c.deaths_gone, c.fire_blocked);
+    LOG_INFO("[dev] steer: copy mode %d, options %d, %s | steered %d (%d standing, %u with a gait) | starts %u "
+             "stops %u | face targets cleared %u | turn actions blocked %d",
+             combat::CopyMode(), steer::Options(), st.resolved ? st.parts.c_str() : "not resolved", st.steered,
+             st.idle, st.with_gait, st.starts, st.stops, st.face_cleared, st.turn_actions);
   } else if (w[0] == "ai" && w.size() > 1) {
     if (w[1] == "on") {
       g_ai_mode = 0;
@@ -521,6 +543,8 @@ uintptr_t ResolveTarget(const std::string& spec, const PlayerSnapshot& s) {
   }
   return 0;
 }
+
+bool GodOn() { return g_god_pawn.load(std::memory_order_relaxed) != 0; }
 
 void Tick(const PlayerSnapshot& s) {
   static int enabled = -1;

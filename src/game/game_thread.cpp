@@ -48,7 +48,7 @@ std::atomic<bool> g_pending{false};  // fast check so the hot path never takes t
 std::mutex g_queue_mutex;
 std::vector<std::function<void()>> g_queue;
 std::atomic<uint32_t> g_dropped{0};
-constexpr int kFrameCbs = 4;
+constexpr int kFrameCbs = 6;
 std::atomic<void (*)()> g_frame_cb[kFrameCbs] = {};
 std::atomic<bool> g_any_frame_cb{false};
 

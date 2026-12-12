@@ -1,8 +1,9 @@
 # Two-PC test (Phase 4 puppet retest + Phase 5/6 co-op wave) — about 15 minutes
 
 Two players: the **Host** (the PC that hosts) and the **Client** (the PC that joins). Both run
-the same package (`InfiniteTogether-0.8.1.zip` or later; the overlay title shows the version;
-0.7.0 and older do not connect to 0.8.x).
+the same package (`InfiniteTogether-0.9.0.zip` or later; the overlay title shows the version;
+0.8.1 and older do not connect to 0.9.x). Before this run, the one-PC checks in
+docs/verify_0.9.0.md should have passed.
 Read a step out loud, both do it, then go on. Write down anything marked **Note:**.
 
 ## Part 1. Setup (3 min)
@@ -38,7 +39,9 @@ Read a step out loud, both do it, then go on. Write down anything marked **Note:
     Host: an enemy handed to the Client freezes on the Host's screen and follows where it is
     on the Client's screen; it does not shoot the Host. The Host's overlay line says
     "the client's copy leads now". (This step keeps the default "frozen (slide)" setting.) With 4+ enemies, neither player should get them all.
-    **Note:** does the Client take damage (guns and melee)? On each screen, do the other PC's
+    **Note:** does the Client take damage (guns and melee)? The Client's overlay line
+    "Hits on you: N (N from enemies fighting you, N melee)" counts them; a red "from held
+    copies" part there is a bug. On each screen, do the other PC's
     enemies move smoothly, glide, or jump? Does an enemy ever stand around doing nothing?
     Tip: the Client can stand apart from the Host (other side of the deck) so some enemies
     go to the Client.
@@ -47,7 +50,9 @@ Read a step out loud, both do it, then go on. Write down anything marked **Note:
 16. Client: shoot enemies too. Each hit should also cost the enemy health on the Host's
     screen; an enemy the Client kills should die on the Host's screen.
     **Note:** did the Client's kills count on the Host (score, wave counter)?
-17. Clear the wave together. **Note:** does "Wave 1 over" appear on BOTH PCs?
+17. Clear the wave together. **Note:** does "Wave 1 over" appear on BOTH PCs? Both: the
+    overlay line "Game's wave here: ... | other PC: ..." shows each game's own wave counter.
+    **Note:** are the two the same (wave number and enemies left) during the fight and after it?
 18. If there is time: both walk to the armory door, the Host presses **F** ("Start next
     wave"), then the Client. Repeat 13–17 for wave 2.
 
@@ -55,7 +60,7 @@ Read a step out loud, both do it, then go on. Write down anything marked **Note:
 19. Both: Esc > Exit to Desktop.
 20. Both: send `<game>\Binaries\Win32\InfiniteTogether.log` (one file per PC).
 
-## Extra checks for 0.8.x (if there is time)
+## Extra checks (if there is time)
 All of these are in the overlay (F8), Net tab, under the Combat line. Seen working on one PC
 against a test program (not yet between two real PCs): the death lines, the restart button,
 and a restart from the death screen being noticed.
@@ -77,18 +82,25 @@ and a restart from the death screen being noticed.
   "the host restarted the arena: press "Restart the arena on both PCs" (F8) to restart here
   too". The Client presses that button. **Note:** did the line appear, and only then (not at
   a normal wave end)? Do not use Esc > Restart Checkpoint: it goes back to the hub.
-- **Walking copies.** Both: next to "Other PC's enemies here" pick **suspended (walk,
-  experimental)**. Watch enemies the OTHER PC is fighting. **Note:** do they walk and turn
-  where the other PC's enemies go, and stand still when those stop? Or do they float, freeze,
-  fall, or act on their own (shoot, run off)? Then try **frozen + velocity** the same way.
-  Switch back to **frozen (slide)** if a mode looks wrong. The log records which one is on.
+- **Walking copies (new in 0.9.0).** Both: next to "Other PC's enemies here" pick **walking
+  (experimental)**. Watch enemies the OTHER PC is fighting. **Note:** do they walk with moving
+  legs where the other PC's enemies go, stop when those stop, and walk backward when those
+  back off? Or do they slide, spin on the spot, float, sink into the floor, or act on their
+  own (shoot, run off)? Host: does an enemy handed to the Client now walk on the Host's screen
+  too? Do the Host's own enemies still turn normally? A grey line under the buttons counts
+  the walking copies and their starts and stops. Switch back to **frozen (slide)** if it
+  looks wrong. The log records which one is on.
 
 ## Known limits in this build (not bugs to report)
 - If the Client dies, the Client's game shows its own death screen; use the restart button
   if things get out of step. Pressing the button while a death screen is open is untested.
 - Esc > Restart Checkpoint takes that player back to the hub, not to wave 1.
 - Enemies the other PC runs are frozen copies on your screen by default: they slide without
-  walking animations (the "walk" setting above is the experiment to fix that).
+  walking animations (the "walking" setting above is the experiment to fix that).
+- With "walking": for about 2.5 seconds after it appears, a new enemy runs on your own game
+  (its gun is blocked, a melee swing in that moment is not).
+- Each game keeps its own wave counter and score. The overlay shows both counters; they are
+  not forced to match.
 - A restart from the game's own menu on one PC is announced on the other PC but not copied
   by itself; the button restarts both.
 - Vigors, Elizabeth, skylines, money and loot are not shared.

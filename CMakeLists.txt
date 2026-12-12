@@ -105,6 +105,18 @@ target_compile_options(assign_test PRIVATE /W4 /permissive- /utf-8)
 add_test(NAME assign COMMAND assign_test)
 set_tests_properties(assign PROPERTIES TIMEOUT 10)
 
+add_executable(gait_test tests/gait_test.cpp)
+target_include_directories(gait_test PRIVATE src)
+target_compile_options(gait_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME gait COMMAND gait_test)
+set_tests_properties(gait PROPERTIES TIMEOUT 10)
+
+add_executable(killers_test tests/killers_test.cpp)
+target_include_directories(killers_test PRIVATE src)
+target_compile_options(killers_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME killers COMMAND killers_test)
+set_tests_properties(killers PROPERTIES TIMEOUT 10)
+
 add_executable(protocol_test tests/protocol_test.cpp src/net/protocol.cpp)
 target_include_directories(protocol_test PRIVATE src)
 target_compile_options(protocol_test PRIVATE /W4 /permissive- /utf-8)
@@ -142,7 +154,9 @@ add_library(infinitetogether SHARED
   src/game/puppet.cpp
   src/game/devcmd.cpp
   src/game/combat.cpp
-  src/game/kismet.cpp)
+  src/game/kismet.cpp
+  src/game/steer.cpp
+  src/game/arena.cpp)
 
 set_target_properties(infinitetogether PROPERTIES OUTPUT_NAME dinput8)
 target_include_directories(infinitetogether PRIVATE src)
