@@ -1,10 +1,11 @@
 # Two-PC test (Phase 4 puppet retest + Phase 5/6 co-op wave) — about 15 minutes
 
 Two players: the **Host** (the PC that hosts) and the **Client** (the PC that joins). Both run
-the same package (a version AFTER 0.9.1; the overlay title shows the version; 0.9.0 and 0.9.1
-freeze the other PC's enemies in the arena and must not be used; 0.8.1 and older do not
-connect to 0.9.x). The one-PC checks in docs/verify_0.9.0.md passed on
-2026-12-12 (PLAN.md has the results).
+the same package, `InfiniteTogether-0.9.2.zip` (the overlay title shows the version; 0.9.0 and
+0.9.1 freeze the other PC's enemies on the arena's deck and must not be used; 0.8.1 and older
+do not connect to 0.9.x). The one-PC checks in docs/verify_0.9.0.md passed on
+2026-12-12, with 0.9.2 also against a test peer that says what a real host says (PLAN.md has
+the results).
 Read a step out loud, both do it, then go on. Write down anything marked **Note:**.
 
 ## Part 1. Setup (3 min)

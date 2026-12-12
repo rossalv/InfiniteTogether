@@ -286,6 +286,28 @@ std::atomic<bool> g_restart_button{false};  // overlay: "Restart the arena on bo
 // A restart the other PC asked for, waiting to be run here (sampler thread; see RunRestart).
 bool g_restart_pending = false;
 std::string g_pending_restart_why;
+// The floating sections this game has shown on the current map: bit n = section n. A section is
+// "seen" when the player's own pawn or an enemy of this game was in it, which proves it exists
+// here, so a copy may be moved into it (gait.h MoveSection). Set from the sampler thread and the
+// game thread, cleared by the sampler on a map change.
+std::atomic<uint32_t> g_seen_sections[proto::kMaxSection / 32 + 1] = {};
+void SeeSection(int s) {
+  if (s >= 0 && s <= proto::kMaxSection)
+    g_seen_sections[s / 32].fetch_or(1u << (s % 32), std::memory_order_relaxed);
+}
+bool SectionSeen(int s) {
+  return s >= 0 && s <= proto::kMaxSection &&
+         ((g_seen_sections[s / 32].load(std::memory_order_relaxed) >> (s % 32)) & 1u) != 0;
+}
+// Sampler thread, every sample: a new map forgets the old map's sections; the player's counts.
+void NoteSections(const PlayerSnapshot& s) {
+  static std::string map;
+  if (s.map != map) {
+    map = s.map;
+    for (auto& w : g_seen_sections) w.store(0, std::memory_order_relaxed);
+  }
+  if (s.has_pawn) SeeSection(s.floating_section);
+}
 float Dist2(const float a[3], const float b[3]) {
   float d = 0;
   for (int i = 0; i < 3; ++i) d += (a[i] - b[i]) * (a[i] - b[i]);
@@ -663,6 +685,15 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
     const steer::Walk walk = steer::Read(e.ref.ptr, !led_by_client);
     en.gait = walk.gait;
     en.section = gait::WireSection(walk.section);
+    if (!led_by_client) SeeSection(walk.section);
+    // An enemy the client leads: its position and section as the client sends them, not where
+    // our held pawn is. The held pawn is taken out of a moving section by every move (gait.h),
+    // so its own numbers are in section 0 and up to 151 units off the client's.
+    Pose op;
+    if (led_by_client && e.owned_section > 0 && e.owned.Sample(net::NowMs(), op)) {
+      for (int i = 0; i < 3; ++i) en.loc[i] = std::isfinite(op.loc[i]) ? op.loc[i] : 0.f;
+      en.section = gait::WireSection(e.owned_section);
+    }
     if (walk.crouched) en.flags |= proto::kEnemyCrouched;
     // A health drop the client's hits do not explain is the host's (or the world's) doing.
     if (e.prev_health >= 0.f && health < e.prev_health - 0.5f && now - e.hit_by_client > 400)
@@ -1285,9 +1316,10 @@ void Hold(uintptr_t pawn, bool on) {
 }
 
 // Game thread, every frame for a suspended copy: its legs follow the other PC's movement
-// (game/steer.h). `loc`, `yaw`: where the copy was just put; `vel`, `gait`: the other PC's.
+// (game/steer.h). `loc`, `yaw`: where the copy was just put, `section`: the floating section
+// `loc` is in (-1: the copy's own); `vel`, `gait`: the other PC's.
 void Steer(uintptr_t pawn, const float loc[3], const float vel[3], int32_t yaw, const proto::Gait& gait,
-           ULONGLONG now) {
+           ULONGLONG now, int section = -1) {
   auto it = g_held.find(pawn);
   if (it == g_held.end() || it->second.how != 2) return;
   steer::Input in;
@@ -1295,6 +1327,7 @@ void Steer(uintptr_t pawn, const float loc[3], const float vel[3], int32_t yaw, 
   std::memcpy(in.vel, vel, sizeof(in.vel));
   in.yaw = yaw;
   in.gait = gait;
+  in.section = section;
   steer::Apply(pawn, it->second.steer, in, now);
 }
 // A suspended copy that could not be put where the other PC has its enemy: it stands.
@@ -1309,23 +1342,26 @@ void SteerFrame() { steer::EndFrame(GetTickCount64()); }  // game thread, once p
 // Game thread: put a copy where the other PC has its enemy. `section`: the sender's floating
 // section for `loc` (-1: not sent). `crouch`: how far the sender's enemy crouches, 0 to 1, from
 // the same interpolated pose as `loc` (a standing copy is raised by that share of the height
-// difference, gait.h CrouchLift). `yaw` null: its rotation is left alone. False if it was not moved
-// (the enemy is in a floating section our copy is not in: moving an actor into a section that
-// does not exist here could crash the game, so the copy stays where it is).
-bool MoveCopy(uintptr_t pawn, uint16_t id, const float loc[3], int section, float crouch, const int32_t* yaw) {
-  if (!r.set_loc) return false;
+// difference, gait.h CrouchLift). `yaw` null: its rotation is left alone. Returns the floating
+// section the copy was put into, or -1 if it was not moved (the enemy is in a floating section
+// this game has not shown on this map: moving an actor into a section that does not exist here
+// could crash the game, so the copy stays where it is).
+int MoveCopy(uintptr_t pawn, uint16_t id, const float loc[3], int section, float crouch, const int32_t* yaw) {
+  if (!r.set_loc) return -1;
   const int here = steer::SectionOf(pawn);
-  const int to = gait::MoveSection(section, here);
+  SeeSection(here);
+  const int to = gait::MoveSection(section, here, SectionSeen(section));
   if (to < 0) {
     static std::unordered_map<uint16_t, int> told;  // enemy -> the section we last logged
     if (told.size() > 256) told.clear();
     auto [it, fresh] = told.try_emplace(id, -1);
     if (fresh || it->second != section) {
       it->second = section;
-      LOG_WARN("[combat] enemy #%u is in floating section %d on the other PC, our copy in %d: not moved", id,
-               section, here);
+      LOG_WARN("[combat] enemy #%u is in floating section %d on the other PC, not seen here (our copy in %d): "
+               "not moved",
+               id, section, here);
     }
-    return false;
+    return -1;
   }
   struct Floating {  // Engine.XFloatingMath.XFloatingPosition
     float x, y, z;
@@ -1337,14 +1373,14 @@ bool MoveCopy(uintptr_t pawn, uint16_t id, const float loc[3], int section, floa
     struct V { float x, y, z; } v{fp.x, fp.y, fp.z};
     set = l.SetAt(0, v);
   }
-  if (!set) return false;
+  if (!set) return -1;
   call::Invoke(pawn, l);
   if (yaw && r.set_rot) {
     call::Params q(*r.set_rot);
     struct R { int32_t p, y, r; } rr{0, *yaw, 0};
     if (q.SetAt(0, rr)) call::Invoke(pawn, q);
   }
-  return true;
+  return to;
 }
 
 // Game thread, inside ProcessEvent: a frozen enemy's weapon must not fire (recon 2026-12-12:
@@ -1563,13 +1599,13 @@ void ClientFrame() {
         LOG_WARN("[combat] client: our copy of enemy #%u is far from the host's: moved back", d.id);
       }
       // A copy that fights us turns to aim at us itself; only the held ones copy the yaw.
-      const bool moved = MoveCopy(p, d.id, loc, d.section, crouch, d.targets_client ? nullptr : &yaw);
+      const int moved_to = MoveCopy(p, d.id, loc, d.section, crouch, d.targets_client ? nullptr : &yaw);
       if (d.targets_client) continue;
-      if (moved) {
-        WriteVelocity(p, d.vel);                    // CopyMode 1
-        Steer(p, loc, d.vel, yaw, d.gait, now);     // CopyMode 2
+      if (moved_to >= 0) {
+        WriteVelocity(p, d.vel);                              // CopyMode 1
+        Steer(p, loc, d.vel, yaw, d.gait, now, moved_to);     // CopyMode 2
       } else {
-        Stand(p, now);  // not moved (another floating section): it must not walk on the spot
+        Stand(p, now);  // not moved (a floating section not seen here): it must not walk on the spot
       }
     }
   }
@@ -1807,6 +1843,7 @@ void SendOwned() {
     const steer::Walk walk = steer::Read(p, true);
     o.gait = walk.gait;
     o.section = gait::WireSection(walk.section);
+    SeeSection(walk.section);
     if (walk.crouched) o.flags |= proto::kEnemyCrouched;
     os.enemies.push_back(o);
     if (os.enemies.size() == proto::kMaxEnemiesPerPacket) flush();
@@ -1954,12 +1991,13 @@ void HostFrame() {
       }
       Pose pose;
       if (!r.set_loc || !r.set_rot || !d.track.Sample(net::NowMs(), pose)) continue;
-      if (!MoveCopy(p, d.id, pose.loc, d.section, pose.crouch, &pose.yaw)) {
-        Stand(p, now);  // not moved (another floating section): it must not walk on the spot
+      const int moved_to = MoveCopy(p, d.id, pose.loc, d.section, pose.crouch, &pose.yaw);
+      if (moved_to < 0) {
+        Stand(p, now);  // not moved (a floating section not seen here): it must not walk on the spot
         continue;
       }
-      WriteVelocity(p, d.vel);                               // CopyMode 1
-      Steer(p, pose.loc, d.vel, pose.yaw, d.gait, now);      // CopyMode 2
+      WriteVelocity(p, d.vel);                                         // CopyMode 1
+      Steer(p, pose.loc, d.vel, pose.yaw, d.gait, now, moved_to);      // CopyMode 2
     }
   }
   for (auto it = g_host_frozen.begin(); it != g_host_frozen.end();) {
@@ -2244,6 +2282,7 @@ void Tick(const PlayerSnapshot& s) {
     if (g_status.role != role) g_status.role = role;
     if (!connected) g_status.other_game = {};
   }
+  NoteSections(s);
   // The copy-steering fields (and, while copies walk, the turn actions) are found on this thread.
   if (connected) steer::Tick();
   // A restart window stays open while we have no pawn (the restart's load) and 10 s after:

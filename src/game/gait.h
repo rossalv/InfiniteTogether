@@ -7,7 +7,7 @@
 
 // Pure decisions for steering a copy of an enemy that the other PC runs (game/steer.h): when it
 // stands and when it walks, where its movement model is pointed, how far a crouching enemy's
-// standing copy is raised, and whether a copy may be moved into another floating section. No
+// standing copy is raised, and which floating section a copy is moved into. No
 // game or Windows dependencies, so tests/gait_test.cpp can exercise it.
 //
 // The rules follow the published notes of another BioShock Infinite co-op project, measured
@@ -137,13 +137,20 @@ inline float CrouchLift(bool sender_crouched, bool copy_crouched, float standing
 }
 
 // ---- floating sections --------------------------------------------------------------------------
-// Positions are relative to the floating section the enemy rides (0 = the level itself). A copy
-// is only ever moved into a section its own game has it in already, or into section 0: moving
-// an actor to a section that does not exist here crashes the game (per the notes above).
+// Positions are relative to the floating section the enemy rides (0 = the level itself). In The
+// O.P.S. Zeal the deck is section 1 and bobs up to 151 units every 8 s, at its own phase in each
+// game (measured 2026-12-12), so a copy has to be put into the sender's section: placed in
+// section 0 at the same numbers it floats above or sinks into the deck. The engine takes a pawn
+// that was just moved out of section 1 again before the next frame (its Base is gone), so "the
+// copy is in that section already" is not a usable test. A copy is moved into the sender's
+// section if this game has shown that section on this map (the player's own pawn or an enemy was
+// in it: `seen_here`), or if the copy is in it right now; into a section this game has never
+// shown it is not moved, because moving an actor into a section that does not exist here can
+// crash the game (per the notes above).
 // Returns the section to pass to XSetFloatingLocationAndMoveActor, or -1: do not move the copy.
-inline int MoveSection(int sender_section, int copy_section) {
+inline int MoveSection(int sender_section, int copy_section, bool seen_here) {
   if (sender_section <= 0) return 0;  // 0, or not sent (older logic: everything is in section 0)
-  return sender_section == copy_section ? sender_section : -1;
+  return sender_section == copy_section || seen_here ? sender_section : -1;
 }
 
 inline int8_t WireSection(int section) {

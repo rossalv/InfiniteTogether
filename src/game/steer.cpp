@@ -606,7 +606,9 @@ void Apply(uintptr_t pawn, State& st, const Input& in, uint64_t now_ms) {
     if (!idle) {
       WriteVec(Off(mm, f.target.offset), ah.target);
       if ((opt & kOptManualDest) && f.dest) {
-        const int32_t section = std::max(SectionOf(pawn), 0);
+        // The section `in.loc` is in: the one the copy was just moved into. The pawn's own index
+        // can already say 0 again (the engine takes a moved pawn out of a moving section).
+        const int32_t section = in.section >= 0 ? in.section : std::max(SectionOf(pawn), 0);
         int32_t cur = -1;
         WriteVec(Off(mm, f.manual_dest.offset + f.dest_vec), ah.target);
         if (core::SafeRead(Off(mm, f.manual_dest.offset + f.dest_section), cur) && cur != section)

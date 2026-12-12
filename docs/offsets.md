@@ -69,7 +69,7 @@ Derived 2026-12-11 by reading `Engine.Actor.Spawn`, `SkeletalMeshComponent.SetSk
 The offsets are documentation only. "In game" says whether the running game has confirmed the value's meaning.
 | Field | Offset | Type | Used by | In game |
 |---|---|---|---|---|
-| Actor.Physics / XFloatingSectionIndex / Velocity / Acceleration | +0x84 / +0xBC / +0xE8 / +0xF4 | byte / int / FVector / FVector | suspend, section, steering | Physics, Velocity, Acceleration writes seen (0.8.1); the section value not yet |
+| Actor.Physics / XFloatingSectionIndex / Velocity / Acceleration | +0x84 / +0xBC / +0xE8 / +0xF4 | byte / int / FVector / FVector | suspend, section, steering | Physics, Velocity, Acceleration writes seen (0.8.1); the section read in game (0.9.2 run): 1 on The O.P.S. Zeal's deck (bobs 151 units in z every 7.98 s, own phase per game), 0 on its upper platforms; a pawn moved with XSetFloatingLocationAndMoveActor reads 0 again by the next frame |
 | Pawn.bIsCrouched / CrouchHeight / AccelRate / CylinderComponent | +0x22C / +0x23C / +0x268 / +0x2E8 | bool / float / float / ComponentProperty | crouch lift, steering | resolved and used (0.9.0); read in game (0.9.1 run): CollisionHeight 135, CrouchHeight 75 on a melee soldier, so the lift is 60 units |
 | XPawn.LastTakeHitInfo / LastDamager | +0x2720 (72 B) / +0x27BC | struct / object | damage log (combat.cpp TrackDamage) | yes (0.9.0): LastDamager named the melee enemy for every hit |
 | XPawn.ActionModel | +0x5400 | object (XActionModel) | steering | yes (0.8.1) |

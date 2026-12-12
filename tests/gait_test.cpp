@@ -165,14 +165,20 @@ int main() {
   }
   // ---- floating sections ------------------------------------------------------------------------
   {
-    CHECK(MoveSection(0, 0) == 0);
-    CHECK(MoveSection(-1, 0) == 0);   // not sent: as before protocol 7
-    CHECK(MoveSection(-1, 3) == 0);
-    CHECK(MoveSection(0, 3) == 0);    // back to the level itself is always possible
-    CHECK(MoveSection(3, 3) == 3);    // the copy is in that section here too
-    CHECK(MoveSection(3, 0) == -1);   // never into a section the copy is not in
-    CHECK(MoveSection(3, 2) == -1);
-    CHECK(MoveSection(3, -1) == -1);
+    CHECK(MoveSection(0, 0, false) == 0);
+    CHECK(MoveSection(-1, 0, false) == 0);  // not sent: as before protocol 7
+    CHECK(MoveSection(-1, 3, true) == 0);
+    CHECK(MoveSection(0, 3, true) == 0);    // back to the level itself is always possible
+    CHECK(MoveSection(0, 1, false) == 0);
+    CHECK(MoveSection(3, 3, false) == 3);   // the copy is in that section here too
+    // The engine takes a moved pawn out of a moving section before the next frame, so the copy
+    // is usually not in the sender's section: it is put there if this game has shown the section.
+    CHECK(MoveSection(1, 0, true) == 1);
+    CHECK(MoveSection(3, 2, true) == 3);
+    CHECK(MoveSection(3, -1, true) == 3);
+    CHECK(MoveSection(3, 0, false) == -1);  // never into a section this game has not shown
+    CHECK(MoveSection(3, 2, false) == -1);
+    CHECK(MoveSection(3, -1, false) == -1);
     CHECK(WireSection(-5) == -1 && WireSection(0) == 0 && WireSection(127) == 127 && WireSection(4000) == 127);
   }
   if (g_fail) {

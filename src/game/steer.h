@@ -90,10 +90,11 @@ struct State {
 };
 
 struct Input {
-  float loc[3] = {};  // where the copy was just put (its own coordinate space)
+  float loc[3] = {};  // where the copy was just put, in floating section `section`
   float vel[3] = {};  // the sender's Actor.Velocity
   int32_t yaw = 0;
   proto::Gait gait;   // the sender's (all zero: none sent)
+  int section = -1;   // the floating section `loc` is in (-1: the copy's own)
 };
 // Every frame for a copy whose AI is suspended. `pawn`: a live XPawn (the caller checked).
 void Apply(uintptr_t pawn, State& st, const Input& in, uint64_t now_ms);
