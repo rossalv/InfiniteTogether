@@ -1,0 +1,30 @@
+#pragma once
+#include <cstdint>
+#include <string>
+
+#include "game/player.h"
+
+// Developer commands for reverse engineering (Phase 5): a text file next to the DLL,
+// InfiniteTogether.cmd, is read and deleted by the sampler thread, one command per line.
+// Only active when InfiniteTogether.ini has [Dev] Commands=1, so a player's install ignores
+// it. Results go to InfiniteTogether.log ("[dev]" lines). Calls and writes run on the game
+// thread; everything else only reads.
+//
+//   trace <seconds>                    every distinct ProcessEvent (function, class) + counts
+//   watch <seconds> <Name>[,<Name>..]  each call of these functions: self, stack, params
+//   call <target> <Pkg.Class.Func> [param=value ...]   then logs every param after the call
+//   set <target> <Property> <value>    writes one reflected field
+//   get <target> <Property>[,<Property>..]
+//   list <ClassName> [max]             live instances (IsA), with distance to the player
+//
+// Targets: pc | pawn | weapon | =Full.Path | #GObjectsIndex | near:<Class> | first:<Class>
+// Values: numbers, objects (target syntax), names (n:Name), vectors (v:x,y,z), rotators
+// (r:p,y,r), "none".
+namespace it::game::devcmd {
+
+void Tick(const PlayerSnapshot& s);  // sampler thread
+
+// Shared helpers (also used by Phase 5 code): resolve a target / find live instances.
+uintptr_t ResolveTarget(const std::string& spec, const PlayerSnapshot& s);
+
+}  // namespace it::game::devcmd

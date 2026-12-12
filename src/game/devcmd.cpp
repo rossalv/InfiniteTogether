@@ -1,0 +1,413 @@
+#include "game/devcmd.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <vector>
+
+#include "core/log.h"
+#include "core/paths.h"
+#include "core/safe_read.h"
+#include "game/call.h"
+#include "game/game_thread.h"
+#include "ue/layout.h"
+#include "ue/mem.h"
+#include "ue/names.h"
+#include "ue/objects.h"
+#include "ue/reflection.h"
+
+namespace it::game::devcmd {
+namespace {
+
+namespace obj = ue::objects;
+using ue::reflection::Prop;
+
+constexpr uintptr_t kParmsSizeOff = 0x82;  // UFunction::ParmsSize (see call.cpp)
+
+std::vector<std::string> Split(const std::string& s, char sep) {
+  std::vector<std::string> out;
+  std::string cur;
+  for (char ch : s) {
+    if (ch == sep) {
+      if (!cur.empty()) out.push_back(cur);
+      cur.clear();
+    } else {
+      cur.push_back(ch);
+    }
+  }
+  if (!cur.empty()) out.push_back(cur);
+  return out;
+}
+
+std::vector<std::string> Words(const std::string& line) {
+  std::vector<std::string> out;
+  std::istringstream in(line);
+  std::string w;
+  while (in >> w) out.push_back(w);
+  return out;
+}
+
+uintptr_t ClassByName(const std::string& name) {
+  for (uintptr_t o : obj::Snapshot()) {
+    if (o && obj::NameOf(o) == name && obj::NameOf(obj::ClassOf(o)) == "Class") return o;
+  }
+  return 0;
+}
+
+bool ActorLocation(uintptr_t a, float out[3]) {
+  static Prop loc;
+  if (loc.offset < 0) {
+    const uintptr_t actor = obj::FindByPath("Engine.Actor", "Class");
+    if (!actor || !ue::reflection::FindProp(actor, "XPrivateLocalLocation", loc)) return false;
+  }
+  return core::SafeCopy(out, reinterpret_cast<const void*>(a + loc.offset), 12);
+}
+
+// Live, non-default instances of `cls` (IsA), nearest to `from` first.
+std::vector<std::pair<float, uintptr_t>> Instances(uintptr_t cls, const float* from) {
+  std::vector<std::pair<float, uintptr_t>> out;
+  for (uintptr_t o : obj::Snapshot()) {
+    if (!o || !ue::reflection::IsA(obj::ClassOf(o), cls)) continue;
+    if (obj::NameOf(o).rfind("Default__", 0) == 0) continue;
+    float d = 0;
+    float l[3];
+    if (from && ActorLocation(o, l))
+      d = std::sqrt((l[0] - from[0]) * (l[0] - from[0]) + (l[1] - from[1]) * (l[1] - from[1]) +
+                    (l[2] - from[2]) * (l[2] - from[2]));
+    out.emplace_back(d, o);
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+std::string Hex(const uint8_t* b, int n) {
+  std::string s;
+  char t[4];
+  for (int i = 0; i < n; ++i) {
+    std::snprintf(t, sizeof(t), "%02X", b[i]);
+    s += t;
+  }
+  return s;
+}
+
+std::string FormatValue(const Prop& p, const uint8_t* b, int avail) {
+  char buf[160];
+  const int size = p.elem_size;
+  if (size <= 0 || size > avail) return "?";
+  int32_t i32;
+  float f;
+  std::memcpy(&i32, b, 4 <= avail ? 4 : 0);
+  std::memcpy(&f, b, 4 <= avail ? 4 : 0);
+  if (p.type == "IntProperty") {
+    std::snprintf(buf, sizeof(buf), "%d", i32);
+  } else if (p.type == "FloatProperty") {
+    std::snprintf(buf, sizeof(buf), "%g", f);
+  } else if (p.type == "ByteProperty") {
+    std::snprintf(buf, sizeof(buf), "%u", b[0]);
+  } else if (p.type == "BoolProperty") {
+    std::snprintf(buf, sizeof(buf), "0x%X", static_cast<unsigned>(i32));
+  } else if (p.type == "ObjectProperty" || p.type == "ClassProperty" ||
+             p.type == "ComponentProperty") {
+    const auto o = static_cast<uintptr_t>(static_cast<uint32_t>(i32));
+    return !o ? "None" : obj::IsValid(o) ? obj::FullName(o) : "<invalid>";
+  } else if (p.type == "InterfaceProperty") {
+    const auto o = static_cast<uintptr_t>(static_cast<uint32_t>(i32));
+    return !o ? "None" : obj::IsValid(o) ? obj::FullName(o) : "<invalid>";
+  } else if (p.type == "NameProperty") {
+    int32_t num = 0;
+    if (avail >= 8) std::memcpy(&num, b + 4, 4);
+    std::string n = ue::names::Get(i32);
+    if (num) n += "_" + std::to_string(num - 1);
+    return n;
+  } else if (p.type == "StructProperty" && size == 12) {
+    float v[3];
+    int32_t r[3];
+    std::memcpy(v, b, 12);
+    std::memcpy(r, b, 12);
+    std::snprintf(buf, sizeof(buf), "(%g, %g, %g | %d, %d, %d)", v[0], v[1], v[2], r[0], r[1], r[2]);
+  } else {
+    return "[" + p.type + " " + Hex(b, std::min(size, 32)) + "]";
+  }
+  return buf;
+}
+
+// Parameter properties of a UFunction (children within ParmsSize).
+std::vector<Prop> ParamsOf(uintptr_t fn) {
+  std::vector<Prop> out;
+  uint16_t parms_size = 0;
+  core::SafeRead(fn + kParmsSizeOff, parms_size);
+  ue::reflection::ForEachProp(fn, false, [&](const Prop& p) {
+    if (p.offset >= 0 && p.offset + p.elem_size <= parms_size) out.push_back(p);
+    return out.size() < 48;
+  });
+  return out;
+}
+
+std::string FormatParams(uintptr_t fn, const uint8_t* buf, int size) {
+  std::string s;
+  for (const Prop& p : ParamsOf(fn)) {
+    if (p.offset + p.elem_size > size) continue;
+    if (!s.empty()) s += ", ";
+    s += p.name + "=" + FormatValue(p, buf + p.offset, size - p.offset);
+  }
+  return s;
+}
+
+// ---- trace / watch scheduling (sampler thread) ---------------------------------------------
+ULONGLONG g_trace_until = 0;
+ULONGLONG g_watch_until = 0;
+
+void FinishTrace() {
+  const auto hits = gt::StopTrace();
+  LOG_INFO("[dev] trace: %zu distinct (function, class) pairs", hits.size());
+  for (const auto& h : hits) {
+    LOG_INFO("[dev]   %6u d%-2d %-32s %s", h.count, h.min_depth,
+             obj::IsValid(h.cls) ? obj::NameOf(h.cls).c_str() : "?",
+             obj::IsValid(h.fn) ? obj::PathOf(h.fn).c_str() : "<invalid>");
+  }
+  LOG_INFO("[dev] trace end");
+}
+
+void FlushWatch() {
+  for (const auto& h : gt::TakeWatchHits()) {
+    std::string stack;
+    for (uintptr_t f : h.stack) {
+      if (!f) break;
+      stack += " < " + (obj::IsValid(f) ? obj::NameOf(f) : std::string("?"));
+    }
+    LOG_INFO("[dev] watch t=%u d%d %s :: %s%s", h.tick, h.depth,
+             obj::IsValid(h.self) ? obj::FullName(h.self).c_str() : "<invalid>",
+             obj::IsValid(h.fn) ? obj::PathOf(h.fn).c_str() : "?", stack.c_str());
+    if (obj::IsValid(h.fn)) {
+      LOG_INFO("[dev]     in : %s", FormatParams(h.fn, h.pre, sizeof(h.pre)).c_str());
+      LOG_INFO("[dev]     out: %s", FormatParams(h.fn, h.post, sizeof(h.post)).c_str());
+    }
+  }
+}
+
+// ---- values ----------------------------------------------------------------------------------
+bool ParseValue(const std::string& type, int size, const std::string& v, const PlayerSnapshot& s,
+                std::vector<uint8_t>& out) {
+  out.assign(static_cast<size_t>(std::max(size, 4)), 0);
+  if (type == "IntProperty" || type == "BoolProperty") {
+    const int32_t x = static_cast<int32_t>(std::strtol(v.c_str(), nullptr, 0));
+    std::memcpy(out.data(), &x, 4);
+  } else if (type == "FloatProperty") {
+    const float x = std::strtof(v.c_str(), nullptr);
+    std::memcpy(out.data(), &x, 4);
+  } else if (type == "ByteProperty") {
+    out[0] = static_cast<uint8_t>(std::strtol(v.c_str(), nullptr, 0));
+  } else if (type == "ObjectProperty" || type == "ClassProperty" || type == "ComponentProperty") {
+    const uintptr_t o = v == "none" ? 0 : ResolveTarget(v, s);
+    if (v != "none" && !o) return false;
+    const auto x = static_cast<uint32_t>(o);
+    std::memcpy(out.data(), &x, 4);
+  } else if (type == "NameProperty") {
+    const std::string n = v.rfind("n:", 0) == 0 ? v.substr(2) : v;
+    const int32_t idx = ue::names::IndexOf(n.c_str());
+    if (idx < 0) return false;
+    out.assign(8, 0);
+    std::memcpy(out.data(), &idx, 4);
+  } else if (type == "StructProperty" && size == 12 && v.size() > 2 && v[1] == ':') {
+    const auto parts = Split(v.substr(2), ',');
+    if (parts.size() != 3) return false;
+    for (int i = 0; i < 3; ++i) {
+      if (v[0] == 'v') {
+        const float x = std::strtof(parts[i].c_str(), nullptr);
+        std::memcpy(out.data() + 4 * i, &x, 4);
+      } else {
+        const int32_t x = static_cast<int32_t>(std::strtol(parts[i].c_str(), nullptr, 0));
+        std::memcpy(out.data() + 4 * i, &x, 4);
+      }
+    }
+  } else {
+    return false;
+  }
+  return true;
+}
+
+// ---- commands --------------------------------------------------------------------------------
+void CmdCall(const std::vector<std::string>& w, const PlayerSnapshot& s) {
+  if (w.size() < 3) return LOG_WARN("[dev] usage: call <target> <Pkg.Class.Func> [p=v ...]");
+  const uintptr_t target = ResolveTarget(w[1], s);
+  const call::Function* f = call::Describe(w[2].c_str());
+  if (!target || !f) return LOG_WARN("[dev] call: target '%s' or function '%s' not found", w[1].c_str(), w[2].c_str());
+  auto params = std::make_shared<call::Params>(*f);
+  for (size_t i = 3; i < w.size(); ++i) {
+    const auto eq = w[i].find('=');
+    if (eq == std::string::npos) return LOG_WARN("[dev] call: bad argument '%s'", w[i].c_str());
+    const std::string name = w[i].substr(0, eq), val = w[i].substr(eq + 1);
+    const call::Param* p = f->Find(name.c_str());
+    std::vector<uint8_t> bytes;
+    if (!p || !ParseValue(p->type, p->size, val, s, bytes))
+      return LOG_WARN("[dev] call: cannot set %s=%s", name.c_str(), val.c_str());
+    std::memcpy(static_cast<uint8_t*>(params->Data()) + p->offset, bytes.data(),
+                std::min<size_t>(bytes.size(), static_cast<size_t>(p->size)));
+  }
+  const std::string path = w[2];
+  const auto fn = f->ptr;
+  gt::Post([=] {
+    if (!obj::IsValid(target)) return LOG_WARN("[dev] call: target gone");
+    const bool ok = call::Invoke(target, *params);
+    LOG_INFO("[dev] call %s on %s -> %s", path.c_str(), obj::FullName(target).c_str(),
+             ok ? "called" : "REFUSED");
+    if (ok)
+      LOG_INFO("[dev]     out: %s",
+               FormatParams(fn, static_cast<const uint8_t*>(params->Data()),
+                            params->Func().buffer_size).c_str());
+  });
+}
+
+void CmdSet(const std::vector<std::string>& w, const PlayerSnapshot& s) {
+  if (w.size() < 4) return LOG_WARN("[dev] usage: set <target> <Property> <value>");
+  const uintptr_t target = ResolveTarget(w[1], s);
+  Prop p;
+  if (!target || !ue::reflection::FindProp(obj::ClassOf(target), w[2].c_str(), p))
+    return LOG_WARN("[dev] set: target or property not found");
+  std::vector<uint8_t> bytes;
+  if (p.type == "BoolProperty") return LOG_WARN("[dev] set: bool fields need a bitmask, use 'setraw'");
+  if (!ParseValue(p.type, p.elem_size, w[3], s, bytes)) return LOG_WARN("[dev] set: bad value");
+  bytes.resize(static_cast<size_t>(p.elem_size));
+  const std::string name = w[2];
+  gt::Post([=] {
+    if (!obj::IsValid(target)) return;
+    const bool ok = core::SafeWriteBytes(reinterpret_cast<void*>(target + p.offset), bytes.data(), bytes.size());
+    LOG_INFO("[dev] set %s.%s = %s -> %s", obj::FullName(target).c_str(), name.c_str(),
+             w[3].c_str(), ok ? "ok" : "FAILED");
+  });
+}
+
+void CmdGet(const std::vector<std::string>& w, const PlayerSnapshot& s) {
+  if (w.size() < 3) return LOG_WARN("[dev] usage: get <target> <Prop>[,<Prop>...]");
+  const uintptr_t target = ResolveTarget(w[1], s);
+  if (!target) return LOG_WARN("[dev] get: target not found");
+  for (const auto& name : Split(w[2], ',')) {
+    Prop p;
+    if (!ue::reflection::FindProp(obj::ClassOf(target), name.c_str(), p)) {
+      LOG_INFO("[dev] get %s: no such property", name.c_str());
+      continue;
+    }
+    uint8_t buf[64] = {};
+    const int n = std::min(p.elem_size, 64);
+    core::SafeCopy(buf, reinterpret_cast<const void*>(target + p.offset), n);
+    LOG_INFO("[dev] get %s.%s (%s @+0x%X/%d) = %s", obj::NameOf(target).c_str(), name.c_str(),
+             p.type.c_str(), p.offset, p.elem_size, FormatValue(p, buf, n).c_str());
+  }
+}
+
+void CmdList(const std::vector<std::string>& w, const PlayerSnapshot& s) {
+  if (w.size() < 2) return LOG_WARN("[dev] usage: list <ClassName> [max]");
+  const uintptr_t cls = ClassByName(w[1]);
+  if (!cls) return LOG_WARN("[dev] list: class %s not loaded", w[1].c_str());
+  const int max = w.size() > 2 ? std::atoi(w[2].c_str()) : 30;
+  const auto inst = Instances(cls, s.has_pawn ? s.location : nullptr);
+  LOG_INFO("[dev] list %s: %zu live", w[1].c_str(), inst.size());
+  int n = 0;
+  for (const auto& [d, o] : inst) {
+    if (n++ >= max) break;
+    LOG_INFO("[dev]   #%d %-60s dist %.0f", ue::RI32(o + ue::L().obj_index), obj::FullName(o).c_str(), d);
+  }
+}
+
+void Run(const std::string& line, const PlayerSnapshot& s) {
+  const auto w = Words(line);
+  if (w.empty() || w[0][0] == '#') return;
+  LOG_INFO("[dev] > %s", line.c_str());
+  if (w[0] == "trace") {
+    gt::StartTrace();
+    g_trace_until = GetTickCount64() + 1000ull * (w.size() > 1 ? std::atoi(w[1].c_str()) : 3);
+  } else if (w[0] == "watch" && w.size() >= 3) {
+    std::vector<int> names;
+    for (const auto& n : Split(w[2], ',')) {
+      const int idx = ue::names::IndexOf(n.c_str());
+      if (idx < 0) LOG_WARN("[dev] watch: no FName '%s'", n.c_str());
+      else names.push_back(idx);
+    }
+    gt::SetWatch(names);
+    g_watch_until = GetTickCount64() + 1000ull * std::atoi(w[1].c_str());
+  } else if (w[0] == "call") {
+    CmdCall(w, s);
+  } else if (w[0] == "set") {
+    CmdSet(w, s);
+  } else if (w[0] == "get") {
+    CmdGet(w, s);
+  } else if (w[0] == "list") {
+    CmdList(w, s);
+  } else {
+    LOG_WARN("[dev] unknown command");
+  }
+}
+
+}  // namespace
+
+uintptr_t ResolveTarget(const std::string& spec, const PlayerSnapshot& s) {
+  if (spec == "pc") return obj::IsValid(s.pc) ? s.pc : 0;
+  if (spec == "pawn") return obj::IsValid(s.pawn) ? s.pawn : 0;
+  if (spec == "weapon") {
+    Prop p;
+    if (!obj::IsValid(s.pawn) || !ue::reflection::FindProp(obj::ClassOf(s.pawn), "Weapon", p)) return 0;
+    const uintptr_t wpn = ue::RPtr(s.pawn + p.offset);
+    return obj::IsValid(wpn) ? wpn : 0;
+  }
+  if (!spec.empty() && spec[0] == '=') return obj::FindByPath(spec.c_str() + 1);
+  if (!spec.empty() && spec[0] == '#') {
+    const uintptr_t o = obj::At(std::atoi(spec.c_str() + 1));
+    return obj::IsValid(o) ? o : 0;
+  }
+  const bool by_dist = spec.rfind("near:", 0) == 0, first = spec.rfind("first:", 0) == 0;
+  if (by_dist || first) {
+    const uintptr_t cls = ClassByName(spec.substr(by_dist ? 5 : 6));
+    if (!cls) return 0;
+    const auto inst = Instances(cls, by_dist && s.has_pawn ? s.location : nullptr);
+    for (const auto& [d, o] : inst)
+      if (o != s.pawn) return o;
+    return 0;
+  }
+  return 0;
+}
+
+void Tick(const PlayerSnapshot& s) {
+  static int enabled = -1;
+  static std::wstring path;
+  static ULONGLONG next_poll = 0;
+  if (enabled < 0) {
+    const std::wstring dir = core::paths::SelfDir();
+    enabled = GetPrivateProfileIntW(L"Dev", L"Commands", 0, (dir + L"\\InfiniteTogether.ini").c_str());
+    path = dir + L"\\InfiniteTogether.cmd";
+    if (enabled) LOG_INFO("[dev] developer commands enabled (InfiniteTogether.cmd)");
+  }
+  if (!enabled) return;
+  const ULONGLONG now = GetTickCount64();
+  if (g_trace_until && now >= g_trace_until) {
+    g_trace_until = 0;
+    FinishTrace();
+  }
+  if (g_watch_until && now >= g_watch_until) {
+    g_watch_until = 0;
+    gt::SetWatch({});
+  }
+  FlushWatch();
+  if (now < next_poll) return;
+  next_poll = now + 250;
+  if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+  std::vector<std::string> lines;
+  {
+    std::ifstream in(path);
+    std::string line;
+    while (std::getline(in, line)) {
+      while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+      lines.push_back(line);
+    }
+  }
+  DeleteFileW(path.c_str());
+  for (const auto& l : lines) Run(l, s);
+}
+
+}  // namespace it::game::devcmd

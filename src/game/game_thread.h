@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 // Game-thread access via a hook on UObject::ProcessEvent (Phase 3).
 // Everything that CALLS game code or WRITES UObject memory must run through Post().
@@ -28,6 +29,37 @@ void SetFrameCallback(void (*fn)());
 // Calls the ORIGINAL UObject::ProcessEvent (no detour bookkeeping). Game thread only, from a
 // Post() task; callers validate obj/function first (see game/call.h). False if not installed.
 bool CallProcessEvent(uintptr_t obj, uintptr_t function, void* parms);
+
+// ---- event hooks (Phase 5) ----------------------------------------------------------------
+// `fn` runs on the game thread BEFORE every ProcessEvent call (any depth) of a UFunction whose
+// FName index is `name_index` (subclass overrides share the name). Return false to SKIP the
+// call (the engine sees it return with the params untouched). Keep it cheap: it runs inside
+// game code. Must re-validate pointers; must not block. Up to 16 hooks; returns a handle >= 0.
+using EventHook = bool (*)(uintptr_t self, uintptr_t function, void* parms);
+int AddEventHook(int name_index, EventHook fn);
+void RemoveEventHook(int handle);
+
+// ---- recon probes (dev commands, tools only) -------------------------------------------------
+// Trace: counts every distinct (UFunction, class of self) seen by ProcessEvent on the game
+// thread, at any depth, until StopTrace.
+struct TraceHit {
+  uintptr_t fn = 0, cls = 0;
+  uint32_t count = 0, first = 0;  // first = order of first appearance
+  int min_depth = 0;
+};
+void StartTrace();
+std::vector<TraceHit> StopTrace();
+// Watch: records calls of functions whose FName index is in `names` (max 8; empty = off):
+// self, the enclosing ProcessEvent stack, and the parameter block before and after the call.
+struct WatchHit {
+  uint32_t tick = 0;  // GetTickCount
+  uintptr_t self = 0, fn = 0;
+  int depth = 0;
+  uintptr_t stack[8] = {};  // enclosing functions, innermost first
+  uint8_t pre[256] = {}, post[256] = {};
+};
+void SetWatch(const std::vector<int>& names);
+std::vector<WatchHit> TakeWatchHits();
 
 struct Stats {
   bool installed = false;

@@ -8,6 +8,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <vector>
@@ -66,6 +67,82 @@ std::atomic<int> g_seen_n{0};
 
 thread_local int t_depth = 0;  // ProcessEvent nesting on this thread (game thread only)
 
+// Functions currently inside ProcessEvent on the game thread, by depth (recon stack).
+constexpr int kStack = 64;
+uintptr_t g_stack[kStack];
+
+// ---- event hooks (Phase 5) -----------------------------------------------------------------
+constexpr int kHooks = 16;
+struct HookSlot {
+  std::atomic<int> name{-1};
+  std::atomic<EventHook> fn{nullptr};
+};
+HookSlot g_hooks[kHooks];
+std::atomic<int> g_hook_count{0};  // slots in use (high-water mark), fast check
+
+// ---- recon probes ----------------------------------------------------------------------------
+std::atomic<bool> g_trace_on{false};
+constexpr int kTraceSlots = 8192;  // open addressing; written by the game thread only
+struct TraceSlot {
+  uintptr_t fn, cls;
+  uint32_t count, first;
+  int min_depth;
+};
+TraceSlot g_trace[kTraceSlots];
+uint32_t g_trace_n = 0;
+
+constexpr int kWatchNames = 8;
+std::atomic<int> g_watch_names[kWatchNames] = {-1, -1, -1, -1, -1, -1, -1, -1};
+std::atomic<bool> g_watch_on{false};
+std::mutex g_watch_mutex;
+std::vector<WatchHit> g_watch_hits;  // capped
+
+void TraceRecord(uintptr_t fn, uintptr_t self, int depth) {
+  uintptr_t cls = 0;
+  core::SafeRead(self + ue::L().obj_class, cls);
+  size_t h = ((fn >> 4) * 2654435761u ^ (cls >> 4) * 40503u) & (kTraceSlots - 1);
+  for (int probe = 0; probe < kTraceSlots; ++probe, h = (h + 1) & (kTraceSlots - 1)) {
+    TraceSlot& t = g_trace[h];
+    if (t.fn == fn && t.cls == cls) {
+      ++t.count;
+      if (depth < t.min_depth) t.min_depth = depth;
+      return;
+    }
+    if (!t.fn) {
+      t = {fn, cls, 1, g_trace_n++, depth};
+      return;
+    }
+  }
+}
+
+void WatchRecord(uintptr_t self, uintptr_t fn, void* parms, int depth, WatchHit& hit) {
+  hit.tick = GetTickCount();
+  hit.self = self;
+  hit.fn = fn;
+  hit.depth = depth;
+  for (int i = 0; i < 8 && depth - 1 - i >= 0; ++i) hit.stack[i] = g_stack[depth - 1 - i];
+  if (parms) core::SafeCopy(hit.pre, parms, sizeof(hit.pre));
+}
+
+// Out of line so the hot path never builds a WatchHit (it is large).
+__declspec(noinline) void WatchedCall(void* self, void* function, void* parms, void* result) {
+  auto hit = std::make_unique<WatchHit>();
+  WatchRecord(reinterpret_cast<uintptr_t>(self), reinterpret_cast<uintptr_t>(function), parms,
+              t_depth, *hit);
+  ++t_depth;
+  g_original(self, function, parms, result);
+  --t_depth;
+  if (parms) core::SafeCopy(hit->post, parms, sizeof(hit->post));
+  std::lock_guard lock(g_watch_mutex);
+  if (g_watch_hits.size() < 512) g_watch_hits.push_back(*hit);
+}
+
+bool IsWatched(int name) {
+  for (auto& w : g_watch_names)
+    if (w.load(std::memory_order_relaxed) == name) return true;
+  return false;
+}
+
 std::mutex g_stats_mutex;  // guards the non-atomic Stats fields
 Stats g_stats;
 
@@ -113,15 +190,38 @@ void __fastcall ProcessEventDetour(void* self, void* /*edx*/, void* function, vo
 
   Bump(g_calls);
   RecordSeen(reinterpret_cast<uintptr_t>(function));
-  ++t_depth;
-  g_original(self, function, parms, result);
-  --t_depth;
+  // `function` is a live UFunction the engine itself dereferenced at the start of
+  // ProcessEvent (FunctionFlags test), and nothing frees UObjects during the call, so this
+  // plain read of its FName cannot fault.
+  const int name = *reinterpret_cast<const int*>(static_cast<const char*>(function) + g_name_off);
+  const auto fn_addr = reinterpret_cast<uintptr_t>(function);
+  const auto self_addr = reinterpret_cast<uintptr_t>(self);
+  const int hooks = g_hook_count.load(std::memory_order_acquire);
+  for (int i = 0; i < hooks; ++i) {
+    if (g_hooks[i].name.load(std::memory_order_relaxed) != name) continue;
+    const EventHook h = g_hooks[i].fn.load(std::memory_order_acquire);
+    bool allow = true;
+    if (h) {
+      try {
+        allow = h(self_addr, fn_addr, parms);
+      } catch (...) {
+        LOG_ERROR("Event hook threw a C++ exception (ignored)");
+      }
+    }
+    if (!allow) return;  // skipped: an event the mod suppresses (e.g. client-side AI spawns)
+  }
+  if (g_trace_on.load(std::memory_order_relaxed)) TraceRecord(fn_addr, self_addr, t_depth);
+  if (t_depth < kStack) g_stack[t_depth] = fn_addr;
+  if (g_watch_on.load(std::memory_order_relaxed) && IsWatched(name)) {
+    WatchedCall(self, function, parms, result);
+  } else {
+    ++t_depth;
+    g_original(self, function, parms, result);
+    --t_depth;
+  }
   if (t_depth != 0) return;
 
-  // Outermost call on the game thread. Read the UFunction's FName: `function` is a live
-  // UFunction the engine itself dereferenced at the start of ProcessEvent (FunctionFlags test),
-  // and nothing frees UObjects during the call, so this plain read cannot fault.
-  const int name = *reinterpret_cast<const int*>(static_cast<const char*>(function) + g_name_off);
+  // Outermost call on the game thread.
   for (int i = 0; i < kCand; ++i)
     if (name == g_cand_name[i]) Bump(g_cand_calls[i]);
   if (name != g_drain_name.load(std::memory_order_relaxed)) return;
@@ -362,6 +462,63 @@ void Post(std::function<void()> task) {
     g_queue.push_back(std::move(task));
   }
   g_pending.store(true, std::memory_order_release);
+}
+
+int AddEventHook(int name_index, EventHook fn) {
+  static std::mutex m;
+  std::lock_guard lock(m);
+  const int n = g_hook_count.load(std::memory_order_relaxed);
+  for (int i = 0; i < n; ++i) {  // reuse a freed slot
+    if (g_hooks[i].fn.load() == nullptr && g_hooks[i].name.load() == -1) {
+      g_hooks[i].name.store(name_index, std::memory_order_relaxed);
+      g_hooks[i].fn.store(fn, std::memory_order_release);
+      return i;
+    }
+  }
+  if (n >= kHooks || name_index < 0) return -1;
+  g_hooks[n].name.store(name_index, std::memory_order_relaxed);
+  g_hooks[n].fn.store(fn, std::memory_order_release);
+  g_hook_count.store(n + 1, std::memory_order_release);
+  return n;
+}
+
+void RemoveEventHook(int handle) {
+  if (handle < 0 || handle >= kHooks) return;
+  g_hooks[handle].fn.store(nullptr, std::memory_order_release);
+  g_hooks[handle].name.store(-1, std::memory_order_release);
+}
+
+void StartTrace() {
+  // The detour only writes g_trace while g_trace_on; clear it first (we are not tracing).
+  g_trace_on.store(false);
+  Sleep(50);
+  std::memset(g_trace, 0, sizeof(g_trace));
+  g_trace_n = 0;
+  g_trace_on.store(true);
+}
+
+std::vector<TraceHit> StopTrace() {
+  g_trace_on.store(false);
+  Sleep(100);  // let an in-flight TraceRecord on the game thread finish
+  std::vector<TraceHit> out;
+  for (const auto& t : g_trace)
+    if (t.fn) out.push_back({t.fn, t.cls, t.count, t.first, t.min_depth});
+  std::sort(out.begin(), out.end(), [](const TraceHit& a, const TraceHit& b) { return a.first < b.first; });
+  return out;
+}
+
+void SetWatch(const std::vector<int>& names) {
+  g_watch_on.store(false);
+  for (int i = 0; i < kWatchNames; ++i)
+    g_watch_names[i].store(i < static_cast<int>(names.size()) ? names[i] : -1);
+  g_watch_on.store(!names.empty());
+}
+
+std::vector<WatchHit> TakeWatchHits() {
+  std::lock_guard lock(g_watch_mutex);
+  std::vector<WatchHit> out;
+  out.swap(g_watch_hits);
+  return out;
 }
 
 void SetFrameCallback(void (*fn)()) { g_frame_cb.store(fn, std::memory_order_release); }

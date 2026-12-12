@@ -6,6 +6,7 @@
 #include "ui/d3d11_hook.h"
 #include "ui/overlay.h"
 #include "game/puppet.h"
+#include "game/devcmd.h"
 
 #include <windows.h>
 
@@ -336,6 +337,7 @@ DWORD WINAPI SamplerThread(LPVOID) {
       Sample(s);
       FeedNet(s);
       puppet::Tick(s);
+      devcmd::Tick(s);
     }
     HandleTap(s);
     s.ue_ready = ue::Ready();
