@@ -1,3 +1,4 @@
+#include "core/crash.h"
 #include <windows.h>
 
 #include "core/hooks.h"
@@ -21,6 +22,7 @@ void NetLog(int level, const char* msg) {
 }
 
 DWORD WINAPI InitThread(LPVOID) {
+  core::crash::init = GetCurrentThreadId();
   core::log::Init(core::paths::SelfDir() + L"\\InfiniteTogether.log");
   LOG_INFO("%s %s starting", core::kModName, core::kModVersion);
 

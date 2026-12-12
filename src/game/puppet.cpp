@@ -1,3 +1,4 @@
+#include "core/crash.h"
 #include "game/puppet.h"
 
 #include <windows.h>
@@ -152,6 +153,7 @@ std::string Spaces(const char* who, uintptr_t actor, uintptr_t loc_off) {
 }
 
 void DoSpawn(const PlayerSnapshot& s, const SpawnSpec& spec) {
+  core::crash::last = "puppet.DoSpawn";
   if (!s.has_pawn) return SetLast("no pawn: load a map first");
   if (g_actor.load()) return SetLast("already spawned: Remove first");
   // Resolve everything here (sampler thread): FindByPath scans all objects.
@@ -265,6 +267,7 @@ void DoSpawn(const PlayerSnapshot& s, const SpawnSpec& spec) {
 }
 
 void DoNudge(const PlayerSnapshot& s) {
+  core::crash::last = "puppet.DoNudge";
   const uintptr_t actor = g_actor.load();
   if (!actor) return SetLast("nothing spawned");
   const uintptr_t loc_off = static_cast<uintptr_t>(r.loc.offset);
@@ -395,6 +398,7 @@ void WalkStep(Walk w) {
 }
 
 void DoWalkTest(const PlayerSnapshot& s, WalkMode mode) {
+  core::crash::last = "puppet.DoWalkTest";
   const uintptr_t actor = g_actor.load();
   if (!actor) return SetLast("nothing spawned");
   if (!s.has_pawn) return SetLast("no pawn");
@@ -428,6 +432,7 @@ void DoWalkTest(const PlayerSnapshot& s, WalkMode mode) {
 }
 
 void DoRemove() {
+  core::crash::last = "puppet.DoRemove";
   const uintptr_t actor = g_actor.exchange(0);
   if (!actor) return SetLast("nothing spawned");
   const uintptr_t life_off = static_cast<uintptr_t>(r.lifespan.offset);
@@ -462,6 +467,7 @@ void RequestWalkTest(WalkMode mode) {
   g_req_walk = mode;
 }
 void RequestProbeMe() {
+  core::crash::last = "puppet.RequestProbeMe";
   std::lock_guard lock(g_mu);
   g_req = Req::ProbeMe;
 }

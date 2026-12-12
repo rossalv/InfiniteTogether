@@ -86,6 +86,13 @@ target_compile_definitions(itnet PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(itnet PRIVATE /W4 /permissive- /utf-8 /Zi)
 target_link_libraries(itnet PUBLIC enet iphlpapi)
 
+enable_testing()
+add_executable(crash_test tests/crash_test.cpp src/core/log.cpp src/core/crash.cpp)
+target_include_directories(crash_test PRIVATE src)
+target_compile_options(crash_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME crash_logging COMMAND crash_test)
+set_tests_properties(crash_logging PROPERTIES TIMEOUT 10)
+
 add_executable(fakepeer tools/fakepeer/main.cpp)
 target_compile_definitions(fakepeer PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(fakepeer PRIVATE /W4 /permissive- /utf-8 /Zi)
@@ -98,6 +105,7 @@ add_library(infinitetogether SHARED
   src/loader/dllmain.cpp
   src/loader/proxy.cpp
   src/core/log.cpp
+  src/core/crash.cpp
   src/core/paths.cpp
   src/core/sha256.cpp
   src/core/hooks.cpp

@@ -1,3 +1,4 @@
+#include "core/crash.h"
 #include "core/log.h"
 
 #include <windows.h>
@@ -7,6 +8,7 @@
 #include <deque>
 #include <mutex>
 #include <share.h>
+#include <io.h>
 
 namespace it::core::log {
 namespace {
@@ -30,13 +32,17 @@ const char* LevelTag(Level l) {
 }  // namespace
 
 void Init(const std::wstring& path) {
-  std::lock_guard lock(g_mutex);
+  std::unique_lock lock(g_mutex);
   if (g_file) return;
   g_file = _wfsopen(path.c_str(), L"w", _SH_DENYWR);
   if (!g_file) return;
   // Flush anything logged before the file was open.
   for (const auto& l : g_lines) std::fprintf(g_file, "%s\n", l.text.c_str());
   std::fflush(g_file);
+  const bool installed = crash::Install(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(g_file))));
+  lock.unlock();
+  if (installed) LOG_INFO("First-chance exception logging enabled (UTC)");
+  else LOG_ERROR("First-chance exception logging failed");
 }
 
 void Write(Level level, const char* fmt, ...) {

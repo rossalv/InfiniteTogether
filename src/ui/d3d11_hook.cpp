@@ -1,3 +1,4 @@
+#include "core/crash.h"
 #include "ui/d3d11_hook.h"
 
 #include <windows.h>
@@ -152,6 +153,7 @@ void RenderOverlay() {
 }
 
 HRESULT STDMETHODCALLTYPE HkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
+  core::crash::render = GetCurrentThreadId();
   if (!g_ready && !g_init_failed) {
     const bool ok = InitImGui(sc);
     g_ready = ok;

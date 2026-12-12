@@ -1,3 +1,4 @@
+#include "core/crash.h"
 #include "net/net.h"
 
 #include <enet/enet.h>
@@ -111,6 +112,7 @@ void CloseHost() {
 }
 
 void DoHost(uint16_t port, const std::string& bind_ip) {
+  core::crash::last = "net.DoHost";
   CloseHost();
   t_rejected = false;
   t_reject_reason.clear();
@@ -134,6 +136,7 @@ void DoHost(uint16_t port, const std::string& bind_ip) {
 }
 
 void DoJoin(const std::string& host, uint16_t port) {
+  core::crash::last = "net.DoJoin";
   CloseHost();
   t_rejected = false;
   t_reject_reason.clear();
@@ -174,6 +177,7 @@ void Reject(const std::string& reason) {
 }
 
 void OnConnect(ENetPeer* peer) {
+  core::crash::last = "net.OnConnect";
   if (t_hosting && t_peer && t_peer != peer) {
     Log(1, "Extra connection from %s refused (session full)", AddrString(peer->address).c_str());
     SendTo(peer, proto::Encode(proto::Reject{"session full: the host already has a player"}),
@@ -244,6 +248,7 @@ void OnReceive(ENetPeer* peer, const uint8_t* data, size_t size) {
 }
 
 void OnDisconnect(ENetPeer* peer) {
+  core::crash::last = "net.OnDisconnect";
   if (peer != t_peer) return;  // an extra connection we refused
   t_peer = nullptr;
   t_peer_ok = false;
@@ -285,6 +290,7 @@ void ProcessCommands() {
       case Command::kHost: DoHost(c.port, c.host); break;
       case Command::kJoin: DoJoin(c.host, c.port); break;
       case Command::kDisconnect:
+        core::crash::last = "net.disconnect";
         CloseHost();
         t_rejected = false;
         t_reject_reason.clear();
@@ -316,6 +322,7 @@ void SendStateIfDue() {
 }
 
 DWORD WINAPI NetThread(LPVOID) {
+  core::crash::network = GetCurrentThreadId();
   Log(0, "Network thread started (ENet %u.%u.%u, protocol %u)", ENET_VERSION_MAJOR,
       ENET_VERSION_MINOR, ENET_VERSION_PATCH, proto::kVersion);
   while (!g_stop.load()) {

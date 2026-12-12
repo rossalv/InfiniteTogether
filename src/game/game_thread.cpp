@@ -1,3 +1,4 @@
+#include "core/crash.h"
 #include "game/game_thread.h"
 
 #include <windows.h>
@@ -268,6 +269,7 @@ void ArmGameThread() {
   if (!hwnd) return;
   const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
   if (!tid) return;
+  core::crash::game = tid;
   g_game_tid.store(tid, std::memory_order_relaxed);
   LOG_INFO("Game thread = owner of HWND %p: thread %lu", static_cast<void*>(hwnd), tid);
 }

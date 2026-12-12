@@ -1,3 +1,4 @@
+#include "core/crash.h"
 #include "game/player.h"
 
 #include "game/game_thread.h"
@@ -256,6 +257,7 @@ void HandleDump(std::string& last_dump) {
 }
 
 DWORD WINAPI SamplerThread(LPVOID) {
+  core::crash::sampler = GetCurrentThreadId();
   LOG_INFO("Sampler thread started");
   ULONGLONG next_init = 0;
   std::string last_dump;
