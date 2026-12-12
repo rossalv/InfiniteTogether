@@ -1,7 +1,7 @@
 # Two-PC test (Phase 4 puppet retest + Phase 5/6 co-op wave) — about 15 minutes
 
 Two players: the **Host** (the PC that hosts) and the **Client** (the PC that joins). Both run
-the same package (`InfiniteTogether-0.6.0.zip` or later; the overlay title shows the version).
+the same package (`InfiniteTogether-0.7.0.zip` or later; the overlay title shows the version).
 Read a step out loud, both do it, then go on. Write down anything marked **Note:**.
 
 ## Part 1. Setup (3 min)
@@ -32,9 +32,13 @@ Read a step out loud, both do it, then go on. Write down anything marked **Note:
     Client's own enemies are still spawning). Close the overlay. **Note:** the numbers.
 14. Client: enemies near the Host stand still (frozen) and slide to where the Host's enemies
     are; they do not shoot the Client. Enemies clearly nearer to the Client than to the Host
-    are handed to the Client: they come alive on the Client's screen, walk, aim and SHOOT the
-    Client (the Client's health drops), and on the Host's screen they stop shooting the Host.
-    **Note:** does the Client take damage? Do the frozen ones move smoothly, glide, or jump?
+    (or that the Client shot recently) are handed to the Client: they come alive on the
+    Client's screen, walk, aim and SHOOT the Client (melee ones should hit too).
+    Host: an enemy handed to the Client freezes on the Host's screen and follows where it is
+    on the Client's screen; it does not shoot the Host. The Host's overlay line says
+    "the client's copy leads now". With 4+ enemies, neither player should get them all.
+    **Note:** does the Client take damage (guns and melee)? On each screen, do the other PC's
+    enemies move smoothly, glide, or jump? Does an enemy ever stand around doing nothing?
     Tip: the Client can stand apart from the Host (other side of the deck) so some enemies
     go to the Client.
 15. Host: fight normally. Client: watch an enemy the Host kills: it should die on the
@@ -50,14 +54,20 @@ Read a step out loud, both do it, then go on. Write down anything marked **Note:
 19. Both: Esc > Exit to Desktop.
 20. Both: send `<game>\Binaries\Win32\InfiniteTogether.log` (one file per PC).
 
+## Extra checks for 0.7.0 (if there is time)
+- One player dies on purpose: the other player's overlay (F8) shows a yellow line
+  "the ... player died", then "... is back" after the respawn. **Note:** did it?
+- Host: Esc > Restart Checkpoint in the middle of a wave. The Client's overlay should say
+  "the host restarted the wave: press Esc > Restart Checkpoint here too"; do that.
+  **Note:** did the notice appear, and only then (not at a normal wave end)?
+- Both: tick "Experimental: animate frozen enemy copies (velocity)" in the overlay.
+  **Note:** do the frozen copies now walk, or do they slide/drift off? Untick it if it
+  looks wrong.
+
 ## Known limits in this build (not bugs to report)
-- Only gun enemies handed to the Client can hurt the Client; melee enemies cannot yet.
-- On the Host's screen an enemy handed to the Client still aims at the Host (it just does
-  not fire).
-- The Client's other enemies are frozen copies: they slide to the Host's positions without
-  animations.
 - If the Client dies, the Client's game shows its own death screen; restart the wave on both
-  PCs.
+  PCs if things get out of step.
+- Enemies the other PC runs are frozen copies on your screen: without the experimental
+  checkbox they slide without walking animations.
 - Vigors, Elizabeth, skylines, money and loot are not shared.
-- If the Host dies and restarts the wave, the Client must restart too (Esc > Restart
-  Checkpoint).
+- If the Host restarts the wave, the Client must restart too (Esc > Restart Checkpoint).
