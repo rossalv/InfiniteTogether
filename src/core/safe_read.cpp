@@ -46,14 +46,10 @@ bool IsReadable(const void* ptr, size_t size) {
 
 bool SafeCopy(void* dst, const void* src, size_t size) {
   if (!src || !dst || !IsReadable(src, size)) return false;
-  // Second line of defence only: the game's handler usually fires before this one.
-  __try {
-    std::memcpy(dst, src, size);
-    return true;
-  } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
-                                                               : EXCEPTION_CONTINUE_SEARCH) {
-    return false;
-  }
+  // A level transition can unmap a region even between VirtualQuery and memcpy.
+  // A kernel copy fails cleanly on stale pages without raising an exception here.
+  SIZE_T copied = 0;
+  return ReadProcessMemory(GetCurrentProcess(), src, dst, size, &copied) && copied == size;
 }
 
 bool SafeWriteBytes(void* dst, const void* src, size_t size) {

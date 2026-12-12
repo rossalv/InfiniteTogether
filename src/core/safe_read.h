@@ -7,7 +7,7 @@ namespace it::core {
 // True if every byte of [ptr, ptr+size) is committed, readable, non-guard memory.
 bool IsReadable(const void* ptr, size_t size);
 
-// Validated memcpy for reading game memory that may be invalid. Returns false instead of
+// Page-checked kernel copy for reading game memory that may be invalid. Returns false instead of
 // faulting (the game's own exception handler turns faults into fatal errors).
 bool SafeCopy(void* dst, const void* src, size_t size);
 
