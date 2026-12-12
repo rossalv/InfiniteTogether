@@ -137,18 +137,26 @@ bool Invoke(uintptr_t target, Params& p) { return InvokeImpl(target, p, false); 
 bool InvokeWithStrings(uintptr_t target, Params& p) { return InvokeImpl(target, p, true); }
 
 bool ConsoleCommand(uintptr_t pc, const std::string& command) {
-  static const Function* fn = Describe("Engine.PlayerController.ConsoleCommand");
+  static const Function* fn = nullptr;  // looked up again until found (a lookup before the
+  if (!fn) fn = Describe("Engine.PlayerController.ConsoleCommand");  // engine is up can fail)
   if (!fn || fn->native_index != 0) {
     LOG_WARN("[call] PlayerController.ConsoleCommand not callable");
     return false;
   }
-  if (!gt::IsGameThread() || !obj::IsValid(pc)) {
+  // `pc` was sampled on another thread a frame or more ago: it must still be a live
+  // PlayerController (a load can free it and reuse the slot for another class).
+  static uintptr_t pc_cls = 0;
+  if (!pc_cls) pc_cls = obj::FindByPath("Engine.PlayerController", "Class");
+  if (!gt::IsGameThread() || !obj::IsValid(pc) || !pc_cls ||
+      !ue::reflection::IsA(obj::ClassOf(pc), pc_cls)) {
     LOG_WARN("[call] console '%s': not on the game thread or no player controller", command.c_str());
     return false;
   }
   // The FString points at our own buffer for the duration of the call: an input parameter, the
-  // engine copies it (see InvokeWithStrings).
-  const std::wstring w(command.begin(), command.end());
+  // engine copies it (see InvokeWithStrings). Bytes widen as unsigned (no sign extension).
+  std::wstring w;
+  w.reserve(command.size());
+  for (const char ch : command) w.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
   struct FString {
     const wchar_t* data;
     int32_t num, max;
