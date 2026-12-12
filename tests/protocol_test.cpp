@@ -197,10 +197,15 @@ int main() {
     CHECK(!Decode(bad.data(), bad.size(), c));
     bad[5] = 2;  // Respawned is valid
     CHECK(Decode(bad.data(), bad.size(), c) && c.kind == PlayerEventKind::Respawned);
+    // Protocol 6 kinds round-trip.
+    for (PlayerEventKind k : {PlayerEventKind::RestartRequest, PlayerEventKind::EnemiesReset}) {
+      const auto bk = Encode(PlayerEvent{k, 2, "DLCA_Master_P"});
+      CHECK(Decode(bk.data(), bk.size(), c) && c.kind == k && c.wave == 2);
+    }
   }
   {
     Hello h;
-    CHECK(h.version == 5);
+    CHECK(h.version == 6);
   }
   if (g_fail) {
     std::printf("%d check(s) failed\n", g_fail);

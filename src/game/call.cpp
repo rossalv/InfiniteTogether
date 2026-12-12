@@ -136,4 +136,32 @@ bool InvokeImpl(uintptr_t target, Params& p, bool allow_strings) {
 bool Invoke(uintptr_t target, Params& p) { return InvokeImpl(target, p, false); }
 bool InvokeWithStrings(uintptr_t target, Params& p) { return InvokeImpl(target, p, true); }
 
+bool ConsoleCommand(uintptr_t pc, const std::string& command) {
+  static const Function* fn = Describe("Engine.PlayerController.ConsoleCommand");
+  if (!fn || fn->native_index != 0) {
+    LOG_WARN("[call] PlayerController.ConsoleCommand not callable");
+    return false;
+  }
+  if (!gt::IsGameThread() || !obj::IsValid(pc)) {
+    LOG_WARN("[call] console '%s': not on the game thread or no player controller", command.c_str());
+    return false;
+  }
+  // The FString points at our own buffer for the duration of the call: an input parameter, the
+  // engine copies it (see InvokeWithStrings).
+  const std::wstring w(command.begin(), command.end());
+  struct FString {
+    const wchar_t* data;
+    int32_t num, max;
+  } str{w.c_str(), static_cast<int32_t>(w.size() + 1), static_cast<int32_t>(w.size() + 1)};
+  Params pr(*fn);
+  if (!pr.Set("Command", str)) {
+    LOG_WARN("[call] console: no Command parameter");
+    return false;
+  }
+  pr.Set("bWriteToLog", static_cast<uint32_t>(1));
+  const bool ok = InvokeWithStrings(pc, pr);
+  LOG_INFO("[call] console '%s' -> %s", command.c_str(), ok ? "called" : "REFUSED");
+  return ok;
+}
+
 }  // namespace it::game::call

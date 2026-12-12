@@ -47,9 +47,18 @@ void SetLocalState(const proto::State& s);
 // Queued for the network thread, sent only while Connected (dropped otherwise). reliable=true
 // goes on the reliable ordered channel, false on the unreliable sequenced enemy channel.
 void SendGame(std::vector<uint8_t> bytes, bool reliable);
-// Combat messages received from the peer since the last call, in arrival order (raw packets;
-// decode with proto::Decode). Capped: the oldest are dropped if nobody takes them.
-std::vector<std::vector<uint8_t>> TakeGame();
+// A combat message as received: the raw packet (decode with proto::Decode) and NowMs() when the
+// network thread received it. Interpolation needs the arrival time, not the time the game side
+// got round to taking it (up to one sampler tick later).
+struct GameMsg {
+  std::vector<uint8_t> bytes;
+  uint32_t recv_ms = 0;
+  const uint8_t* data() const { return bytes.data(); }
+  size_t size() const { return bytes.size(); }
+};
+// Combat messages received from the peer since the last call, in arrival order. Capped: the
+// oldest are dropped if nobody takes them.
+std::vector<GameMsg> TakeGame();
 
 struct Status {
   Phase phase = Phase::Idle;

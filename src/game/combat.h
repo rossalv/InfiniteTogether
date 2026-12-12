@@ -46,4 +46,15 @@ Status GetStatus();
 bool CopyVelocity();
 void SetCopyVelocity(bool on);
 
+// Restarts in sync (Phase 6, unverified in-game). RequestRestartBoth: our player pressed
+// "Restart the arena on both PCs": the other PC is asked to restart too (RestartRequest) and
+// [Combat] RestartCommand (default "LoadCheckpoint") runs here. AutoRestart (default on): obey
+// the other player's button. FollowRestarts (default off): also restart when the other PC's
+// arena was reset by the game itself (detected, so less certain). Saved in InfiniteTogether.ini.
+void RequestRestartBoth();
+bool AutoRestart();
+void SetAutoRestart(bool on);
+bool FollowRestarts();
+void SetFollowRestarts(bool on);
+
 }  // namespace it::game::combat

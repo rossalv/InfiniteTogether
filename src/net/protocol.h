@@ -10,8 +10,9 @@
 namespace it::net::proto {
 
 inline constexpr uint32_t kMagic = 0x4F435449;  // "ITCO"
-inline constexpr uint16_t kVersion = 5;          // bump on ANY wire change (3: Phase 5 combat, 4: enemy targets,
-                                                 // 5: client-owned enemies, velocities, player events)
+inline constexpr uint16_t kVersion = 6;          // bump on ANY wire change (3: Phase 5 combat, 4: enemy targets,
+                                                 // 5: client-owned enemies, velocities, player events,
+                                                 // 6: restart request, enemy list reset)
 inline constexpr size_t kMaxStr = 96;
 
 // ENet channels.
@@ -141,9 +142,19 @@ struct OwnedStates {
 enum class PlayerEventKind : uint8_t {
   Died = 1,         // the sender's player died
   Respawned = 2,    // the sender's player is alive again
-  WaveRestart = 3,  // host only: the host restarted the wave/checkpoint; the client should too
+  // Either side (protocol 6; host only before): the sender's arena was reset (its enemies all
+  // vanished at once without dying, e.g. "restart at wave 1"). The other side should restart
+  // too; it is told so on screen (and may follow automatically, [Combat] FollowRestarts).
+  WaveRestart = 3,
+  // Protocol 6, either side: the sender's player pressed "Restart the arena on both PCs". The
+  // sender restarts now; the receiver restarts too (unless [Combat] AutoRestart=0).
+  RestartRequest = 4,
+  // Protocol 6, host -> client: the host dropped its enemy list (new map, its own restart
+  // following the other side's, a long gap). Drop every copy; the live ones are announced again
+  // right after. Not a restart.
+  EnemiesReset = 5,
 };
-inline constexpr uint8_t kLastPlayerEventKind = 3;
+inline constexpr uint8_t kLastPlayerEventKind = 5;
 struct PlayerEvent {
   PlayerEventKind kind = PlayerEventKind::Died;
   int32_t wave = 0;   // the sender's current wave (0 = unknown / hub)

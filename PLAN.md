@@ -237,19 +237,19 @@ Built and unit-tested on Linux (g++/clang for the pure parts, mingw `-fsyntax-on
 - **Wave state / restart (heuristic):** the host sends `WaveState` from what it sees (wave = count of "enemies appeared after ≥5 s cleared", phase, enemies left); the client's overlay shows it. Restart: when ≥2 tracked enemies all vanish within 1 s without any being killed, the host sends `WaveRestart` instead of their deaths; the client drops its copies and shows "press Esc > Restart Checkpoint here too". Vanished pawns are held 1 s before a death is sent. A short host no-pawn gap (≤15 s) no longer forgets the enemies.
 - **fakepeer:** host mode follows the client's `OwnedStates` for client-owned enemies, sends velocity and `WaveState`, `--restart-after <s>`; join mode owns flagged enemies (walks them toward itself, sends `OwnedStates`), `--die-after <s>`.
 - **To verify in-game (in this order):** (1) the DLL builds with MSVC /W4; (2) host vs `fakepeer join --at …` near the enemies: the overlay shows "the client's copy leads now", the host's pawn freezes and walks toward the fake client, does not fire, unfreezes when handed back; (3) client vs `fakepeer host --enemies … --target-client 2`: copies smoother than 0.6.0; (4) die once on each side: the other side's overlay shows it; (5) Esc > Restart Checkpoint on the host mid-wave: "wave restarted" notice on the host, not on a normal wave end; (6) the CopyVelocity checkbox: do frozen copies animate, or do they slide off?
-- **Second code review (2026-12-12, not fixed yet; line numbers at cf68b65 combat.cpp), next to do in this order:**
-  1. Client no-pawn gap (death/load) runs ClientReset and drops queued reliable host messages (TakeGame): copies lost for good. Keep g_copies/g_locals over short gaps, keep HandleHostMessages running; host re-announces on PlayerEvent Respawned.
-  2. Host no-pawn gap discards client Hits, so acked seq never catches up and host health is never written back. Record last_seq for every Hit received (also token-bucket refusals).
-  3. False WaveRestart when ≥2 enemies are killed and destroyed within one tick (gib, fall). Check g_killers for the pawn when it first vanishes: if killed, send the death at once.
-  4. Real restart missed when Scan adds the new wave in the same tick (count `alive` only for enemies seen before the vanish), and the 15 s Reset tells the client nothing (send deaths/WaveRestart first); clear g_order on restart.
-  5. Hand-over without a client copy flip-flops every ~6 s: exponential backoff via target_since in the future, reset on first report.
-  6. Client lethal hit: set Hit.flags bit 0 on the final hit; host treats it as lethal (bounded).
-  7. paired_at can be later than `now` in ClientTick → unsigned wrap: pass `now` into Pair().
-  8. g_killers capped at 256, never pruned, keyed by address: erase on death/restart, allow overwrite. Same for g_hits.
-  9. recv_ms stamped at queue take, not arrival: stamp in net.cpp OnReceive, or raise enemy delay to 150 ms.
-  10. TrackLife may report a false Died if XHealth reads 0 for one sample at spawn: require 2–3 samples.
-  11. g_host_frozen: replace the stored Ref if a new pawn reuses the address.
-  12. Clear g_hits on a new session. Also a possible MSVC C4244 on `uint8_t phase = …` (add static_cast).
+- **Second code review (2026-12-12): all 12 fixed in code** (thread "Build co-op enemy sync overnight", branch `claude/project-thread-hmf5t9`; unit tests + fakepeer pairs pass, nothing run in the game):
+  1. Client no-pawn gap: the client role stays on without a pawn once resolved; host messages are still handled and host deaths applied; copies are forgotten only after 15 s; the host re-announces its live enemies when the client sends Respawned.
+  2. Host no-pawn gap: client messages are handled (hits applied when we have a controller, else acked); every refused hit (unknown enemy, rate limit, pawn gone, dead) is acked so the client's health write-back never stalls.
+  3. A pawn that vanishes after a seen kill (g_killers or a client kill) sends its death at once; only unkilled vanishes are held as a possible restart.
+  4. Restart detection counts only enemies seen before the first vanish (`seen_at`); new-wave enemies already announced are renumbered from order 0 and announced again after the reset message. The host no longer forgets its enemies over a no-pawn gap on the same map; any reset while connected (map change) sends `EnemiesReset` (protocol 6) first.
+  5. A hand-over with no client report backs off 6, 9, 15, 27, 30 s (target_since in the future); the first OwnedStates report resets it.
+  6. The client's final hit has flags bit 0; the host kills if at most half the enemy's maximum health is left.
+  7. `Pair(now)` uses ClientTick's clock (no unsigned wrap that erased a fresh late pairing at once).
+  8. g_killers overwrites (cleared at 256 entries), entries are erased when the death is sent and on restart; g_hits likewise, and pruned of ids no longer tracked.
+  9. `net::TakeGame()` returns `GameMsg{bytes, recv_ms}` stamped by the network thread on arrival; enemy and owned-state interpolation use it. Every combat type is queued generically.
+  10. TrackLife needs 3 samples in a row before Died/Respawned.
+  11. HostFrame re-freezes when a new pawn reuses a remembered address (`SameRef`).
+  12. g_hits cleared on a new session; `uint8_t phase` cast; g++ `-Wconversion` shows nothing in the changed files.
 - **Open questions:** does CitC destroy the player's pawn on death? Are gibbed/fallen enemies destroyed before XHealth reads 0 (would look like a vanish)? The game's own wave counter (would replace the heuristic).
 
 ## 2. Old vs. Legacy target

@@ -16,6 +16,10 @@
 #   restart    host --target-client 2 --restart-after 6: WaveRestart, fresh ids, the join
 #              clears its table and owns the new #6/#7
 #   death      join --die-after 4 vs a 1-enemy host: Died, then Respawned 5 s later, wave 1
+#   request    join --request-restart-after 6 (the client's restart button, protocol 6): the
+#              host gets RestartRequest, follows with EnemiesReset and a fresh wave (#6-#10)
+#   hostrequest host --request-restart-after 8: the join gets RestartRequest, clears its table
+#              and sees the fresh wave (#6-#10)
 #   reject     join --hash 000...: the exe mismatch is rejected, the host keeps listening
 #
 # Environment: IT_PAIR_ARCH (i686 = the game's bitness, default; or x86_64), IT_PAIR_PORT
@@ -25,7 +29,7 @@
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
-SCENARIOS=(connect wave ownership restart death reject)
+SCENARIOS=(connect wave ownership restart death request hostrequest reject)
 ARCH="${IT_PAIR_ARCH:-i686}"
 PORT="${IT_PAIR_PORT:-7777}"
 FP="${FAKEPEER:-$OUT/fakepeer/$ARCH/fakepeer.exe}"
@@ -186,7 +190,7 @@ sc_restart() {
   expect_num "host respawns 5 with new ids" "$(cnt "$H" '^spawn  #(6|7|8|9|10) .*\(restarted wave\)$')" -eq 5
   expect_num "host announces 5 left twice (start, restart)" "$(cnt "$H" '^wave   sent wave 1 phase 1 left 5$')" -ge 2
   expect "$J" '^event  peer WaveRestart \(wave 1, map DLCA_Master_P\)$' "join gets WaveRestart"
-  expect "$J" '^event  enemy table cleared for the restarted wave$' "join clears its enemy table"
+  expect "$J" '^event  enemy table cleared$' "join clears its enemy table"
   local after
   sed -n '/^event  enemy table cleared/,$p' "$J" >"$D/join_after_restart.txt"
   after=$(ids "$D/join_after_restart.txt" '^spawn  #[0-9]+')
@@ -218,6 +222,36 @@ sc_death() {
   local last
   last=$(grep -E '\| remote .* hp [0-9]+/1600' "$H" | tail -n1 | sed -nE 's/.* hp ([0-9]+)\/1600.*/\1/p')
   expect_num "the join's last reported health" "${last:-0}" -eq 1600
+}
+
+sc_request() {
+  run_pair 24 16 --enemies "$WAVE" -- --request-restart-after 6 || return 0
+  expect_rc 0 0
+  expect "$J" '^event  sent RestartRequest \(wave 1\); enemy table cleared$' "join sends RestartRequest"
+  expect "$H" '^event  peer RestartRequest \(wave 1, map DLCA_Master_P\)$' "host gets RestartRequest"
+  expect "$H" '^event  sent EnemiesReset \(wave 1\)$' "host follows: EnemiesReset"
+  expect_num "host respawns 5 with new ids" "$(cnt "$H" '^spawn  #(6|7|8|9|10) .*\(restarted wave\)$')" -eq 5
+  expect "$J" '^event  peer EnemiesReset \(wave 1, map DLCA_Master_P\)$' "join gets EnemiesReset"
+  local after
+  sed -n '/^event  peer EnemiesReset/,$p' "$J" >"$D/join_after_reset.txt"
+  after=$(ids "$D/join_after_reset.txt" '^spawn  #[0-9]+')
+  if [[ "$after" == "6 7 8 9 10" ]]; then ok "join spawns #6-#10 after the reset" "$after"
+  else bad "join spawns #6-#10 after the reset" "got: $after"; fi
+  expect_last "$J" 'enemies 5' "join ends with the 5 new enemies only"
+}
+
+sc_hostrequest() {
+  run_pair 24 18 --enemies "$WAVE" --request-restart-after 8 -- || return 0
+  expect_rc 0 0
+  expect "$H" '^event  sent RestartRequest \(wave 1\)$' "host sends RestartRequest"
+  expect "$J" '^event  peer RestartRequest \(wave 1, map DLCA_Master_P\)$' "join gets RestartRequest"
+  expect "$J" '^event  enemy table cleared$' "join clears its enemy table"
+  expect_num "host respawns 5 with new ids" "$(cnt "$H" '^spawn  #(6|7|8|9|10) .*\(restarted wave\)$')" -eq 5
+  local after
+  sed -n '/^event  enemy table cleared/,$p' "$J" >"$D/join_after_request.txt"
+  after=$(ids "$D/join_after_request.txt" '^spawn  #[0-9]+')
+  if [[ "$after" == "6 7 8 9 10" ]]; then ok "join spawns #6-#10 after the request" "$after"
+  else bad "join spawns #6-#10 after the request" "got: $after"; fi
 }
 
 sc_reject() {

@@ -51,7 +51,7 @@ struct OutMsg {
   bool reliable;
 };
 std::deque<OutMsg> g_out;                    // combat messages to send
-std::deque<std::vector<uint8_t>> g_in;       // combat messages received
+std::deque<GameMsg> g_in;                    // combat messages received (with arrival time)
 constexpr size_t kMaxQueued = 4096;
 
 HANDLE g_thread = nullptr;
@@ -244,24 +244,6 @@ void OnReceive(ENetPeer* peer, const uint8_t* data, size_t size) {
       SetPhase(Phase::Error, "the other player rejected us: " + why);
       return;
     }
-    case proto::Type::EnemySpawn:
-    case proto::Type::EnemyStates:
-    case proto::Type::EnemyDeath:
-    case proto::Type::WaveState:
-    case proto::Type::Fire:
-    case proto::Type::Hit:
-    case proto::Type::OwnedStates:
-    case proto::Type::PlayerEvent: {
-      if (!t_peer_ok) return;
-      std::lock_guard lock(g_mutex);
-      if (g_in.size() >= kMaxQueued) {
-        g_in.pop_front();
-        ++g_status.game_dropped;
-      }
-      g_in.emplace_back(data, data + size);
-      ++g_status.game_received;
-      return;
-    }
     case proto::Type::State: {
       if (!t_peer_ok) return;
       proto::State s;
@@ -273,6 +255,17 @@ void OnReceive(ENetPeer* peer, const uint8_t* data, size_t size) {
       g_status.remote_recv_ms = recv_ms;
       g_status.has_remote = true;
       ++g_status.received;
+      return;
+    }
+    default: {  // every combat type (EnemySpawn and later): queued for the game side
+      if (*type < proto::Type::EnemySpawn || !t_peer_ok) return;
+      std::lock_guard lock(g_mutex);
+      if (g_in.size() >= kMaxQueued) {
+        g_in.pop_front();
+        ++g_status.game_dropped;
+      }
+      g_in.push_back(GameMsg{std::vector<uint8_t>(data, data + size), NowMs()});
+      ++g_status.game_received;
       return;
     }
   }
@@ -481,10 +474,9 @@ void SendGame(std::vector<uint8_t> bytes, bool reliable) {
   g_out.push_back({std::move(bytes), reliable});
 }
 
-std::vector<std::vector<uint8_t>> TakeGame() {
+std::vector<GameMsg> TakeGame() {
   std::lock_guard lock(g_mutex);
-  std::vector<std::vector<uint8_t>> out(std::make_move_iterator(g_in.begin()),
-                                        std::make_move_iterator(g_in.end()));
+  std::vector<GameMsg> out(std::make_move_iterator(g_in.begin()), std::make_move_iterator(g_in.end()));
   g_in.clear();
   return out;
 }

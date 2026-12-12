@@ -28,6 +28,13 @@
 //            --restart-after <s> host only: s seconds after the wave starts, send PlayerEvent
 //                             WaveRestart and announce a fresh wave (all enemies, new net ids)
 //            --die-after <s>  join only: after s seconds send PlayerEvent Died, Respawned 5 s later
+//            --request-restart-after <s>  either mode (protocol 6): after s seconds send
+//                             PlayerEvent RestartRequest, as if our player pressed "Restart the
+//                             arena on both PCs" (the game should run its RestartCommand); in
+//                             host mode the fake wave then starts over like --restart-after
+//            In host mode a RestartRequest or WaveRestart from the client restarts the fake
+//            wave the way the real host does after following it: EnemiesReset, then the same
+//            wave again with fresh net ids.
 //            --at <x,y,z>     stand still at this point (e.g. next to the host's enemies)
 //
 // Protocol 5 behaviour:
@@ -59,7 +66,7 @@ void Usage() {
       "       fakepeer join <ip> [port]\n"
       "options: --hash <sha256>  --seconds <n>  --still  --tour  --bind <ip> (host)\n"
       "         --shoot <dmg> --every <ms> (join: hit the host's enemies)\n"
-      "         --die-after <s> (join: die, respawn 5 s later)\n"
+      "         --die-after <s> (join: die, respawn 5 s later)  --request-restart-after <s> (either)\n"
       "         --enemies <Arch:n,...> --hp <n> --kill-every <s> --target-client <n> --restart-after <s>\n"
       "         (host: run a fake wave)");
 }
@@ -89,6 +96,7 @@ int main(int argc, char** argv) {
   int target_client = 0;
   int restart_after = 0;  // host: seconds after the wave starts
   int die_after = 0;      // join: seconds after start
+  int request_restart_after = 0;  // either: seconds after start (protocol 6 RestartRequest)
 
   int i = 2;
   if (mode == "join") {
@@ -118,6 +126,8 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--target-client") && i + 1 < argc) target_client = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--restart-after") && i + 1 < argc) restart_after = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--die-after") && i + 1 < argc) die_after = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--request-restart-after") && i + 1 < argc)
+      request_restart_after = std::atoi(argv[++i]);
     else {
       Usage();
       return 2;
@@ -180,6 +190,8 @@ int main(int argc, char** argv) {
   uint32_t wave_session = 0;
   ULONGLONG next_states = 0, next_kill = 0, restart_at = 0;
   bool restarted = false;
+  bool peer_restart = false;      // host: the client restarted / asked us to: start the wave over
+  bool restart_requested = false;  // --request-restart-after sent
   const int32_t kWaveNumber = 1;
   // The WaveState we sent last (resend on change or on a new session).
   bool wave_state_sent = false;
@@ -229,7 +241,9 @@ int main(int argc, char** argv) {
         p::EnemyStates b;
         if (!p::Decode(m.data(), m.size(), b)) continue;
         for (const auto& e : b.enemies) {
-          Seen& x = enemies[e.id];
+          auto known = enemies.find(e.id);
+          if (known == enemies.end()) continue;  // not announced (e.g. a late state after a reset)
+          Seen& x = known->second;
           if (x.health != e.health || x.acked != e.last_hit_seq)
             std::printf("state  #%u health %.0f shield %.0f acked hit %u\n", e.id, e.health, e.shield,
                         e.last_hit_seq);
@@ -292,13 +306,19 @@ int main(int argc, char** argv) {
       } else if (type == p::Type::PlayerEvent) {
         p::PlayerEvent ev;
         if (!p::Decode(m.data(), m.size(), ev)) continue;
-        const char* kind = ev.kind == p::PlayerEventKind::Died        ? "Died"
-                           : ev.kind == p::PlayerEventKind::Respawned ? "Respawned"
-                                                                      : "WaveRestart";
+        const char* kind = ev.kind == p::PlayerEventKind::Died             ? "Died"
+                           : ev.kind == p::PlayerEventKind::Respawned      ? "Respawned"
+                           : ev.kind == p::PlayerEventKind::WaveRestart    ? "WaveRestart"
+                           : ev.kind == p::PlayerEventKind::RestartRequest ? "RestartRequest"
+                                                                           : "EnemiesReset";
         std::printf("event  peer %s (wave %d, map %s)\n", kind, ev.wave, ev.map.c_str());
-        if (ev.kind == p::PlayerEventKind::WaveRestart) {  // the host starts over: drop our copies
-          enemies.clear();
-          std::printf("event  enemy table cleared for the restarted wave\n");
+        if (ev.kind != p::PlayerEventKind::Died && ev.kind != p::PlayerEventKind::Respawned) {
+          if (mode == "join") {  // the host starts over or resets its list: drop our copies
+            enemies.clear();
+            std::printf("event  enemy table cleared\n");
+          } else if (ev.kind != p::PlayerEventKind::EnemiesReset) {
+            peer_restart = true;  // host: follow it (below), like the real host would
+          }
         }
       } else if (type == p::Type::OwnedStates && !wave.empty()) {
         p::OwnedStates o;
@@ -421,16 +441,39 @@ int main(int argc, char** argv) {
           break;
         }
       }
+      // Protocol 6: our own player pressed the restart button (RestartRequest), or the client
+      // restarted / asked (we follow: EnemiesReset, as the real host does when its own reset is
+      // the echo of a restart already under way).
+      bool restart_now = false;
+      p::PlayerEventKind restart_kind = p::PlayerEventKind::WaveRestart;
+      if (wave_started && connected && request_restart_after > 0 && !restart_requested &&
+          now - start >= static_cast<ULONGLONG>(request_restart_after) * 1000) {
+        restart_requested = true;
+        restart_now = true;
+        restart_kind = p::PlayerEventKind::RestartRequest;
+      }
+      if (wave_started && connected && peer_restart) {
+        peer_restart = false;
+        restart_now = true;
+        restart_kind = p::PlayerEventKind::EnemiesReset;
+      }
       if (wave_started && connected && restart_at != 0 && !restarted && now >= restart_at) {
-        // --restart-after: tell the client, then the same wave again with fresh net ids (ids are
-        // never reused within a map).
         restarted = true;
+        restart_now = true;
+      }
+      if (restart_now) {
+        // Tell the client, then the same wave again with fresh net ids (ids are never reused
+        // within a map).
         p::PlayerEvent ev;
-        ev.kind = p::PlayerEventKind::WaveRestart;
+        ev.kind = restart_kind;
         ev.wave = kWaveNumber;
         ev.map = "DLCA_Master_P";
         net::SendGame(p::Encode(ev), true);
-        std::printf("event  sent WaveRestart (wave %d)\n", kWaveNumber);
+        std::printf("event  sent %s (wave %d)\n",
+                    restart_kind == p::PlayerEventKind::WaveRestart      ? "WaveRestart"
+                    : restart_kind == p::PlayerEventKind::RestartRequest ? "RestartRequest"
+                                                                         : "EnemiesReset",
+                    kWaveNumber);
         const uint16_t id_base = static_cast<uint16_t>(wave.size());
         for (Fake& f : wave) {
           f.id = static_cast<uint16_t>(f.id + id_base);
@@ -504,6 +547,16 @@ int main(int argc, char** argv) {
         }
       }
       if (!o.enemies.empty()) net::SendGame(p::Encode(o), false);
+    }
+    if (mode == "join" && request_restart_after > 0 && !restart_requested &&
+        net::GetStatus().phase == net::Phase::Connected &&
+        now - start >= static_cast<ULONGLONG>(request_restart_after) * 1000) {
+      namespace p = net::proto;
+      restart_requested = true;
+      net::SendGame(p::Encode(p::PlayerEvent{p::PlayerEventKind::RestartRequest, last_wave, "DLCA_Master_P"}),
+                    true);
+      enemies.clear();  // we restart too: the host's fresh wave follows
+      std::printf("event  sent RestartRequest (wave %d); enemy table cleared\n", last_wave);
     }
     if (mode == "join" && die_after > 0 && net::GetStatus().phase == net::Phase::Connected) {
       namespace p = net::proto;

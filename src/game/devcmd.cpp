@@ -433,22 +433,8 @@ void CmdConsole(const std::string& line, const PlayerSnapshot& s) {
   std::string text = line.substr(at);
   while (!text.empty() && text.front() == ' ') text.erase(text.begin());
   if (text.empty()) return LOG_WARN("[dev] usage: console <command>");
-  static const call::Function* fn = call::Describe("Engine.PlayerController.ConsoleCommand");
-  if (!fn || fn->native_index != 0) return LOG_WARN("[dev] console: PlayerController.ConsoleCommand not callable");
   const uintptr_t pc = s.pc;
-  gt::Post([=] {
-    if (!obj::IsValid(pc)) return LOG_WARN("[dev] console: no player controller");
-    std::wstring w(text.begin(), text.end());
-    struct FString {
-      const wchar_t* data;
-      int32_t num, max;
-    } str{w.c_str(), static_cast<int32_t>(w.size() + 1), static_cast<int32_t>(w.size() + 1)};
-    call::Params pr(*fn);
-    if (!pr.Set("Command", str)) return LOG_WARN("[dev] console: no Command parameter");
-    pr.Set("bWriteToLog", static_cast<uint32_t>(1));
-    const bool ok = call::InvokeWithStrings(pc, pr);
-    LOG_INFO("[dev] console '%s' -> %s", text.c_str(), ok ? "called" : "REFUSED");
-  });
+  gt::Post([=] { call::ConsoleCommand(pc, text); });
 }
 
 void Run(const std::string& line, const PlayerSnapshot& s) {

@@ -188,6 +188,15 @@ void DrawPlayerTab() {
     bool vel = game::combat::CopyVelocity();
     if (ImGui::Checkbox("Experimental: animate frozen enemy copies (velocity)", &vel))
       game::combat::SetCopyVelocity(vel);
+    // Restarts in sync (Phase 6): one button restarts the arena here and on the other PC.
+    if (ImGui::Button("Restart the arena on both PCs")) game::combat::RequestRestartBoth();
+    ImGui::SameLine();
+    ImGui::TextDisabled("(console LoadCheckpoint here and there)");
+    bool ar = game::combat::AutoRestart();
+    if (ImGui::Checkbox("Restart here when the other player presses it", &ar)) game::combat::SetAutoRestart(ar);
+    bool fr = game::combat::FollowRestarts();
+    if (ImGui::Checkbox("Experimental: also restart when the other player's arena restarts by itself", &fr))
+      game::combat::SetFollowRestarts(fr);
   }
 
   ImGui::Separator();
