@@ -185,9 +185,16 @@ void DrawPlayerTab() {
     if (!cs.notice.empty() && GetTickCount64() - cs.notice_ms < 20000)
       ImGui::TextColored(ImVec4(1.f, 0.8f, 0.2f, 1.f), "  %s", cs.notice.c_str());
     if (!cs.last.empty()) ImGui::TextWrapped("  %s", cs.last.c_str());
-    bool vel = game::combat::CopyVelocity();
-    if (ImGui::Checkbox("Experimental: animate frozen enemy copies (velocity)", &vel))
-      game::combat::SetCopyVelocity(vel);
+    // How the other PC's enemies are held on this screen (Phase 6; 1 and 2 are experiments).
+    int mode = game::combat::CopyMode();
+    ImGui::TextUnformatted("Other PC's enemies here:");
+    ImGui::SameLine();
+    bool changed = ImGui::RadioButton("frozen (slide)", &mode, 0);
+    ImGui::SameLine();
+    changed |= ImGui::RadioButton("frozen + velocity", &mode, 1);
+    ImGui::SameLine();
+    changed |= ImGui::RadioButton("suspended (walk, experimental)", &mode, 2);
+    if (changed) game::combat::SetCopyMode(mode);
     // Restarts in sync (Phase 6): one button restarts the arena here and on the other PC.
     if (ImGui::Button("Restart the arena on both PCs")) game::combat::RequestRestartBoth();
     ImGui::SameLine();

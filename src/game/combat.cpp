@@ -243,6 +243,7 @@ int g_life = -1;  // -1 unknown, 0 dead, 1 alive
 ULONGLONG g_dead_since = 0;
 
 void Freeze(uintptr_t pawn, bool on);  // client section
+void Hold(uintptr_t pawn, bool on);    // client section: Freeze or suspend, by CopyMode
 
 // Client: the copy of an enemy we own fights by itself. Only if it ends up this far from where
 // the host last had it (a desync, not normal movement: the host follows our copy) is it moved.
@@ -296,17 +297,26 @@ void SetNotice(const char* fmt, ...) {
 }
 
 // ---- options ([Combat] in InfiniteTogether.ini; the overlay changes and saves them) ----------
-// CopyVelocity (default 0, unverified): a frozen copy slides to its positions in its idle pose;
-//   with this on, the other PC's Actor.Velocity is also written into it every frame, in the hope
-//   that the game's speed-driven animation blend then plays walk/run.
+// CopyMode: how a copy of an enemy the OTHER PC runs is held still here (see Hold):
+//   0 freeze (default, verified 2026-12-12): XPawn.FreezePawn; the pose freezes, it slides.
+//   1 freeze + velocity (unverified): also write the other PC's Actor.Velocity every frame, in
+//     the hope that a speed-driven animation blend plays walk/run.
+//   2 suspend + steer (unverified on this build): see SuspendFields. The AI stops deciding but
+//     its animation keeps running and its legs follow the other PC's movement.
+//   Older ini files: CopyVelocity=1 means CopyMode 1.
+// SuspendDelayMs (default 2500): CopyMode 2 leaves a newly seen local enemy to its own AI (its
+//   weapon blocked) this long first, so it draws its weapon (a pawn held from its spawn stays
+//   empty-handed, per the notes cited at SuspendFields).
 // AutoRestart (default 1): when the other player presses "Restart the arena on both PCs", run
 //   RestartCommand here too.
 // FollowRestarts (default 0, unverified): also run it when the other PC's arena was reset by the
 //   game itself (death menu "restart", pause menu), detected from its enemies all vanishing.
 // RestartCommand (default LoadCheckpoint): the console command that restarts the arena here.
 struct Options {
-  std::atomic<bool> copy_velocity{false}, auto_restart{true}, follow_restarts{false};
+  std::atomic<int> copy_mode{0};
+  std::atomic<bool> auto_restart{true}, follow_restarts{false};
   std::string restart_cmd = "LoadCheckpoint";
+  ULONGLONG suspend_delay_ms = 2500;
 };
 Options g_opt;
 std::once_flag g_opt_once;
@@ -314,7 +324,9 @@ std::wstring IniPath() { return core::paths::SelfDir() + L"\\InfiniteTogether.in
 const Options& Opt() {
   std::call_once(g_opt_once, [] {
     const std::wstring ini = IniPath();
-    g_opt.copy_velocity = GetPrivateProfileIntW(L"Combat", L"CopyVelocity", 0, ini.c_str()) != 0;
+    const int legacy = GetPrivateProfileIntW(L"Combat", L"CopyVelocity", 0, ini.c_str()) != 0 ? 1 : 0;
+    g_opt.copy_mode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Combat", L"CopyMode", legacy, ini.c_str())), 0, 2);
+    g_opt.suspend_delay_ms = std::min<UINT>(GetPrivateProfileIntW(L"Combat", L"SuspendDelayMs", 2500, ini.c_str()), 20000);
     g_opt.auto_restart = GetPrivateProfileIntW(L"Combat", L"AutoRestart", 1, ini.c_str()) != 0;
     g_opt.follow_restarts = GetPrivateProfileIntW(L"Combat", L"FollowRestarts", 0, ini.c_str()) != 0;
     wchar_t cmd[96] = {};
@@ -323,8 +335,8 @@ const Options& Opt() {
     for (const wchar_t* p = cmd; *p; ++p)
       if (*p >= 0x20 && *p < 0x7F) c.push_back(static_cast<char>(*p));  // ASCII only
     if (!c.empty()) g_opt.restart_cmd = c;
-    LOG_INFO("[combat] options: CopyVelocity=%d AutoRestart=%d FollowRestarts=%d RestartCommand=%s",
-             g_opt.copy_velocity.load() ? 1 : 0, g_opt.auto_restart.load() ? 1 : 0,
+    LOG_INFO("[combat] options: CopyMode=%d SuspendDelayMs=%llu AutoRestart=%d FollowRestarts=%d RestartCommand=%s",
+             g_opt.copy_mode.load(), g_opt.suspend_delay_ms, g_opt.auto_restart.load() ? 1 : 0,
              g_opt.follow_restarts.load() ? 1 : 0, g_opt.restart_cmd.c_str());
   });
   return g_opt;
@@ -333,12 +345,12 @@ void SaveOpt(const wchar_t* key, bool on) {
   if (!WritePrivateProfileStringW(L"Combat", key, on ? L"1" : L"0", IniPath().c_str()))
     LOG_WARN("[combat] could not save option %ls", key);
 }
-bool CopyVelocityOn() { return Opt().copy_velocity; }
+int CopyModeNow() { return Opt().copy_mode; }
 void WriteVelocity(uintptr_t pawn, const float v[3]) {
-  if (r.velocity.offset < 0 || !CopyVelocityOn()) return;
+  if (r.velocity.offset < 0 || CopyModeNow() != 1) return;
   float c[3];
   for (int i = 0; i < 3; ++i) c[i] = std::isfinite(v[i]) ? std::clamp(v[i], -2000.f, 2000.f) : 0.f;
-  core::SafeCopy(reinterpret_cast<void*>(pawn + static_cast<uintptr_t>(r.velocity.offset)), c, sizeof(c));
+  core::SafeWriteBytes(reinterpret_cast<void*>(pawn + static_cast<uintptr_t>(r.velocity.offset)), c, sizeof(c));
 }
 void ReadVec(uintptr_t o, const Prop& p, float out[3]) {
   out[0] = out[1] = out[2] = 0.f;
@@ -752,7 +764,7 @@ void ApplyHit(Ref ref, uint16_t id, uint32_t seq, float hd, float sd, uintptr_t 
     LOG_WARN("[combat] enemy #%u: health 0 but cannot call XKilledBy", id);
     return;
   }
-  Freeze(p, false);  // it may be frozen because the client owns it (HostFrame)
+  Hold(p, false);  // it may be held because the client owns it (HostFrame)
   call::Params params(*r.killed_by);
   params.Set("EventInstigator", static_cast<uint32_t>(pc));
   const bool ok = call::Invoke(p, params);
@@ -962,6 +974,7 @@ struct GtCopy {
 std::unordered_map<uint16_t, GtCopy> g_gt;
 std::unordered_map<uintptr_t, bool> g_no_fire;  // game thread: pawns whose weapons may not fire
 std::unordered_map<uintptr_t, bool> g_fighting;  // game thread: copies unfrozen to fight us
+std::unordered_map<uintptr_t, ULONGLONG> g_first_seen;  // game thread: local enemy -> first frame seen
 uint32_t g_hit_seq = 0;
 ULONGLONG g_next_freeze = 0;
 
@@ -970,6 +983,186 @@ void Freeze(uintptr_t pawn, bool on) {
   call::Params pr(*r.freeze);
   pr.Set("bEnabled", static_cast<uint32_t>(on ? 1 : 0));
   call::Invoke(pawn, pr);
+}
+
+// ---- suspended copies (CopyMode 2, Phase 6, UNVERIFIED on this exe) --------------------------
+// Source: the published notes of another BioShock Infinite co-op project, verified there on a
+// different exe build (Steam build 10404041), so every name below is looked up by reflection
+// and the mode falls back to freezing if any core one is missing:
+//   https://github.com/cranebeaker/coop-anything (games/bioshock-infinite/NOTES.md, "v18" and
+//   "v24": "brainless enemies on the client", "Enemy locomotion, stops and turns").
+// - XAIController.bIsSuspended = true and the pawn's Physics = 0 (PHYS_None): the AI stops
+//   deciding (no moves, no targets, no shots) but the Morpheme animation keeps running.
+// - Writing Velocity does not make a pawn walk; its legs follow its movement model,
+//   XPawn.ActionModel.MovementModel: moving = bManualSteeringMode with TargetLocation about 1 s
+//   ahead along the velocity, plus the pawn's Acceleration; idle = HasArrived and
+//   bMovementIsFrozen, zero Acceleration.
+// - Not done here yet (the notes do it): the other PC's pedal type / move type / intent and a
+//   "braking" bit, clearing ActionModel.FaceTracker.TrackTargetEntries (else it keeps turning
+//   toward the target its AI had), turn-in-place thresholds. The first run logs every field of
+//   the movement model so the next step can use the real names.
+struct SuspendFields {
+  int state = 0;  // 0 not tried, 1 ok, -1 missing (CopyMode 2 then freezes instead)
+  Prop suspended;  // <controller class>.bIsSuspended (BoolProperty)
+  uint32_t suspended_mask = 0;
+  uintptr_t ctrl_cls = 0;  // the controller class it was found on (re-checked per pawn)
+  Prop physics;            // Actor.Physics (ByteProperty)
+  Prop accel;              // Actor.Acceleration (Vector)
+  // Steering (optional: without it a suspended copy still slides, but animated in place).
+  bool steer = false;
+  Prop action_model;          // XPawn.ActionModel (ObjectProperty)
+  Prop movement;              // <action model class>.MovementModel (object, or inline struct)
+  bool movement_is_object = false;
+  Prop arrived, frozen, manual, target;  // in the movement model
+  uint32_t arrived_mask = 0, frozen_mask = 0, manual_mask = 0;
+};
+SuspendFields g_sf;  // game thread
+
+constexpr uintptr_t kPropTargetOff = 0x58;  // UObjectProperty::PropertyClass / UStructProperty::Struct
+                                            // (right after UProperty, like UBoolProperty::BitMask)
+
+// The movement model of `pawn`: an object, or the inline struct's address. 0 if none.
+uintptr_t MovementBase(uintptr_t pawn) {
+  const uintptr_t am = Field<uintptr_t>(pawn, g_sf.action_model);
+  if (!am || !obj::IsValid(am)) return 0;
+  if (!g_sf.movement_is_object) return am + static_cast<uintptr_t>(g_sf.movement.offset);
+  const uintptr_t mm = Field<uintptr_t>(am, g_sf.movement);
+  return mm && obj::IsValid(mm) ? mm : 0;
+}
+
+// Game thread, once (on the first pawn that needs it).
+bool ResolveSuspend(uintptr_t pawn) {
+  if (g_sf.state) return g_sf.state > 0;
+  namespace rf = ue::reflection;
+  SuspendFields f;
+  f.state = -1;
+  const uintptr_t ctrl = Field<uintptr_t>(pawn, r.controller);
+  const uintptr_t actor = obj::FindByPath("Engine.Actor", "Class");
+  if (ctrl && obj::IsValid(ctrl) && actor) {
+    f.ctrl_cls = obj::ClassOf(ctrl);
+    const bool core = BoolMask(f.ctrl_cls, "bIsSuspended", f.suspended, f.suspended_mask) &&
+                      rf::FindProp(actor, "Physics", f.physics) && f.physics.type == "ByteProperty" &&
+                      rf::FindProp(actor, "Acceleration", f.accel) && f.accel.elem_size == 12;
+    if (core) f.state = 1;
+  }
+  if (f.state > 0 && rf::FindProp(r.xpawn, "ActionModel", f.action_model) && f.action_model.type == "ObjectProperty") {
+    const uintptr_t am = Field<uintptr_t>(pawn, f.action_model);
+    uintptr_t mm_struct = 0;
+    if (am && obj::IsValid(am) && rf::FindProp(obj::ClassOf(am), "MovementModel", f.movement)) {
+      if (f.movement.type == "ObjectProperty") {
+        f.movement_is_object = true;
+        const uintptr_t mm = Field<uintptr_t>(am, f.movement);
+        if (mm && obj::IsValid(mm)) mm_struct = obj::ClassOf(mm);
+      } else if (f.movement.type == "StructProperty") {
+        uintptr_t st = 0;  // the struct's UScriptStruct, validated as a live object
+        if (core::SafeRead(f.movement.ptr + kPropTargetOff, st) && st && obj::IsValid(st)) mm_struct = st;
+      }
+    }
+    if (mm_struct) {
+      LOG_INFO("[combat] suspend: movement model %s (%s), its fields:", obj::NameOf(mm_struct).c_str(),
+               f.movement.type.c_str());
+      rf::ForEachProp(mm_struct, true, [](const Prop& p) {
+        LOG_INFO("[combat]   +0x%X %s %s", p.offset, p.type.c_str(), p.name.c_str());
+        return true;
+      });
+      f.steer = BoolMask(mm_struct, "HasArrived", f.arrived, f.arrived_mask) &&
+                BoolMask(mm_struct, "bMovementIsFrozen", f.frozen, f.frozen_mask) &&
+                BoolMask(mm_struct, "bManualSteeringMode", f.manual, f.manual_mask) &&
+                rf::FindProp(mm_struct, "TargetLocation", f.target) && f.target.elem_size == 12;
+    }
+  }
+  LOG_INFO("[combat] suspend mode: %s (bIsSuspended %s, steering %s)",
+           f.state > 0 ? "available" : "NOT available, copies are frozen instead",
+           f.suspended.offset >= 0 ? "found" : "missing", f.steer ? "found" : "missing");
+  g_sf = f;
+  return g_sf.state > 0;
+}
+
+void WriteBit(uintptr_t base, const Prop& p, uint32_t mask, bool on) {
+  if (p.offset < 0 || !mask) return;
+  uint32_t v = 0;
+  if (!core::SafeRead(base + static_cast<uintptr_t>(p.offset), v)) return;
+  const uint32_t w = on ? (v | mask) : (v & ~mask);
+  if (w != v) core::SafeWrite(base + static_cast<uintptr_t>(p.offset), w);
+}
+
+// Game thread: how each pawn is held, to let it go the same way (and switch when CopyMode
+// changes while it is held).
+struct Held {
+  int how = 0;  // 1 frozen, 2 suspended
+  uint8_t physics = 1;  // its Physics before suspending (PHYS_Walking)
+  uintptr_t ctrl = 0;   // the controller we suspended
+};
+std::unordered_map<uintptr_t, Held> g_held;
+
+// Returns false when it could not suspend (no live controller): the caller freezes instead.
+bool Suspend(uintptr_t pawn, Held& h, bool on) {
+  if (on) {
+    const uintptr_t ctrl = Field<uintptr_t>(pawn, r.controller);
+    if (!ctrl || !obj::IsValid(ctrl)) return false;
+    if (h.how != 2) {
+      h.physics = Field<uint8_t>(pawn, g_sf.physics);
+      if (h.physics == 0) h.physics = 1;
+    }
+    h.ctrl = ctrl;
+    WriteBit(ctrl, g_sf.suspended, g_sf.suspended_mask, true);
+    if (Field<uint8_t>(pawn, g_sf.physics) != 0)
+      core::SafeWrite(pawn + static_cast<uintptr_t>(g_sf.physics.offset), static_cast<uint8_t>(0));
+    return true;
+  }
+  if (h.ctrl && obj::IsValid(h.ctrl) && h.ctrl == Field<uintptr_t>(pawn, r.controller))
+    WriteBit(h.ctrl, g_sf.suspended, g_sf.suspended_mask, false);
+  core::SafeWrite(pawn + static_cast<uintptr_t>(g_sf.physics.offset), h.physics);
+  if (g_sf.steer) {  // give the movement model back to the AI
+    if (const uintptr_t mm = MovementBase(pawn)) {
+      WriteBit(mm, g_sf.manual, g_sf.manual_mask, false);
+      WriteBit(mm, g_sf.frozen, g_sf.frozen_mask, false);
+    }
+  }
+  return true;
+}
+
+// Game thread: hold a copy still (on) or let it run on our AI (off), the CopyMode way. Called
+// again every 500 ms while held: a hit reaction unfreezes a frozen pawn (PLAN Phase 5). Callers
+// have checked the pawn (Same).
+void Hold(uintptr_t pawn, bool on) {
+  int want = !on ? 0 : (CopyModeNow() == 2 && ResolveSuspend(pawn)) ? 2 : 1;
+  Held& h = g_held[pawn];
+  if (h.how && h.how != want) {  // let go the old way first
+    if (h.how == 1) Freeze(pawn, false);
+    else Suspend(pawn, h, false);
+    h.how = 0;
+  }
+  if (want == 2 && !Suspend(pawn, h, true)) want = 1;
+  if (want == 1) Freeze(pawn, true);
+  h.how = want;
+  if (!want) g_held.erase(pawn);
+}
+
+bool IsSuspended(uintptr_t pawn) {
+  auto it = g_held.find(pawn);
+  return it != g_held.end() && it->second.how == 2;
+}
+
+// Game thread, every frame for a suspended copy: steer its legs from the other PC's velocity.
+void Steer(uintptr_t pawn, const float loc[3], const float vel[3]) {
+  if (!g_sf.steer || !IsSuspended(pawn)) return;
+  const uintptr_t mm = MovementBase(pawn);
+  if (!mm) return;
+  const float vx = std::isfinite(vel[0]) ? vel[0] : 0.f, vy = std::isfinite(vel[1]) ? vel[1] : 0.f;
+  const float speed = std::sqrt(vx * vx + vy * vy);
+  const bool moving = speed > 40.f;  // u/s; enemies walk at 150+, idle drift stays below
+  WriteBit(mm, g_sf.manual, g_sf.manual_mask, moving);
+  WriteBit(mm, g_sf.arrived, g_sf.arrived_mask, !moving);
+  WriteBit(mm, g_sf.frozen, g_sf.frozen_mask, !moving);
+  float a[3] = {0.f, 0.f, 0.f};
+  if (moving) {
+    const float t[3] = {loc[0] + vx, loc[1] + vy, loc[2]};  // 1 s ahead
+    core::SafeWriteBytes(reinterpret_cast<void*>(mm + static_cast<uintptr_t>(g_sf.target.offset)), t, sizeof(t));
+    a[0] = vx / speed * 2048.f;  // UE3's usual AccelRate
+    a[1] = vy / speed * 2048.f;
+  }
+  core::SafeWriteBytes(reinterpret_cast<void*>(pawn + static_cast<uintptr_t>(g_sf.accel.offset)), a, sizeof(a));
 }
 
 // Game thread, inside ProcessEvent: a frozen enemy's weapon must not fire (recon 2026-12-12:
@@ -999,11 +1192,13 @@ void ClientFrame() {
     if (!g_client_on) {
       if (!g_no_fire.empty() || !g_gt.empty()) {  // just left the client role: let them go
         for (const Ref& f : g_frozen)
-          if (Same(f)) Freeze(f.ptr, false);
+          if (Same(f)) Hold(f.ptr, false);
         g_frozen.clear();
         g_no_fire.clear();
         g_fighting.clear();
         g_gt.clear();
+        g_first_seen.clear();
+        g_held.clear();
       }
       return;
     }
@@ -1026,6 +1221,12 @@ void ClientFrame() {
     std::erase_if(g_fighting, [&](const auto& kv) {
       return std::none_of(frozen.begin(), frozen.end(), [&](const Ref& f) { return f.ptr == kv.first && Same(f); });
     });
+    std::erase_if(g_first_seen, [&](const auto& kv) {
+      return std::none_of(frozen.begin(), frozen.end(), [&](const Ref& f) { return f.ptr == kv.first; });
+    });
+    std::erase_if(g_held, [&](const auto& kv) {  // gone pawns: nothing to let go
+      return std::none_of(frozen.begin(), frozen.end(), [&](const Ref& f) { return f.ptr == kv.first && Same(f); });
+    });
     std::unordered_map<uintptr_t, bool> may_fire;
     for (const Drive& d : drive)
       if (d.targets_client && !d.dead) may_fire[d.local.ptr] = true;
@@ -1035,16 +1236,21 @@ void ClientFrame() {
       if (!fights) g_no_fire[f.ptr] = true;
       if (Field<float>(f.ptr, r.health) <= 0.f || !Field<uintptr_t>(f.ptr, r.controller)) continue;
       const bool was = g_fighting.count(f.ptr) != 0;
+      const ULONGLONG first = g_first_seen.emplace(f.ptr, now).first->second;
       if (fights && !was) {
         g_fighting[f.ptr] = true;
-        Freeze(f.ptr, false);
-        LOG_INFO("[combat] client: %s fights us now (unfrozen)", obj::NameOf(f.ptr).c_str());
+        Hold(f.ptr, false);
+        LOG_INFO("[combat] client: %s fights us now (runs on our AI)", obj::NameOf(f.ptr).c_str());
       } else if (!fights) {
         if (was) {
           g_fighting.erase(f.ptr);
-          LOG_INFO("[combat] client: %s no longer fights us (frozen)", obj::NameOf(f.ptr).c_str());
+          LOG_INFO("[combat] client: %s no longer fights us (held)", obj::NameOf(f.ptr).c_str());
         }
-        Freeze(f.ptr, true);
+        // Suspending (CopyMode 2) a pawn from its spawn leaves it empty-handed: a new one runs
+        // its own AI a moment first (weapon blocked above, not moved by step 3). Not held yet
+        // also means not moved (see InGrace).
+        if (CopyModeNow() == 2 && !g_held.count(f.ptr) && now - first < Opt().suspend_delay_ms) continue;
+        Hold(f.ptr, true);
       }
     }
   }
@@ -1058,7 +1264,7 @@ void ClientFrame() {
     if (d.dead) {  // the host says it died: kill our copy through the game
       if (alive && !g.killed && r.killed_by && obj::IsValid(pc)) {
         g.killed = true;
-        Freeze(p, false);
+        Hold(p, false);
         core::SafeWrite(p + static_cast<uintptr_t>(r.health.offset), 0.f);
         call::Params params(*r.killed_by);
         params.Set("EventInstigator", static_cast<uint32_t>(pc));
@@ -1099,7 +1305,7 @@ void ClientFrame() {
         hit.flags = 0;
         net::SendGame(proto::Encode(hit), true);
         g.last_sent = hit.seq;
-        if (!d.targets_client) Freeze(p, true);  // the hit reaction just unfroze it
+        if (!d.targets_client && g_held.count(p)) Hold(p, true);  // the hit reaction just unfroze it
         {
           std::lock_guard lock(g_mu);
           ++g_status.hits_applied;  // client: hits sent
@@ -1128,6 +1334,7 @@ void ClientFrame() {
       } else {
         std::memcpy(loc, d.b.loc, sizeof(loc));
       }
+      if (!d.targets_client && !g_held.count(p)) continue;  // not held yet (CopyMode 2 grace)
       if (d.targets_client) {
         // We own this enemy (protocol 5): our copy fights by itself and the host's pawn follows
         // it, so the host's position is our own echoed back. Teleporting it every frame kept it
@@ -1146,7 +1353,10 @@ void ClientFrame() {
       if (l.SetAt(0, v)) call::Invoke(p, l);
       // A copy that fights us turns to aim at us itself; only the frozen ones copy the yaw.
       if (!d.targets_client && q.SetAt(0, rr)) call::Invoke(p, q);
-      if (!d.targets_client) WriteVelocity(p, d.vel);
+      if (!d.targets_client) {
+        WriteVelocity(p, d.vel);  // CopyMode 1
+        Steer(p, loc, d.vel);     // CopyMode 2
+      }
     }
   }
 }
@@ -1477,10 +1687,11 @@ void HostFrame() {
       // reused, PLAN.md Q8) is a new pawn to freeze, not one we already hold.
       if (held == g_host_frozen.end() || !SameRef(held->second, d.ref)) {
         g_host_frozen[p] = d.ref;
-        Freeze(p, true);
-        LOG_INFO("[combat] host: enemy #%u follows the client's copy (frozen)", d.id);
+        g_held.erase(p);  // a reused address: the old pawn's hold state is not this one's
+        Hold(p, true);
+        LOG_INFO("[combat] host: enemy #%u follows the client's copy (held, copy mode %d)", d.id, CopyModeNow());
       } else if (refreeze) {
-        Freeze(p, true);
+        Hold(p, true);
       }
       Pose pose;
       if (!r.set_loc || !r.set_rot || !d.track.Sample(net::NowMs(), pose)) continue;
@@ -1489,7 +1700,8 @@ void HostFrame() {
       struct R { int32_t p, y, r; } rr{0, pose.yaw, 0};
       if (l.SetAt(0, v)) call::Invoke(p, l);
       if (q.SetAt(0, rr)) call::Invoke(p, q);
-      WriteVelocity(p, d.vel);
+      WriteVelocity(p, d.vel);              // CopyMode 1
+      Steer(p, pose.loc, d.vel);            // CopyMode 2
     }
   }
   for (auto it = g_host_frozen.begin(); it != g_host_frozen.end();) {
@@ -1498,8 +1710,10 @@ void HostFrame() {
       continue;
     }
     if (Same(it->second)) {
-      Freeze(it->first, false);
-      LOG_INFO("[combat] host: %s runs on our AI again (unfrozen)", obj::NameOf(it->first).c_str());
+      Hold(it->first, false);
+      LOG_INFO("[combat] host: %s runs on our AI again", obj::NameOf(it->first).c_str());
+    } else {
+      g_held.erase(it->first);  // destroyed: nothing to let go
     }
     it = g_host_frozen.erase(it);
   }
@@ -1696,11 +1910,15 @@ void Tick(const PlayerSnapshot& s) {
   SendStates(s, ns);
 }
 
-bool CopyVelocity() { return CopyVelocityOn(); }
-void SetCopyVelocity(bool on) {
+int CopyMode() { return CopyModeNow(); }
+void SetCopyMode(int mode) {
   Opt();
-  g_opt.copy_velocity = on;
-  SaveOpt(L"CopyVelocity", on);
+  mode = std::clamp(mode, 0, 2);
+  g_opt.copy_mode = mode;
+  const wchar_t* v = mode == 2 ? L"2" : mode == 1 ? L"1" : L"0";
+  if (!WritePrivateProfileStringW(L"Combat", L"CopyMode", v, IniPath().c_str()))
+    LOG_WARN("[combat] could not save CopyMode");
+  LOG_INFO("[combat] copy mode %d", mode);
 }
 bool AutoRestart() { return Opt().auto_restart; }
 void SetAutoRestart(bool on) {

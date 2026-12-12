@@ -41,10 +41,11 @@ struct Status {
 };
 Status GetStatus();
 
-// Copy animation (unverified): write the other PC's velocity into frozen copies so their
-// speed-driven animations may play. Saved as [Combat] CopyVelocity in InfiniteTogether.ini.
-bool CopyVelocity();
-void SetCopyVelocity(bool on);
+// How copies of enemies the other PC runs are held here: 0 frozen (verified; they slide in a
+// frozen pose), 1 frozen + velocity (unverified), 2 suspended + steered (unverified: AI off,
+// animation on, legs follow the other PC's movement). Saved as [Combat] CopyMode.
+int CopyMode();
+void SetCopyMode(int mode);
 
 // Restarts in sync (Phase 6, unverified in-game). RequestRestartBoth: our player pressed
 // "Restart the arena on both PCs": the other PC is asked to restart too (RestartRequest) and
