@@ -1,7 +1,8 @@
 InfiniteTogether {VERSION} - 2-player co-op mod for BioShock Infinite (Steam, Legacy Edition)
 =========================================================================================
-Work in progress: right now it only connects the two games and shows the other player's
-position in the overlay. Nothing in your game world changes yet.
+Work in progress: it connects the two games and, in the Clash in the Clouds hub, shows the
+other player as a walking, running character (a stand-in body: no shooting, damage or
+items are shared yet). Elsewhere it only shows their position in the overlay.
 
 INSTALL (each PC)
   1. Close the game.
