@@ -442,6 +442,8 @@ struct Copy {  // sampler thread
   Sample a, b;  // the two newest states (b newest)
   int samples = 0;
   bool dead = false;
+  bool ever_paired = false;
+  ULONGLONG dead_at = 0;
   Ref local;  // paired local pawn (ptr 0 = none yet)
 };
 
@@ -499,7 +501,10 @@ bool OnStandardFire(uintptr_t self, uintptr_t /*fn*/, void* /*parms*/) {
   if (g_no_fire.empty() || r.instigator.offset < 0 || !obj::IsValid(self)) return true;
   uintptr_t inst = 0;
   if (!core::SafeRead(self + static_cast<uintptr_t>(r.instigator.offset), inst) || !inst) return true;
-  return g_no_fire.find(inst) == g_no_fire.end();
+  if (g_no_fire.find(inst) == g_no_fire.end()) return true;
+  std::lock_guard lock(g_mu);
+  ++g_status.fire_blocked;
+  return false;
 }
 
 // Game thread, every frame while we are a connected client.
@@ -687,13 +692,16 @@ void Pair() {
     auto it = std::find_if(g_locals.begin(), g_locals.end(), [&](const LocalEnemy& l) { return l.ref.ptr == c.local.ptr; });
     if (it != g_locals.end()) it->paired = true;
   }
-  for (int pass = 0; pass < 2; ++pass) {  // same archetype and spawn order first, then any order
+  // Same archetype and spawn order first, then any order. A host enemy that died before our
+  // game spawned its copy still claims one (it is killed at once), or our wave never ends.
+  for (int pass = 0; pass < 2; ++pass) {
     for (auto& [id, c] : g_copies) {
-      if (c.dead || c.local.ptr) continue;
+      if (c.local.ptr || (c.dead && c.ever_paired)) continue;
       for (LocalEnemy& l : g_locals) {
         if (l.paired || l.archetype != c.archetype || (pass == 0 && l.order != c.order)) continue;
         l.paired = true;
         c.local = l.ref;
+        c.ever_paired = true;
         SetLast("client: host enemy #%u paired with %s (%s)", id, obj::NameOf(l.ref.ptr).c_str(),
                 pass == 0 ? "same order" : "other order");
         break;
@@ -756,6 +764,7 @@ void HandleHostMessages() {
         auto it = g_copies.find(d.id);
         if (it == g_copies.end() || it->second.dead) break;
         it->second.dead = true;
+        it->second.dead_at = now;
         {
           std::lock_guard lock(g_mu);
           ++g_status.deaths_sent;  // client: deaths received
@@ -801,20 +810,13 @@ void ClientTick(const PlayerSnapshot& s) {
     d.dead = c.dead;
     drive.push_back(d);
   }
-  // Dead host enemies stay one more second (so the game thread sees `dead`), then go.
-  static std::map<uint16_t, ULONGLONG> dead_since;
+  // Dead host enemies stay a few seconds (so the game thread sees `dead` and kills the copy);
+  // one that never had a copy waits up to 2 minutes for our game to spawn it.
   for (auto it = g_copies.begin(); it != g_copies.end();) {
-    if (!it->second.dead) {
-      ++it;
-      continue;
-    }
-    auto [d, inserted] = dead_since.emplace(it->first, now);
-    if (now - d->second > 3000) {
-      dead_since.erase(d);
-      it = g_copies.erase(it);
-    } else {
-      ++it;
-    }
+    const Copy& c = it->second;
+    const ULONGLONG keep = c.ever_paired ? 3000 : 120000;
+    if (c.dead && now - c.dead_at > keep) it = g_copies.erase(it);
+    else ++it;
   }
   std::vector<Ref> frozen;
   for (const LocalEnemy& l : g_locals) frozen.push_back(l.ref);

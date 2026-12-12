@@ -13,8 +13,10 @@
 // enemy through the game (XPawn.XKilledBy, instigator = the host's own controller), so score,
 // loot and the wave counter stay the game's own.
 //
-// Client (step 5, later): pairs its own spawns with the host's enemies, freezes their AI and
-// drives them from EnemyStates; reports health drops as Hit.
+// Client: its own game spawns the same wave; every local enemy is frozen (FreezePawn) and its
+// weapon blocked (StandardFire skipped); each host enemy is paired with a local pawn of the same
+// archetype, which then follows the host's position/health. Health drops the host did not send
+// are the client's hits (Hit); a host death kills the pawn through the game.
 //
 // Enemies are found and read on the sampler thread (guarded reads only); every write or call
 // runs on the game thread and re-identifies the pawn first (pointer + GObjects index + name).
@@ -27,6 +29,9 @@ struct Status {
   int tracked = 0, alive = 0;
   uint32_t spawns_sent = 0, deaths_sent = 0, hits_applied = 0, hits_refused = 0, kills_by_client = 0;
   uint32_t msgs_received = 0;
+  uint32_t fire_blocked = 0;  // client: frozen enemies' shots skipped
+  // Client meaning of the shared counters: spawns_sent = host enemies paired with a local pawn,
+  // tracked = local enemy pawns, hits_applied = hits sent, deaths_sent = host deaths received.
   std::string last;  // newest notable event
 };
 Status GetStatus();

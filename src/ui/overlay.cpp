@@ -12,6 +12,7 @@
 #include "core/paths.h"
 #include "core/version.h"
 #include "game/call.h"
+#include "game/combat.h"
 #include "game/game_thread.h"
 #include "game/player.h"
 #include "game/puppet.h"
@@ -162,6 +163,23 @@ void DrawPlayerTab() {
                  ok1, r1 & 1, ok2, r2 & 1, ok3, r3 & 1);
       });
     }
+  }
+
+  ImGui::Separator();
+  {
+    // Phase 5: co-op combat.
+    const auto cs = game::combat::GetStatus();
+    if (cs.role == "host")
+      ImGui::Text("Combat (host): %d enemies alive | sent %u spawns, %u deaths | client hits %u applied, "
+                  "%u refused, %u kills", cs.alive, cs.spawns_sent, cs.deaths_sent, cs.hits_applied,
+                  cs.hits_refused, cs.kills_by_client);
+    else if (cs.role == "client")
+      ImGui::Text("Combat (client): host enemies %d alive, %u paired | local %d | hits sent %u | "
+                  "deaths %u (%u ours) | shots blocked %u", cs.alive, cs.spawns_sent, cs.tracked,
+                  cs.hits_applied, cs.deaths_sent, cs.kills_by_client, cs.fire_blocked);
+    else
+      ImGui::TextUnformatted("Combat: off (not connected)");
+    if (!cs.last.empty()) ImGui::TextWrapped("  %s", cs.last.c_str());
   }
 
   ImGui::Separator();
