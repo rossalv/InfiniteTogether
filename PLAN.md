@@ -157,6 +157,49 @@ Goal: a visible puppet for the other player on each PC, moving smoothly in the C
     - The net State health field shows 800/1600 instead of health/shield-like values: the stat loop lets `Health` override `XHealth`. Cosmetic until Phase 5.
     - The first `puppet::Resolve()` stalls the sampler thread for about 2 s (reflection lookups with logging).
 
+### Phase 5 progress (resume here)
+Goal: both players can fight one Clash in the Clouds wave together (host-authoritative). Tested against `tools/fakepeer` first; the second PC is only sometimes available.
+- [x] Step 0 – recon tools (committed f8c3ad7): `InfiniteTogether.cmd` dev commands (`trace`, `trace stop`, `watch`, `call`, `set`, `get`, `list`; only with `[Dev] Commands=1` in the ini), `gt::AddEventHook` (run or skip a UFunction by name on the game thread), `tools/recon/funcs.py` (UFunctions by name + params), `tools/recon/classes.py` (live objects by class), `tools/recon/combatrec.py` (every XPawn's controller, position, Health/XHealth/XShield at 10 Hz, from outside).
+- [x] Step 1 – recon, 2026-12-12, CL 29795. The user played The Blue Ribbon wave 1 (pistol, then shotgun, 5 kills, took hits) while the tools recorded:
+  - **Firing:** `XPlayerController.StartFireWeapon(FireModeNum)` → `XWeapon.StandardFire` → `XWeapon.GetAdjustedAim(StartFireLoc)` (script, twice), then `StopFireWeapon`, `XWeapon.OnFireSucceeded` / `OnEndFireSucceeded`. The bullet trace and the damage are native C++ and never pass through ProcessEvent. `XWeapon.StartFireTowardLoc(FireModeNum, TargetLocation)` exists (unnumbered native), the likely AI fire path.
+  - **Damage:** only `XPawn.XHealth` (+0x25FC) and `XPawn.XShield` (+0x2604) change; `Pawn.Health` (+0x2AC) is a constant (player 800, enemies 560/380) and is not the real health. Wave-1 enemies: XHuman with `XAIController_N`, XHealth 294 or 540, no shield. Player in the arena: XHealth 1600 + XShield 400; the shield takes hits first (≈25–40 per hit) and regenerates ≈140/s after a ≈5 s delay. Pistol hits took 90–110 per shot; one shotgun hit 334.
+  - **Death:** `XGameInfo.Killed(Killer, KilledPlayer, KilledPawn, DamageType)` runs through ProcessEvent at depth 0 for every kill (5/5 seen), with Killer = our PlayerController. The dead pawn's `Controller` becomes None in the same 100 ms sample in which XHealth hits 0. `Actor.OnActorDamaged`, `XPawn.KilledBy`/`XKilledBy`, `Controller.PawnDied` and `NotifyKilled` never appeared in ProcessEvent (native-to-native), so there is **no script damage event to hook**; hits must be detected by watching XHealth/XShield.
+  - **Spawning (candidates, not yet traced; the full trace was lost when the game closed before it printed — hence `trace stop`):** `XAISpawningManager` (`OnAIDied` delegate, `HandleAIStatusChanged(Pawn, StatusChange)`), `XSeqAct_SpawnScriptedAI.OnAISpawned`, `XSeqAct_SpawnRadialAI.AISpawned`, `XSeqAct_InstancePattern` and `XPatternEvent_AIPawnSpawned` (waves are "patterns" instanced by Kismet), `XSeqAct_DespawnAI`, `XSeqAct_SetAIHealthPercentage`.
+  - **AI suppression candidates:** `XPawn.FreezePawn(bEnabled)`, `XPawn.OnToggleAICanSeePawns/OnTogglePawnVisibilityToAllAI` (Kismet handlers, take the action object), `Controller.UnPossess`.
+  - **Hub navigation:** arena entrances are the four `DLCA_*_Transition` levels' XReactiveStaticMeshActors along x≈49655 in the hub (BW −17021, ZEP −16721, TWN −17992, EMP −18262). `set pc XPrivateLocalRotation r:p,y,r` turns the camera (game thread write), useful for test driving.
+  - **Online code seen and avoided:** `XGameInfoSPChallenge` has `StartLeaderboardSession`, `WriteOnlineStats`, `CreateLeaderboardSession`, `EndOnlineGame`. The mod must never call or hook these, and a co-op client must not post scores (see design).
+- [ ] Step 2 – protocol v3 design (below). Reported to the user before implementing.
+- [ ] Step 3 – fakepeer sends fire/hit. [ ] Step 4 – host applies client hits. [ ] Step 5 – host enemies replicated to the client, client AI/spawns suppressed. [ ] Step 6 – one-wave test vs fakepeer, `docs/two_pc_test.md`, package.
+
+#### Phase 5 design (proposal, 2026-12-12)
+**Principle:** the host's game is the only one where enemies think, take damage and die. The client sees copies of the host's enemies and reports its hits; the host applies them.
+
+**Hits: client-side detection, host applies ("favour the shooter").** The client fires its own real weapon (own ammo, recoil, effects). Its shots hit its local copies of the enemies, and its own native damage code computes the damage (weapon upgrades, headshots, gear). Each frame the client compares every copy's XHealth/XShield with the last value the host sent; a drop is a hit: it sends `Hit{enemy, health_dmg, shield_dmg, seq}` and keeps showing the lowered value until the host's next state includes it. The host, on the game thread, re-validates the enemy, subtracts shield then health, and if health reaches 0 kills it through the game (`XPawn.XKilledBy` with the host's own controller as instigator, so score, loot and the wave counter stay the game's own). Damage numbers therefore come from the real game on the shooter's PC; the host only clamps them (≤ the enemy's max health per hit, ≤ 30 hits/s).
+
+**Enemy copies on the client — two options:**
+- **A (recommended): real enemy pawns made by the client's own game, with their brains switched off.** The client enters the same arena and wave; its own spawner makes real, fully-initialised enemies (so no "controller-less pawn" crash like Q7). The mod pairs each with a host enemy (by archetype + spawn order, host sends the list), freezes its AI (`FreezePawn`, perception toggles) and moves it to the host's position every frame. Hits, blood, hit reactions and death animations are the game's own. Extra local spawns are hidden and parked; missing ones are a desync to log.
+- **B (fallback): mesh puppets like the player puppet.** Robust and already proven, but no hit reactions/attack animations, and the client's native damage cannot hit them, so damage would come from a per-weapon table instead of the game. Used only if A cannot be made stable.
+
+**Messages (protocol v3; Hello refuses v2):**
+| Message | Dir | Channel | Content |
+|---|---|---|---|
+| `EnemySpawn` | host→client | reliable | net id (u16), archetype path, spawn order, section, location, yaw |
+| `EnemyState` | host→client | unreliable seq., 20 Hz, batched ≤40 per packet | net id, location, yaw, XHealth, XShield, flags (alive, aggro, crouch) |
+| `EnemyDeath` | host→client | reliable | net id, killer (host/client), damage-type name |
+| `WaveState` | host→client | reliable | arena, wave number, phase (intro, fighting, cleared), enemies left |
+| `Fire` | client→host | unreliable | time, weapon name, fire mode (cosmetic: muzzle flash/sound on the host's puppet, later) |
+| `Hit` | client→host | reliable | shot seq (u32), net id, health damage, shield damage, headshot flag |
+| `HitAck` | host→client | in `EnemyState` | last applied hit seq per enemy |
+Net ids are assigned by the host per pawn it sees (the Phase 4 `ActorRef` identity check), never reused within a map.
+
+**Host side:** a game-thread hook on `XGameInfo.Killed` reports deaths; a per-frame scan (pawn list refreshed when `HandleAIStatusChanged`/`OnAISpawned` fire, or every second) sends state. No friendly fire: the client's stand-in on the host is the inert mesh puppet, which bullets already pass through.
+
+**Client side:** wave spawning keeps running so pawns exist (option A), but AI is frozen and the client's own `XGameInfo.Killed`/wave-clear logic is gated: the client never ends a wave, awards loot or posts anything on its own. Score/leaderboard calls on the client are blocked by never reaching them (the client's wave is never "won" locally).
+
+**Known gaps for Phase 5 (accepted, fixed in Phase 6):** host enemies only see and attack the host player, because the client's stand-in on the host is a mesh, not a pawn. So the client cannot be hurt yet. Making the stand-in targetable needs a working pawn (Q7). Vigors, Elizabeth, skylines, money and loot are host-only for now.
+
+**Risks:** (1) pairing the client's own spawns with the host's (different random spawn points/types) — mitigated by teleporting each paired pawn to the host's position, but if the types differ the pairing must fall back to B; (2) `FreezePawn` may also freeze animation — then use perception toggles or UnPossess (crash risk, Q7); (3) `XKilledBy` called from outside may skip loot/score — to be tested with `call` in the arena; (4) hit detection by health drops also catches damage from other sources on the client (fall damage, explosions the client triggered) — acceptable, it is still the client's doing; (5) latency: the client aims at copies shown ~100 ms in the past; at 20 Hz with interpolation that is small next to arena enemy speeds.
+
 
 ## 2. Old vs. Legacy target
 

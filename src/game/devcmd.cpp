@@ -320,7 +320,12 @@ void Run(const std::string& line, const PlayerSnapshot& s) {
   const auto w = Words(line);
   if (w.empty() || w[0][0] == '#') return;
   LOG_INFO("[dev] > %s", line.c_str());
-  if (w[0] == "trace") {
+  if (w[0] == "trace" && w.size() > 1 && w[1] == "stop") {
+    if (g_trace_until) {  // print what was gathered so far (a closed game loses it)
+      g_trace_until = 0;
+      FinishTrace();
+    }
+  } else if (w[0] == "trace") {
     gt::StartTrace();
     g_trace_until = GetTickCount64() + 1000ull * (w.size() > 1 ? std::atoi(w[1].c_str()) : 3);
   } else if (w[0] == "watch" && w.size() >= 3) {

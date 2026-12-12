@@ -10,7 +10,7 @@
 // it. Results go to InfiniteTogether.log ("[dev]" lines). Calls and writes run on the game
 // thread; everything else only reads.
 //
-//   trace <seconds>                    every distinct ProcessEvent (function, class) + counts
+//   trace <seconds> | trace stop       every distinct ProcessEvent (function, class) + counts
 //   watch <seconds> <Name>[,<Name>..]  each call of these functions: self, stack, params
 //   call <target> <Pkg.Class.Func> [param=value ...]   then logs every param after the call
 //   set <target> <Property> <value>    writes one reflected field
