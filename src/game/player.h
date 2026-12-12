@@ -17,6 +17,7 @@ struct PlayerSnapshot {
   std::string pawn_name;
   std::string pawn_class_chain;  // e.g. "XPlayerPawn > XPawn > GamePawn > Pawn > Actor"
   float location[3] = {};
+  uint32_t sample_ms = 0;  // net::NowMs() when location/rotation were read
   int rotation[3] = {};  // pitch, yaw, roll in UE units (65536 = 360 deg)
   int floating_section = -1;  // Actor.XFloatingSectionIndex of the pawn (-1 = unknown)
   std::string base;  // name of Actor.Base (what the pawn stands on), "" = none/world
@@ -29,7 +30,7 @@ struct PlayerSnapshot {
 enum class DumpKind { None = 0, Names, Objects, Classes };
 
 // Starts the background sampler thread: initializes UE access, then samples the local
-// player ~10x per second. Read-only, SEH-guarded memory access; it never calls game code.
+// player ~20x per second. Read-only, SEH-guarded memory access; it never calls game code.
 void StartSampler();
 
 bool TapUse();

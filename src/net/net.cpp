@@ -238,8 +238,10 @@ void OnReceive(ENetPeer* peer, const uint8_t* data, size_t size) {
       proto::State s;
       if (!proto::Decode(data, size, s)) return;
       t_last_remote = GetTickCount64();
+      const uint32_t recv_ms = NowMs();
       std::lock_guard lock(g_mutex);
       g_status.remote = std::move(s);
+      g_status.remote_recv_ms = recv_ms;
       g_status.has_remote = true;
       ++g_status.received;
       return;
@@ -407,6 +409,17 @@ void Shutdown() {
   g_stop = true;
   WaitForSingleObject(t, 5000);
   CloseHandle(t);
+}
+
+uint32_t NowMs() {
+  static const LONGLONG freq = [] {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return f.QuadPart;
+  }();
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  return static_cast<uint32_t>(now.QuadPart / freq * 1000 + now.QuadPart % freq * 1000 / freq);
 }
 
 void SetLocalState(const proto::State& s) {

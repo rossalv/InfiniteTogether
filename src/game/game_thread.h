@@ -20,6 +20,11 @@ void Post(std::function<void()> task);
 
 bool IsGameThread();
 
+// `fn` runs on the game thread once per frame at the drain point, before queued tasks, for
+// as long as the hook lives (not during loading screens). One callback; nullptr clears it.
+// It must be short, must not block and must re-validate every game pointer it uses.
+void SetFrameCallback(void (*fn)());
+
 // Calls the ORIGINAL UObject::ProcessEvent (no detour bookkeeping). Game thread only, from a
 // Post() task; callers validate obj/function first (see game/call.h). False if not installed.
 bool CallProcessEvent(uintptr_t obj, uintptr_t function, void* parms);

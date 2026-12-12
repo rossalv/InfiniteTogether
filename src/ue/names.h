@@ -12,5 +12,6 @@ bool Ready();
 uintptr_t Global();  // address of the TArray global inside the exe's .data
 int Count();
 std::string Get(int index);  // "" if out of range / unreadable
+int IndexOf(const char* name);  // -1 if absent. Scans every name: not for per-frame use.
 
 }  // namespace it::ue::names

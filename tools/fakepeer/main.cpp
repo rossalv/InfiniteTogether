@@ -84,6 +84,8 @@ int main(int argc, char** argv) {
     net::proto::State s;
     s.has_pawn = true;
     s.map = "DLCA_Master_P";
+    s.section = 0;
+    s.time_ms = net::NowMs();
     s.loc[0] = cx + r * std::cos(t);
     s.loc[1] = cy + r * std::sin(t);
     s.loc[2] = cz;

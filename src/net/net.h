@@ -36,6 +36,10 @@ void Join(const std::string& host, uint16_t port);  // IP or host name (e.g. Tai
 void Disconnect();                                // back to Idle
 void Shutdown();                                  // stop the thread (tools; the DLL never calls it)
 
+// Monotonic milliseconds (QueryPerformanceCounter; wraps like any uint32 clock). The clock
+// for proto::State::time_ms and Status::remote_recv_ms. Any thread.
+uint32_t NowMs();
+
 // Latest local player state; the network thread sends it at 20 Hz while connected.
 void SetLocalState(const proto::State& s);
 
@@ -48,7 +52,8 @@ struct Status {
   uint32_t sent = 0, received = 0;  // state packets
   bool has_remote = false;
   proto::State remote;
-  uint32_t remote_age_ms = 0;  // since the last remote state arrived
+  uint32_t remote_age_ms = 0;  // since the last remote state arrived (refreshed at 20 Hz)
+  uint32_t remote_recv_ms = 0;  // NowMs() when `remote` arrived
 };
 Status GetStatus();
 

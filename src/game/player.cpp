@@ -194,6 +194,7 @@ void Sample(PlayerSnapshot& s) {
   }
   s.pawn_name = obj::FullName(pawn);
   s.pawn_class_chain = ClassChain(pawn_class);
+  s.sample_ms = net::NowMs();
   core::SafeRead(pawn + c.location.offset, s.location);
   core::SafeRead(pawn + c.rotation.offset, s.rotation);
   if (c.section.offset >= 0) s.floating_section = ue::RI32(pawn + c.section.offset);
@@ -224,6 +225,8 @@ void FeedNet(const PlayerSnapshot& s) {
   st.map = s.map.substr(0, net::proto::kMaxStr);
   if (s.has_pawn) {
     st.base = s.base.substr(0, net::proto::kMaxStr);
+    st.section = s.floating_section;
+    st.time_ms = s.sample_ms;
     for (int i = 0; i < 3; ++i) {
       st.loc[i] = s.location[i];
       st.rot[i] = s.rotation[i];
@@ -310,6 +313,9 @@ void HandleTap(const PlayerSnapshot& s) {
   });
 }
 
+// 20 Hz, the rate the network thread sends at: every packet carries a fresh position.
+constexpr DWORD kSampleMs = 50;
+
 DWORD WINAPI SamplerThread(LPVOID) {
   core::crash::sampler = GetCurrentThreadId();
   LOG_INFO("Sampler thread started");
@@ -339,7 +345,7 @@ DWORD WINAPI SamplerThread(LPVOID) {
       std::lock_guard lock(g_mutex);
       g_snap = std::move(s);
     }
-    Sleep(ue::Ready() ? 100 : 250);
+    Sleep(ue::Ready() ? kSampleMs : 250);
   }
 }
 

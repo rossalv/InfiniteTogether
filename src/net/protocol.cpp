@@ -89,6 +89,8 @@ std::vector<uint8_t> Encode(const State& m) {
   w.U8(m.has_pawn ? 1 : 0);
   w.Str(m.map);
   w.Str(m.base);
+  w.I32(m.section);
+  w.U32(m.time_ms);
   for (float f : m.loc) w.F32(f);
   for (int32_t r : m.rot) w.I32(r);
   w.F32(m.health);
@@ -120,7 +122,7 @@ bool Decode(const uint8_t* data, size_t size, State& out) {
   Reader r(data, size);
   uint8_t has_pawn;
   if (!r.Header(Type::State) || !r.U32(out.seq) || !r.U8(has_pawn) || has_pawn > 1 ||
-      !r.Str(out.map) || !r.Str(out.base))
+      !r.Str(out.map) || !r.Str(out.base) || !r.I32(out.section) || !r.U32(out.time_ms))
     return false;
   out.has_pawn = has_pawn == 1;
   for (float& f : out.loc)

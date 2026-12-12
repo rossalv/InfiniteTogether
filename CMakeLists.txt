@@ -93,6 +93,12 @@ target_compile_options(crash_test PRIVATE /W4 /permissive- /utf-8)
 add_test(NAME crash_logging COMMAND crash_test)
 set_tests_properties(crash_logging PROPERTIES TIMEOUT 10)
 
+add_executable(interp_test tests/interp_test.cpp)
+target_include_directories(interp_test PRIVATE src)
+target_compile_options(interp_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME interp COMMAND interp_test)
+set_tests_properties(interp PROPERTIES TIMEOUT 10)
+
 add_executable(fakepeer tools/fakepeer/main.cpp)
 target_compile_definitions(fakepeer PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(fakepeer PRIVATE /W4 /permissive- /utf-8 /Zi)

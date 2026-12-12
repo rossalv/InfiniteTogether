@@ -158,4 +158,11 @@ std::string Get(int index) {
   return s;
 }
 
+int IndexOf(const char* name) {
+  const int n = Count();
+  for (int i = 0; i < n; ++i)
+    if (Get(i) == name) return i;
+  return -1;
+}
+
 }  // namespace it::ue::names

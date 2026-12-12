@@ -47,6 +47,7 @@ std::atomic<bool> g_pending{false};  // fast check so the hot path never takes t
 std::mutex g_queue_mutex;
 std::vector<std::function<void()>> g_queue;
 std::atomic<uint32_t> g_dropped{0};
+std::atomic<void (*)()> g_frame_cb{nullptr};
 
 // Drain point: a per-frame script event, called natively (depth 0) once per frame on the game
 // thread. Candidates are matched by FName (subclass overrides are distinct UFunctions with the
@@ -123,12 +124,20 @@ void __fastcall ProcessEventDetour(void* self, void* /*edx*/, void* function, vo
   const int name = *reinterpret_cast<const int*>(static_cast<const char*>(function) + g_name_off);
   for (int i = 0; i < kCand; ++i)
     if (name == g_cand_name[i]) Bump(g_cand_calls[i]);
-  if (name == g_drain_name.load(std::memory_order_relaxed) &&
-      g_pending.load(std::memory_order_acquire)) {
-    ++t_depth;  // tasks that call ProcessEvent must not drain recursively
-    Drain();
-    --t_depth;
+  if (name != g_drain_name.load(std::memory_order_relaxed)) return;
+  const auto frame_cb = g_frame_cb.load(std::memory_order_acquire);
+  const bool pending = g_pending.load(std::memory_order_acquire);
+  if (!frame_cb && !pending) return;
+  ++t_depth;  // tasks that call ProcessEvent must not drain recursively
+  if (frame_cb) {
+    try {
+      frame_cb();
+    } catch (...) {
+      LOG_ERROR("Game-thread frame callback threw a C++ exception (ignored)");
+    }
   }
+  if (pending) Drain();
+  --t_depth;
 }
 
 }  // namespace
@@ -354,6 +363,8 @@ void Post(std::function<void()> task) {
   }
   g_pending.store(true, std::memory_order_release);
 }
+
+void SetFrameCallback(void (*fn)()) { g_frame_cb.store(fn, std::memory_order_release); }
 
 bool IsGameThread() {
   const uint32_t g = g_game_tid.load(std::memory_order_relaxed);

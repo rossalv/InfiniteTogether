@@ -10,7 +10,7 @@
 namespace it::net::proto {
 
 inline constexpr uint32_t kMagic = 0x4F435449;  // "ITCO"
-inline constexpr uint16_t kVersion = 1;          // bump on ANY wire change
+inline constexpr uint16_t kVersion = 2;          // bump on ANY wire change
 inline constexpr size_t kMaxStr = 96;
 
 // ENet channels.
@@ -36,7 +36,11 @@ struct State {
   uint32_t seq = 0;
   bool has_pawn = false;
   std::string map;   // outermost package of the player controller, e.g. "DLCA_Master_P"
-  std::string base;  // what the position is relative to (floating section); "" = world
+  std::string base;  // name of the actor the pawn stands on; "" = none/world
+  int32_t section = -1;  // Actor.XFloatingSectionIndex of the pawn; loc is in that space
+  // Sender's clock (net::NowMs) when loc/rot were read. The receiver interpolates on this
+  // timeline, so uneven packet arrival does not show as uneven movement.
+  uint32_t time_ms = 0;
   float loc[3] = {};
   int32_t rot[3] = {};  // pitch, yaw, roll in UE units (65536 = 360 deg)
   float health = 0, health_max = 0;

@@ -166,56 +166,43 @@ void DrawPlayerTab() {
 
   ImGui::Separator();
   {
-    // Phase 4 step 2: test puppet (an inert mesh actor) in front of the player.
+    // Phase 4: the other player's puppet, and a test puppet in front of the player.
     static game::puppet::SpawnSpec spec;
-    static char tmpl_buf[160], mesh_buf[160], head_buf[160];
-    static bool init = false;
-    if (!init) {
-      init = true;
-      std::snprintf(tmpl_buf, sizeof(tmpl_buf), "%s", spec.pawn_template.c_str());
-      std::snprintf(mesh_buf, sizeof(mesh_buf), "%s", spec.body_mesh.c_str());
-      std::snprintf(head_buf, sizeof(head_buf), "%s", spec.head_set.c_str());
+    static char mesh_buf[160] = "DLCA_Toasty.DLCA_MaleBody_Toasty";
+    static char head_buf[160] = "DLCA_Toasty.DLCA_MaleHead_Toasty";
+    const auto ps = game::puppet::GetStatus();
+    bool follow = game::puppet::FollowNet();
+    if (ImGui::Checkbox("Show the other player (CitC hub, while connected)", &follow)) {
+      game::puppet::SetFollowNet(follow);
+      if (!WritePrivateProfileStringW(L"Puppet", L"ShowOtherPlayer", follow ? L"1" : L"0",
+                                      (core::paths::SelfDir() + L"\\InfiniteTogether.ini").c_str()))
+        LOG_WARN("Puppet: could not save ShowOtherPlayer");
     }
-    const game::puppet::Status ps = game::puppet::GetStatus();
-    ImGui::TextUnformatted("Test puppet (Phase 4):");
-    if (ImGui::RadioButton("NPC pawn (no controller)", spec.pawn)) spec.pawn = true;
-    ImGui::SameLine();
-    if (ImGui::RadioButton("Mesh actor", !spec.pawn)) spec.pawn = false;
-    ImGui::SetNextItemWidth(420);
-    ImGui::BeginDisabled(!spec.pawn);
-    ImGui::InputText("Pawn template", tmpl_buf, sizeof(tmpl_buf));
-    ImGui::EndDisabled();
+    ImGui::TextUnformatted("Test puppet (two mesh actors: static pose, no AI):");
     ImGui::SetNextItemWidth(420);
     ImGui::InputText("Body mesh", mesh_buf, sizeof(mesh_buf));
     ImGui::SetNextItemWidth(420);
-    ImGui::BeginDisabled(!spec.pawn);
-    ImGui::InputText("Head set", head_buf, sizeof(head_buf));
-    ImGui::Checkbox("with controller", &spec.controller);
-    ImGui::EndDisabled();
+    ImGui::InputText("Head mesh (optional)", head_buf, sizeof(head_buf));
     ImGui::BeginDisabled(!s.has_pawn || ps.alive);
     if (ImGui::Button("Spawn")) {
-      spec.pawn_template = Trimmed(tmpl_buf);
       spec.body_mesh = Trimmed(mesh_buf);
-      spec.head_set = Trimmed(head_buf);
+      spec.head_mesh = Trimmed(head_buf);
       game::puppet::RequestSpawn(spec);
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::BeginDisabled(!ps.alive);
+    ImGui::BeginDisabled(!ps.alive || ps.net);
     if (ImGui::Button("Nudge")) game::puppet::RequestNudge();
     ImGui::SameLine();
     if (ImGui::Button("Remove")) game::puppet::RequestRemove();
     ImGui::SameLine();
-    if (ImGui::Button("Walk")) game::puppet::RequestWalkTest(game::puppet::WalkMode::Teleport);
-    ImGui::SameLine();
-    if (ImGui::Button("Walk+speed")) game::puppet::RequestWalkTest(game::puppet::WalkMode::TeleportOverride);
-    ImGui::SameLine();
-    if (ImGui::Button("Walk (accel)")) game::puppet::RequestWalkTest(game::puppet::WalkMode::Accel);
+    if (ImGui::Button("Walk")) game::puppet::RequestWalkTest();
     ImGui::EndDisabled();
     if (ImGui::Button("Probe me")) game::puppet::RequestProbeMe();
     ImGui::SameLine();
     ImGui::TextUnformatted("(logs your own animation inputs for 4 s: close the overlay and walk)");
-    ImGui::TextWrapped("%s%s", ps.alive ? ps.actor.c_str() : "(none)",
+    ImGui::TextWrapped("%s%s%s", ps.net ? "[other player] " : "",
+                       ps.alive ? ps.actor.c_str() : "(none)",
                        ps.last.empty() ? "" : ("  |  " + ps.last).c_str());
   }
   ImGui::Separator();
