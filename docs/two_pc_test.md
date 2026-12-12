@@ -1,7 +1,8 @@
 # Two-PC test (Phase 4 puppet retest + Phase 5/6 co-op wave) — about 15 minutes
 
 Two players: the **Host** (the PC that hosts) and the **Client** (the PC that joins). Both run
-the same package (`InfiniteTogether-0.7.0.zip` or later; the overlay title shows the version).
+the same package (`InfiniteTogether-0.8.0.zip` or later; the overlay title shows the version;
+0.7.0 and older do not connect to 0.8.0).
 Read a step out loud, both do it, then go on. Write down anything marked **Note:**.
 
 ## Part 1. Setup (3 min)
@@ -36,7 +37,7 @@ Read a step out loud, both do it, then go on. Write down anything marked **Note:
     Client's screen, walk, aim and SHOOT the Client (melee ones should hit too).
     Host: an enemy handed to the Client freezes on the Host's screen and follows where it is
     on the Client's screen; it does not shoot the Host. The Host's overlay line says
-    "the client's copy leads now". With 4+ enemies, neither player should get them all.
+    "the client's copy leads now". (This step keeps the default "frozen (slide)" setting.) With 4+ enemies, neither player should get them all.
     **Note:** does the Client take damage (guns and melee)? On each screen, do the other PC's
     enemies move smoothly, glide, or jump? Does an enemy ever stand around doing nothing?
     Tip: the Client can stand apart from the Host (other side of the deck) so some enemies
@@ -54,20 +55,31 @@ Read a step out loud, both do it, then go on. Write down anything marked **Note:
 19. Both: Esc > Exit to Desktop.
 20. Both: send `<game>\Binaries\Win32\InfiniteTogether.log` (one file per PC).
 
-## Extra checks for 0.7.0 (if there is time)
-- One player dies on purpose: the other player's overlay (F8) shows a yellow line
+## Extra checks for 0.8.0 (if there is time; none of this has run in the game yet)
+All of these are in the overlay (F8), Net tab, under the Combat line.
+- **Deaths.** One player dies on purpose: the other player's overlay shows a yellow line
   "the ... player died", then "... is back" after the respawn. **Note:** did it?
-- Host: Esc > Restart Checkpoint in the middle of a wave. The Client's overlay should say
-  "the host restarted the wave: press Esc > Restart Checkpoint here too"; do that.
-  **Note:** did the notice appear, and only then (not at a normal wave end)?
-- Both: tick "Experimental: animate frozen enemy copies (velocity)" in the overlay.
-  **Note:** do the frozen copies now walk, or do they slide/drift off? Untick it if it
-  looks wrong.
+- **Restart button.** Mid-wave, the Host presses **Restart the arena on both PCs**. Both games
+  should reload the arena by themselves. The Client's yellow line says "the host restarted the
+  arena for both: restarting here too". Both press Enter on "Prepare for battle" (3-2-1).
+  **Note:** did both PCs reload? What did it restart (this wave, wave 1, nothing)? After the
+  restart, does the Client's Combat line show the Host's enemies alive and paired again?
+  Then once more with the **Client** pressing the button. **Note:** same questions.
+- **A restart from the game's own menu.** Host: Esc > Restart Checkpoint mid-wave (not the
+  button). The Client's yellow line should say "the host restarted the arena: press
+  "Restart the arena on both PCs" (F8) or Esc > Restart Checkpoint here too". The Client
+  does that. **Note:** did the line appear, and only then (not at a normal wave end)?
+- **Walking copies.** Both: next to "Other PC's enemies here" pick **suspended (walk,
+  experimental)**. Watch enemies the OTHER PC is fighting. **Note:** do they walk and turn
+  where the other PC's enemies go, and stand still when those stop? Or do they float, freeze,
+  fall, or act on their own (shoot, run off)? Then try **frozen + velocity** the same way.
+  Switch back to **frozen (slide)** if a mode looks wrong. The log records which one is on.
 
 ## Known limits in this build (not bugs to report)
-- If the Client dies, the Client's game shows its own death screen; restart the wave on both
-  PCs if things get out of step.
-- Enemies the other PC runs are frozen copies on your screen: without the experimental
-  checkbox they slide without walking animations.
+- If the Client dies, the Client's game shows its own death screen; use the restart button
+  if things get out of step.
+- Enemies the other PC runs are frozen copies on your screen by default: they slide without
+  walking animations (the "walk" setting above is the experiment to fix that).
+- A restart from the game's own menu on one PC is announced on the other PC but not copied
+  by itself; the button restarts both.
 - Vigors, Elizabeth, skylines, money and loot are not shared.
-- If the Host restarts the wave, the Client must restart too (Esc > Restart Checkpoint).

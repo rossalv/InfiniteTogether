@@ -5,8 +5,9 @@ player as a walking, running character (a stand-in body). In the first arena (Th
 Zeal) the two players fight the host's wave together: the host's game runs the enemies, the
 joiner sees copies that follow them, and the joiner's hits and kills count on the host.
 Enemies nearer the joiner are handed to the joiner: they shoot the joiner instead of the host.
-Not shared yet: melee enemies cannot hurt the joiner, and vigors, money, loot and Elizabeth
-are separate.
+If a wave goes wrong, overlay (F8) > "Restart the arena on both PCs" restarts it on both.
+Not shared yet: melee damage to the joiner is untested, and vigors, money, loot and
+Elizabeth are separate.
 TWO-PC-TEST.md in this folder is the step-by-step test script.
 
 INSTALL (each PC)
