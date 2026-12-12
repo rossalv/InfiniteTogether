@@ -14,6 +14,11 @@ namespace it::game {
 struct Pose {
   float loc[3] = {};
   int32_t yaw = 0;  // UE units, 65536 = 360 degrees
+  // Enemies only (0.9.1): 1 while the sender's enemy crouches, else 0. A crouching pawn's
+  // location is lower by a fixed amount, so the crouch is blended between two samples exactly
+  // like the location: whoever corrects the height for it (game/steer.h CrouchLift) then stays
+  // in step with the position instead of running kDelayMs ahead of it.
+  float crouch = 0;
 };
 
 class Interp {
@@ -74,7 +79,10 @@ class Interp {
       if (span <= 0 || span > 250 || Teleport(prev, newest)) return true;
       const float e = static_cast<float>(ahead > static_cast<int32_t>(kMaxExtrapMs)
                                              ? kMaxExtrapMs : static_cast<uint32_t>(ahead));
-      for (int i = 0; i < 3; ++i) out.loc[i] += (newest.p.loc[i] - prev.p.loc[i]) / span * e;
+      // A crouch change between the last two samples is a one-off drop or rise of the
+      // location, not a vertical speed: the height is not carried on.
+      const int axes = prev.p.crouch != newest.p.crouch ? 2 : 3;
+      for (int i = 0; i < axes; ++i) out.loc[i] += (newest.p.loc[i] - prev.p.loc[i]) / span * e;
       return true;
     }
     for (int i = n_ - 2; i >= 0; --i) {
@@ -88,6 +96,7 @@ class Interp {
       }
       const float f = static_cast<float>(into) / static_cast<float>(b.t - a.t);
       for (int k = 0; k < 3; ++k) out.loc[k] = a.p.loc[k] + (b.p.loc[k] - a.p.loc[k]) * f;
+      out.crouch = a.p.crouch + (b.p.crouch - a.p.crouch) * f;
       // Shortest way round: the difference as a signed 16-bit angle.
       const int32_t turn = static_cast<int16_t>(static_cast<uint16_t>(b.p.yaw - a.p.yaw));
       out.yaw = (a.p.yaw + static_cast<int32_t>(std::lround(static_cast<float>(turn) * f))) & 0xFFFF;

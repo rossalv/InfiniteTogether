@@ -104,8 +104,10 @@ void Release(uintptr_t pawn, State& st);
 void EndFrame(uint64_t now_ms);
 
 // How far a copy must be raised above the sender's position: the sender's enemy crouches and
-// this pawn stands (gait.h CrouchLift). 0 if unknown or switched off. Guarded reads.
-float CrouchLift(uintptr_t pawn, bool sender_crouched);
+// this pawn stands (gait.h CrouchLift). `sender_crouch`: 0 standing .. 1 crouching, taken from
+// the same interpolated pose as the position (interp.h), so the lift and the position change
+// together. 0 if unknown or switched off. Guarded reads.
+float CrouchLift(uintptr_t pawn, float sender_crouch);
 // Actor.XFloatingSectionIndex of `pawn`; -1 if not read. Guarded reads.
 int SectionOf(uintptr_t pawn);
 

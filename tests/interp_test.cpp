@@ -86,6 +86,42 @@ int main() {
     for (uint32_t i = 0; i < 12; ++i) in.Push(s0 + i * 50, r0 + i * 50, At(static_cast<float>(i)));
     CHECK(in.Sample(r0 + 325 + Interp::kDelayMs, p) && Near(p.loc[0], 6.5f, 0.01f));
   }
+  {
+    // An enemy that crouches: its location drops 60 units between two samples and its crouch
+    // goes 0 -> 1 with it. The crouch is blended like the location, so "height + 60 * crouch"
+    // (what a standing copy is put at) never moves, at any moment of the change.
+    Interp in;
+    Pose p;
+    const auto at = [](float z, float crouch) {
+      Pose q;
+      q.loc[2] = z;
+      q.crouch = crouch;
+      return q;
+    };
+    in.Push(0, kSkew, at(1000, 0));
+    in.Push(50, 50 + kSkew, at(1000, 0));
+    in.Push(100, 100 + kSkew, at(940, 1));  // crouched
+    in.Push(150, 150 + kSkew, at(940, 1));
+    in.Push(200, 200 + kSkew, at(940, 1));
+    in.Push(250, 250 + kSkew, at(1000, 0));  // stands up again
+    bool level = true;
+    for (uint32_t t = 0; t <= 250; t += 5) {
+      CHECK(in.Sample(t + kSkew + Interp::kDelayMs, p));
+      level = level && Near(p.loc[2] + 60.0f * p.crouch, 1000, 0.01f);
+      CHECK(p.crouch >= 0.0f && p.crouch <= 1.0f);
+    }
+    CHECK(level);
+    CHECK(in.Sample(75 + kSkew + Interp::kDelayMs, p) && Near(p.crouch, 0.5f, 0.01f) && Near(p.loc[2], 970, 0.01f));
+    CHECK(in.Sample(150 + kSkew + Interp::kDelayMs, p) && p.crouch == 1.0f);
+    // Past the newest sample right after a crouch change: the one-off rise is not carried on as
+    // a vertical speed (the copy would shoot upward for 100 ms).
+    CHECK(in.Sample(300 + kSkew + Interp::kDelayMs, p) && Near(p.loc[2], 1000, 0.01f) && p.crouch == 0.0f);
+    // Without a crouch change the height is extrapolated like the rest (a jump, a fall).
+    Interp fall;
+    fall.Push(0, kSkew, at(1000, 0));
+    fall.Push(50, 50 + kSkew, at(990, 0));
+    CHECK(fall.Sample(90 + kSkew + Interp::kDelayMs, p) && Near(p.loc[2], 982, 0.01f));
+  }
   if (g_failed) return 1;
   std::puts("interp: all checks passed");
   return 0;

@@ -70,17 +70,17 @@ The offsets are documentation only. "In game" says whether the running game has 
 | Field | Offset | Type | Used by | In game |
 |---|---|---|---|---|
 | Actor.Physics / XFloatingSectionIndex / Velocity / Acceleration | +0x84 / +0xBC / +0xE8 / +0xF4 | byte / int / FVector / FVector | suspend, section, steering | Physics, Velocity, Acceleration writes seen (0.8.1); the section value not yet |
-| Pawn.bIsCrouched / CrouchHeight / AccelRate / CylinderComponent | +0x22C / +0x23C / +0x268 / +0x2E8 | bool / float / float / ComponentProperty | crouch lift, steering | not yet |
-| XPawn.LastTakeHitInfo / LastDamager | +0x2720 (72 B) / +0x27BC | struct / object | damage log (combat.cpp TrackDamage) | not yet |
+| Pawn.bIsCrouched / CrouchHeight / AccelRate / CylinderComponent | +0x22C / +0x23C / +0x268 / +0x2E8 | bool / float / float / ComponentProperty | crouch lift, steering | resolved and used (0.9.0); the lift measured 60 units |
+| XPawn.LastTakeHitInfo / LastDamager | +0x2720 (72 B) / +0x27BC | struct / object | damage log (combat.cpp TrackDamage) | yes (0.9.0): LastDamager named the melee enemy for every hit |
 | XPawn.ActionModel | +0x5400 | object (XActionModel) | steering | yes (0.8.1) |
-| XActionModel.MovementModel / AimTracker / LookTracker / FaceTracker | +0xE30 / +0xE44 / +0xE4C / +0xE54 | objects | steering, trackers | MovementModel yes (0.8.1); trackers not yet |
+| XActionModel.MovementModel / AimTracker / LookTracker / FaceTracker | +0xE30 / +0xE44 / +0xE4C / +0xE54 | objects | steering, trackers | MovementModel yes (0.8.1); trackers resolved and written without faults (0.9.0) |
 | XAIController.bIsSuspended | +0x254 | bool | suspend | yes (0.8.1) |
-| XAIMovementModel.DesiredMovementIntention / DesiredMovementType / OverrideDesiredMovementType / DesiredPedalType / ActualPedalType | +0x2A / +0x2B / +0x2D / +0x2E / +0x2F | bytes (enums) | gait (protocol 7) | not yet |
+| XAIMovementModel.DesiredMovementIntention / DesiredMovementType / OverrideDesiredMovementType / DesiredPedalType / ActualPedalType | +0x2A / +0x2B / +0x2D / +0x2E / +0x2F | bytes (enums) | gait (protocol 7) | resolved and written (0.9.0); which of them the animation uses is not isolated |
 | XAIMovementModel bools: HasArrived, IsOverridingDesiredMovementType, bMovementIsFrozen, bManualSteeringMode, bManageSmartCombatTrackPedalMoveType | all in the word at +0x58 | bools | steering, gait | HasArrived, frozen, manual yes (0.8.1) |
 | XAIMovementModel.TargetLocation / ManualSteeringModeDestination | +0x7C / +0x2F8 (16 B: XFloatingPosition {LocalVector, SectionIndex}) | FVector / struct | steering | TargetLocation yes (0.8.1); the destination not yet |
-| XAnimationTrackerBase.TrackTargetEntries | +0x14C | TArray of XAnimationTrackerTargetEntry {Handle, TurnToThresholdOverride, TrackTarget.TrackTargetActor, ...} | trackers | not yet |
-| XAction_TurnTo.MoveDirectionTurnTresholdDeg | +0xE8 | float | turn block | not yet |
-| XPlayerControllerSPChallenge.CurrentScore / NumberOfEnemiesLeft / CurrentWaveNumber / MaxWaveNumber / bWaveIsActive | +0x1C04 / +0x1C0C / +0x1C10 / +0x1C14 / +0x1C54 | int / int / int / int / bool | the game's wave counter (game/arena.cpp) | not yet |
+| XAnimationTrackerBase.TrackTargetEntries | +0x14C | TArray of XAnimationTrackerTargetEntry {Handle, TurnToThresholdOverride, TrackTarget.TrackTargetActor, ...} | trackers | yes (0.9.0): a face target was cleared |
+| XAction_TurnTo.MoveDirectionTurnTresholdDeg | +0xE8 | float | turn block | yes (0.9.0): one shared object, `Gen_ActionGraph.Gen_Human_LowerBody.XAction_TurnTo_0`, own value 30 |
+| XPlayerControllerSPChallenge.CurrentScore / NumberOfEnemiesLeft / CurrentWaveNumber / MaxWaveNumber / bWaveIsActive | +0x1C04 / +0x1C0C / +0x1C10 / +0x1C14 / +0x1C54 | int / int / int / int / bool | the game's wave counter (game/arena.cpp) | yes (0.9.0): matches the HUD; the wave is already "active" at "Prepare for battle" with 0 left |
 
 Player classes in CitC: controller `XPlayerControllerSPChallenge`, pawn `XHuman > XHumanoid > XPawn > Pawn > Actor`.
 Maps: main menu `XEntry_P`, Clash in the Clouds `DLCA_Master_P`.

@@ -782,7 +782,7 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
     }
     if (phase != g_wave_phase || alive != g_wave_left || ns.session != g_wave_session ||
         !game.SameWave(g_game_sent)) {
-      if (game.known && (game.wave != g_game_sent.wave || game.active != g_game_sent.active || !g_game_sent.known))
+      if (game.known && !game.SameWave(g_game_sent))  // every change, also of the enemies left
         LOG_INFO("[combat] the game's wave counter: wave %d of %d, %s, %d enemies left (the mod counts wave %d, "
                  "%d alive)", game.wave, game.waves, game.active ? "active" : "not active", game.left, g_wave, alive);
       g_wave_phase = phase;
@@ -995,6 +995,7 @@ void HandleClientMessages(uintptr_t pc, const std::string& map) {
         Pose pose;
         std::memcpy(pose.loc, o.loc, sizeof(o.loc));
         pose.yaw = o.yaw;
+        pose.crouch = (o.flags & proto::kEnemyCrouched) ? 1.f : 0.f;  // in step with the location
         e->owned.Push(os.time_ms, m.recv_ms, pose);
         std::memcpy(e->owned_vel, o.vel, sizeof(o.vel));
         e->owned_gait = o.gait;
@@ -1306,11 +1307,12 @@ void Stand(uintptr_t pawn, ULONGLONG now) {
 void SteerFrame() { steer::EndFrame(GetTickCount64()); }  // game thread, once per frame
 
 // Game thread: put a copy where the other PC has its enemy. `section`: the sender's floating
-// section for `loc` (-1: not sent). `crouched`: the sender's enemy crouches (a standing copy is
-// raised, gait.h CrouchLift). `yaw` null: its rotation is left alone. False if it was not moved
+// section for `loc` (-1: not sent). `crouch`: how far the sender's enemy crouches, 0 to 1, from
+// the same interpolated pose as `loc` (a standing copy is raised by that share of the height
+// difference, gait.h CrouchLift). `yaw` null: its rotation is left alone. False if it was not moved
 // (the enemy is in a floating section our copy is not in: moving an actor into a section that
 // does not exist here could crash the game, so the copy stays where it is).
-bool MoveCopy(uintptr_t pawn, uint16_t id, const float loc[3], int section, bool crouched, const int32_t* yaw) {
+bool MoveCopy(uintptr_t pawn, uint16_t id, const float loc[3], int section, float crouch, const int32_t* yaw) {
   if (!r.set_loc) return false;
   const int here = steer::SectionOf(pawn);
   const int to = gait::MoveSection(section, here);
@@ -1328,7 +1330,7 @@ bool MoveCopy(uintptr_t pawn, uint16_t id, const float loc[3], int section, bool
   struct Floating {  // Engine.XFloatingMath.XFloatingPosition
     float x, y, z;
     int32_t section;
-  } fp{loc[0], loc[1], loc[2] + steer::CrouchLift(pawn, crouched), to};
+  } fp{loc[0], loc[1], loc[2] + steer::CrouchLift(pawn, crouch), to};
   call::Params l(*r.set_loc);
   bool set = l.SetAt(0, fp);
   if (!set && to == 0) {  // a 12-byte parameter (not seen): it can only mean the level itself
@@ -1539,10 +1541,12 @@ void ClientFrame() {
     if (d.samples > 0 && r.set_loc && r.set_rot) {
       float loc[3];
       int32_t yaw = d.b.yaw;
+      float crouch = d.crouched ? 1.f : 0.f;  // with the position below: both from one pose
       Pose pose;
       if (d.track.Sample(net::NowMs(), pose)) {
         std::memcpy(loc, pose.loc, sizeof(loc));
         yaw = pose.yaw;
+        crouch = pose.crouch;
       } else {
         std::memcpy(loc, d.b.loc, sizeof(loc));
       }
@@ -1559,7 +1563,7 @@ void ClientFrame() {
         LOG_WARN("[combat] client: our copy of enemy #%u is far from the host's: moved back", d.id);
       }
       // A copy that fights us turns to aim at us itself; only the held ones copy the yaw.
-      const bool moved = MoveCopy(p, d.id, loc, d.section, d.crouched, d.targets_client ? nullptr : &yaw);
+      const bool moved = MoveCopy(p, d.id, loc, d.section, crouch, d.targets_client ? nullptr : &yaw);
       if (d.targets_client) continue;
       if (moved) {
         WriteVelocity(p, d.vel);                    // CopyMode 1
@@ -1730,6 +1734,7 @@ void HandleHostMessages(const std::string& map) {
           Pose pose;
           std::memcpy(pose.loc, e.loc, sizeof(pose.loc));
           pose.yaw = e.yaw;
+          pose.crouch = c.crouched ? 1.f : 0.f;  // in step with the location
           c.track.Push(b.time_ms, recv_ms, pose);
           const bool tc = (e.flags & proto::kEnemyTargetsClient) != 0;
           if (tc != c.targets_client) {
@@ -1822,8 +1827,11 @@ void ClientTick(const PlayerSnapshot& s, bool has_pawn, uint32_t session) {
   // Protocol 7: our game's own wave counter goes to the host (on a change, and to a new host).
   {
     const arena::GameWave game = arena::ReadGameWave(s.has_pc ? s.pc : 0);
+    // g_game_sent is shared with the host role: a new session starts from nothing, so the first
+    // value is logged and sent again (0.9.0 lost the log line after a role switch on one map).
+    if (session != g_game_sent_session) g_game_sent = {};
     if (!game.SameWave(g_game_sent) || session != g_game_sent_session) {
-      if (game.known && (game.wave != g_game_sent.wave || game.active != g_game_sent.active || !g_game_sent.known))
+      if (game.known && !game.SameWave(g_game_sent))  // every change, also of the enemies left
         LOG_INFO("[combat] the game's wave counter: wave %d of %d, %s, %d enemies left", game.wave, game.waves,
                  game.active ? "active" : "not active", game.left);
       g_game_sent = game;
@@ -1946,7 +1954,7 @@ void HostFrame() {
       }
       Pose pose;
       if (!r.set_loc || !r.set_rot || !d.track.Sample(net::NowMs(), pose)) continue;
-      if (!MoveCopy(p, d.id, pose.loc, d.section, d.crouched, &pose.yaw)) {
+      if (!MoveCopy(p, d.id, pose.loc, d.section, pose.crouch, &pose.yaw)) {
         Stand(p, now);  // not moved (another floating section): it must not walk on the spot
         continue;
       }
@@ -2329,6 +2337,7 @@ void Tick(const PlayerSnapshot& s) {
   }
   if (ns.session != g_session) {  // a (re)joined client: tell it every enemy again
     g_session = ns.session;
+    g_game_sent = {};  // shared with the client role: log and send the game's wave counter afresh
     {
       std::lock_guard lock(g_mu);
       g_hits.clear();  // a new client numbers its hits from 1 again

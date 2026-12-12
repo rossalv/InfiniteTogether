@@ -668,8 +668,8 @@ void EndFrame(uint64_t now_ms) {
   g_frame = Frame{};
 }
 
-float CrouchLift(uintptr_t pawn, bool sender_crouched) {
-  if (!sender_crouched || !Ready() || !g_f.crouch || !(Options() & kOptCrouch)) return 0.f;
+float CrouchLift(uintptr_t pawn, float sender_crouch) {
+  if (!(sender_crouch > 0.f) || !Ready() || !g_f.crouch || !(Options() & kOptCrouch)) return 0.f;
   const Fields& f = g_f;
   bool crouched = false;
   if (!ReadBit(pawn, f.crouched, crouched) || crouched) return 0.f;
@@ -678,7 +678,7 @@ float CrouchLift(uintptr_t pawn, bool sender_crouched) {
   if (!cyl || !core::SafeRead(Off(cyl, f.collision_height.offset), standing) ||
       !core::SafeRead(Off(pawn, f.crouch_height.offset), crouching))
     return 0.f;
-  return gait::CrouchLift(true, false, standing, crouching);
+  return gait::CrouchLift(true, false, standing, crouching) * std::min(sender_crouch, 1.f);
 }
 
 int SectionOf(uintptr_t pawn) {

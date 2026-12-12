@@ -1,9 +1,9 @@
 # Two-PC test (Phase 4 puppet retest + Phase 5/6 co-op wave) — about 15 minutes
 
 Two players: the **Host** (the PC that hosts) and the **Client** (the PC that joins). Both run
-the same package (`InfiniteTogether-0.9.0.zip` or later; the overlay title shows the version;
-0.8.1 and older do not connect to 0.9.x). Before this run, the one-PC checks in
-docs/verify_0.9.0.md should have passed.
+the same package (`InfiniteTogether-0.9.1.zip` or later; the overlay title shows the version;
+0.8.1 and older do not connect to 0.9.x). The one-PC checks in docs/verify_0.9.0.md passed on
+2026-12-12 (PLAN.md has the results).
 Read a step out loud, both do it, then go on. Write down anything marked **Note:**.
 
 ## Part 1. Setup (3 min)

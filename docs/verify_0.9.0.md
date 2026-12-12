@@ -1,5 +1,9 @@
 # 0.9.0 in-game checks: one PC against the test peer (about 20 minutes)
 
+**Run on 2026-12-12: checks 1 to 4 pass (results in PLAN.md, "In-game results").** Left for a
+person: the lines marked **Eyes** in check 2, and check 5. 0.9.1 fixes the two small bugs that
+run found (a short height pop at a crouch change, a missing log line).
+
 0.9.0 (protocol 7) was written and tested in the cloud only: unit tests and two test peers
 talking to each other. Nothing in it has run in the game yet. These five checks are what is
 left before the two-PC run (docs/two_pc_test.md). Most of each check is read from the log, so

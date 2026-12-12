@@ -70,7 +70,7 @@ int main() {
     }
     const auto b = Encode(a);
     CHECK(b.size() < 1200);
-    CHECK(kEnemyEntryWireBytes == 48);
+    static_assert(kEnemyEntryWireBytes == 48, "EnemyEntry is 48 bytes on the wire");
     CHECK(b.size() == 10 + kMaxEnemiesPerPacket * kEnemyEntryWireBytes);  // header + 24 full entries
     EnemyStates c;
     CHECK(Decode(b.data(), b.size(), c));
@@ -214,7 +214,7 @@ int main() {
     }
     const auto b = Encode(a);
     CHECK(b.size() < 1200);
-    CHECK(kOwnedEntryWireBytes == 36);
+    static_assert(kOwnedEntryWireBytes == 36, "OwnedEntry is 36 bytes on the wire");
     CHECK(b.size() == 10 + kMaxEnemiesPerPacket * kOwnedEntryWireBytes);
     OwnedStates c;
     CHECK(PeekType(b.data(), b.size()) == Type::OwnedStates);

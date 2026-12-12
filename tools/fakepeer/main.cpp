@@ -605,6 +605,9 @@ int main(int argc, char** argv) {
         const float dx = my_loc[0] - x.own_loc[0], dy = my_loc[1] - x.own_loc[1];
         const float dist = std::sqrt(dx * dx + dy * dy);
         x.own_vel[0] = x.own_vel[1] = x.own_vel[2] = 0.0f;
+        // Its height comes to ours at up to 300 u/s (0.9.0 kept the spawn height, so the host's
+        // held pawn hung in the air when the enemy had spawned on another level of the map).
+        x.own_loc[2] += std::clamp(my_loc[2] - x.own_loc[2], -300.0f * dt, 300.0f * dt);
         if (dist > 1.0f) {
           x.own_yaw = static_cast<int32_t>(std::atan2(dy, dx) / 6.28318f * 65536.0f) & 0xFFFF;
           if (dist > 150.0f) {
