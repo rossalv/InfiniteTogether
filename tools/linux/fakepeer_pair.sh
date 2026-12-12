@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# tools/linux/fakepeer_pair.sh: two tools/fakepeer instances under wine on loopback (one hosts
+# with --bind 127.0.0.1, one joins 127.0.0.1), each ending by itself (--seconds), with checks
+# on what both print. No game and no Windows needed.
+#
+#   tools/linux/fakepeer_pair.sh                    every scenario
+#   tools/linux/fakepeer_pair.sh wave death         only these
+#   tools/linux/fakepeer_pair.sh --list             list the scenarios
+#
+# Scenarios:
+#   connect    plain host vs join: both reach Connected, State packets flow both ways
+#   wave       host --enemies (3 pistol + 2 melee) --hp 300 vs join --shoot 120 --every 300:
+#              5 spawns, every hit applied and acked, all 5 die with killer = client
+#   ownership  host --target-client 2 vs a plain join: the join owns #1 and #2 and sends
+#              OwnedStates; the host follows them (client-driven), never the others
+#   restart    host --target-client 2 --restart-after 6: WaveRestart, fresh ids, the join
+#              clears its table and owns the new #6/#7
+#   death      join --die-after 4 vs a 1-enemy host: Died, then Respawned 5 s later, wave 1
+#   reject     join --hash 000...: the exe mismatch is rejected, the host keeps listening
+#
+# Environment: IT_PAIR_ARCH (i686 = the game's bitness, default; or x86_64), IT_PAIR_PORT
+# (default 7777), FAKEPEER (a fakepeer.exe to use; default: the one check.sh fakepeer builds,
+# built on demand), IT_BUILD_DIR (output: <dir>/pair/<scenario>/{host,join}.txt).
+# Exit status: 0 = every check passed, 1 = a check failed, 2 = bad usage or no wine.
+set -euo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+
+SCENARIOS=(connect wave ownership restart death reject)
+ARCH="${IT_PAIR_ARCH:-i686}"
+PORT="${IT_PAIR_PORT:-7777}"
+FP="${FAKEPEER:-$OUT/fakepeer/$ARCH/fakepeer.exe}"
+WAVE="DLCA_Arc_Pistol.DLCA_PistolBeta_Pawn:3,DLCA_Arc_Melee.DLCA_Melee_Pawn:2"
+
+# ---- running a pair --------------------------------------------------------------------------
+SC=""      # current scenario
+D="" H="" J=""   # its output dir, host and join output
+HRC=0 JRC=0      # exit codes
+HOST_UP=no       # the host printed "Hosting: waiting"
+trap 'kill $(jobs -p) 2>/dev/null || true' EXIT  # only the fakepeers this script started
+
+# run_pair <host seconds> <join seconds> <host args...> -- <join args...>
+# The host starts first; the join starts once the host listens, and ends before the host.
+run_pair() {
+  local hs=$1 js=$2
+  shift 2
+  local -a hargs=() jargs=()
+  while (($#)) && [[ $1 != -- ]]; do hargs+=("$1"); shift; done
+  (($#)) && shift
+  jargs=("$@")
+  D="$OUT/pair/$SC"
+  H="$D/host.txt"
+  J="$D/join.txt"
+  rm -rf "$D"
+  mkdir -p "$D"
+  local -a hcmd=(host "$PORT" --bind 127.0.0.1 --seconds "$hs" "${hargs[@]}")
+  local -a jcmd=(join 127.0.0.1 "$PORT" --seconds "$js" "${jargs[@]}")
+  printf 'wine %s %s\nwine %s %s\n' "$FP" "${hcmd[*]}" "$FP" "${jcmd[*]}" >"$D/commands.txt"
+  say "  host: fakepeer ${hcmd[*]}"
+  say "  join: fakepeer ${jcmd[*]}"
+  HRC=0 JRC=0 HOST_UP=no
+  timeout $((hs + 60)) wine "$FP" "${hcmd[@]}" >"$H" 2>&1 &
+  local hpid=$! waited=0
+  until grep -q 'Hosting: waiting' "$H" 2>/dev/null; do
+    # A host that cannot listen (port in use) prints Error but runs on and exits 0: stop it.
+    if ! kill -0 "$hpid" 2>/dev/null || grep -q 'Error: ' "$H" 2>/dev/null || ((waited >= 600)); then  # 60 s for wine to start
+      kill "$hpid" 2>/dev/null || true
+      wait "$hpid" || HRC=$?
+      JRC=-1
+      return 1
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  HOST_UP=yes
+  timeout $((js + 60)) wine "$FP" "${jcmd[@]}" >"$J" 2>&1 &
+  local jpid=$!
+  wait "$jpid" || JRC=$?
+  wait "$hpid" || HRC=$?
+  sed -i 's/\r$//' "$H" "$J"  # wine's console output has CRLF line ends
+  say "  exit codes: host $HRC, join $JRC (output in $D)"
+}
+
+# ---- checks ----------------------------------------------------------------------------------
+SC_FAILS=0
+ok() { result PASS "$SC: $1" "${2:-}"; }
+bad() { result FAIL "$SC: $1" "${2:-}"; SC_FAILS=$((SC_FAILS + 1)); }
+cnt() { grep -cE -- "$2" "$1" || true; }  # file regex
+side() { [[ $1 == "$H" ]] && echo host || echo join; }
+expect() {  # file regex what
+  if grep -qE -- "$2" "$1"; then ok "$3" "$(grep -m1 -E -- "$2" "$1" | cut -c1-90)"
+  else bad "$3" "no $(side "$1") line matches /$2/"; fi
+}
+expect_none() {  # file regex what
+  local n
+  n=$(cnt "$1" "$2")
+  if ((n == 0)); then ok "$3"; else bad "$3" "$n $(side "$1") line(s) match /$2/: $(grep -m1 -E -- "$2" "$1")"; fi
+}
+expect_num() {  # what actual op expected  (op: -eq -ge -le)
+  local pass=no
+  case "$3" in
+    -eq) (($2 == $4)) && pass=yes ;;
+    -ge) (($2 >= $4)) && pass=yes ;;
+    -le) (($2 <= $4)) && pass=yes ;;
+  esac
+  if [[ $pass == yes ]]; then ok "$1" "$2"; else bad "$1" "got $2, want $3 $4"; fi
+}
+expect_rc() {  # host-rc join-rc
+  expect_num "host exit code" "$HRC" -eq "$1"
+  expect_num "join exit code" "$JRC" -eq "$2"
+}
+expect_last() {  # file regex what: the last "Connected" status line (printed every second) matches
+  local l
+  l=$(grep -E '^\[ *[0-9.]+s\] Connected' "$1" | tail -n 1 || true)
+  if grep -qE -- "$2" <<<"$l"; then ok "$3" "${l%%Connected*}... $(grep -oE -- "$2" <<<"$l")"
+  else bad "$3" "last $(side "$1") status: ${l:-none}"; fi
+}
+status_num() {  # file regex-with-one-group: the number in the last Connected status line
+  grep -E '^\[ *[0-9.]+s\] Connected' "$1" | tail -n 1 | sed -nE "s/.*$2.*/\1/p" | grep . || echo 0
+}
+ids() {  # file regex: the sorted distinct "#<n>" ids (first in each matching line), space separated
+  grep -E -- "$2" "$1" | sed -nE 's/^[^#]*#([0-9]+).*/\1/p' | sort -n | uniq | tr '\n' ' ' | sed 's/ $//' || true
+}
+
+# ---- scenarios -------------------------------------------------------------------------------
+sc_connect() {
+  run_pair 18 12 -- || return 0
+  expect_rc 0 0
+  expect "$H" '^\[net INF\] Connected: connected to 127\.0\.0\.1:[0-9]+' "host reaches Connected"
+  expect "$J" "^\[net INF\] Connected: connected to 127\.0\.0\.1:$PORT" "join reaches Connected"
+  # ~20 State packets a second each way for ~11 s.
+  expect_num "join received host States" "$(status_num "$J" 'recv ([0-9]+)')" -ge 150
+  expect_num "host received join States" "$(status_num "$H" 'recv ([0-9]+)')" -ge 150
+  expect "$H" '\| remote DLCA_Master_P pos \(' "host sees the join's map and position"
+  expect "$J" '\| remote DLCA_Master_P pos \(' "join sees the host's map and position"
+  expect "$H" 'Hosting: player left; waiting' "host notices the join leaving, keeps listening"
+}
+
+sc_wave() {
+  run_pair 22 16 --enemies "$WAVE" --hp 300 -- --shoot 120 --every 300 || return 0
+  expect_rc 0 0
+  expect "$H" '^fake wave: 5 enemies, 300 hp each' "host builds the wave"
+  local spawned dead
+  spawned=$(ids "$J" '^spawn  #[0-9]+')
+  expect_num "join sees 5 spawns ($spawned)" "$(wc -w <<<"$spawned")" -eq 5
+  expect_num "3 of them DLCA_PistolBeta_Pawn" "$(cnt "$J" '^spawn  #[0-9]+ DLCA_Arc_Pistol\.DLCA_PistolBeta_Pawn \(#[0-2]\) .* max 300$')" -eq 3
+  expect_num "2 of them DLCA_Melee_Pawn" "$(cnt "$J" '^spawn  #[0-9]+ DLCA_Arc_Melee\.DLCA_Melee_Pawn \(#[01]\) .* max 300$')" -eq 2
+  expect "$J" '^wave   DLCA_BW 1 phase 1 left 5$' "join gets WaveState: wave 1 fighting, 5 left"
+  # 300 hp, 120 per hit: two hits leave 180 then 60 (acked in EnemyStates), the third kills.
+  expect_num "host applies 15 hits of 120" "$(cnt "$H" '^hit    #[0-9]+ on #[0-9]+: 120 \+ 0 shield -> health')" -eq 15
+  expect_none "$H" 'refused: dead' "host refuses no hit (none sent at the dead)"
+  local id acked=0
+  for id in $spawned; do
+    grep -qE "^state  #$id health 180 shield 0 acked hit [1-9]" "$J" &&
+      grep -qE "^state  #$id health 60 shield 0 acked hit [1-9]" "$J" && acked=$((acked + 1))
+  done
+  expect_num "join sees 180 then 60 hp, hits acked, on each enemy" "$acked" -eq 5
+  dead=$(ids "$J" '^death  #[0-9]+ killer client \(us\)')
+  expect_num "join sees 5 deaths, killer = client ($dead)" "$(wc -w <<<"$dead")" -eq 5
+  if [[ "$dead" == "$spawned" ]]; then ok "the dead are the spawned"
+  else bad "the dead are the spawned" "spawned $spawned, dead $dead"; fi
+  expect_num "host: 5 killed by the client" "$(cnt "$H" '^death  #[0-9]+ killed by the client$')" -eq 5
+  expect "$H" '^wave   sent wave 1 phase 2 left 0$' "host sends wave cleared"
+  expect "$J" '^wave   DLCA_BW 1 phase 2 left 0$' "join gets wave cleared"
+  expect_last "$J" 'enemies 5 \(owned 0\), deaths 5, hits sent 15' "join's final tally"
+}
+
+sc_ownership() {
+  run_pair 20 14 --enemies "$WAVE" --target-client 2 -- || return 0
+  expect_rc 0 0
+  expect "$J" '^owner  #1 is ours now \(client-driven\)' "join owns #1"
+  expect "$J" '^owner  #2 is ours now \(client-driven\)' "join owns #2"
+  expect_none "$J" '^owner  #[3-9][0-9]* is ours now' "join owns no other enemy"
+  expect_none "$J" '^owner  #[0-9]+ back to the host' "join keeps them"
+  expect "$H" '^owner  #1 client-driven at \(' "host follows the join's OwnedStates for #1"
+  expect "$H" '^owner  #2 client-driven at \(' "host follows the join's OwnedStates for #2"
+  expect_none "$H" '^owner  #[3-9][0-9]* client-driven' "host drives the others itself"
+  expect_none "$H" 'back to host-driven' "host never falls back while the join reports"
+  expect_last "$H" 'client-driven 2, ignored owned 0$' "host at the end: 2 client-driven, 0 reports ignored"
+  expect_last "$J" 'enemies 5 \(owned 2\)' "join at the end: 5 enemies, 2 owned"
+}
+
+sc_restart() {
+  run_pair 24 16 --enemies "$WAVE" --target-client 2 --restart-after 6 -- || return 0
+  expect_rc 0 0
+  expect "$H" '^event  sent WaveRestart \(wave 1\)$' "host sends WaveRestart"
+  expect_num "host respawns 5 with new ids" "$(cnt "$H" '^spawn  #(6|7|8|9|10) .*\(restarted wave\)$')" -eq 5
+  expect_num "host announces 5 left twice (start, restart)" "$(cnt "$H" '^wave   sent wave 1 phase 1 left 5$')" -ge 2
+  expect "$J" '^event  peer WaveRestart \(wave 1, map DLCA_Master_P\)$' "join gets WaveRestart"
+  expect "$J" '^event  enemy table cleared for the restarted wave$' "join clears its enemy table"
+  local after
+  sed -n '/^event  enemy table cleared/,$p' "$J" >"$D/join_after_restart.txt"
+  after=$(ids "$D/join_after_restart.txt" '^spawn  #[0-9]+')
+  if [[ "$after" == "6 7 8 9 10" ]]; then ok "join spawns #6-#10 after the clear" "$after"
+  else bad "join spawns #6-#10 after the clear" "got: $after"; fi
+  expect "$D/join_after_restart.txt" '^owner  #6 is ours now' "join owns the new #6"
+  expect "$D/join_after_restart.txt" '^owner  #7 is ours now' "join owns the new #7"
+  expect "$H" '^owner  #6 client-driven at' "host follows the join for #6"
+  expect "$H" '^owner  #7 client-driven at' "host follows the join for #7"
+  expect_last "$J" 'enemies 5 \(owned 2\)' "join ends with 5 enemies, 2 owned (no stale ids)"
+  # OwnedStates for #1/#2 still in flight at the restart are ignored by the host: expected, few.
+  say "  info: host's final 'ignored owned' count: $(status_num "$H" 'ignored owned ([0-9]+)')"
+}
+
+sc_death() {
+  run_pair 20 14 --enemies "DLCA_Arc_Pistol.DLCA_PistolBeta_Pawn:1" -- --die-after 4 || return 0
+  expect_rc 0 0
+  expect "$J" '^event  sent Died \(wave 1\); Respawned in 5 s$' "join dies (wave 1 from WaveState)"
+  expect "$J" '^event  sent Respawned \(wave 1\)$' "join respawns"
+  expect "$H" '^event  peer Died \(wave 1, map DLCA_Master_P\)$' "host gets Died"
+  expect "$H" '^event  peer Respawned \(wave 1, map DLCA_Master_P\)$' "host gets Respawned"
+  local died resp
+  died=$(grep -nE '^event  peer Died' "$H" | head -n1 | cut -d: -f1 || true)
+  resp=$(grep -nE '^event  peer Respawned' "$H" | head -n1 | cut -d: -f1 || true)
+  if [[ -n "$died" && -n "$resp" ]] && ((died < resp)); then ok "Died before Respawned"
+  else bad "Died before Respawned" "lines $died / $resp"; fi
+  # The join sends health 0 while dead; the host's status shows it, ~5 lines (one a second).
+  expect_num "host shows the join at hp 0 for ~5 s" "$(cnt "$H" '\| remote .* hp 0/1600 ')" -ge 3
+  local last
+  last=$(grep -E '\| remote .* hp [0-9]+/1600' "$H" | tail -n1 | sed -nE 's/.* hp ([0-9]+)\/1600.*/\1/p')
+  expect_num "the join's last reported health" "${last:-0}" -eq 1600
+}
+
+sc_reject() {
+  run_pair 14 10 -- --hash 0000000000000000000000000000000000000000000000000000000000000000 || return 0
+  expect_rc 0 3  # join exits 3 when it ends in Error
+  expect "$H" 'Rejecting peer: different game exe \(00000000\.\.\. vs ours BFE69D10\.\.\.\)' "host rejects the other exe hash"
+  expect "$J" '^\[net ERR\] Error: (rejected peer|the other player rejected us): ' "join ends in Error"
+  expect "$H" 'Hosting: waiting on UDP port [0-9]+ \(last player rejected: ' "host keeps listening, shows why"
+  expect_none "$H" 'Connected: ' "host never reaches Connected"
+}
+
+# ---- main ------------------------------------------------------------------------------------
+want=("$@")
+if [[ "${want[*]-}" == --list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
+((${#want[@]})) || want=("${SCENARIOS[@]}")
+for s in "${want[@]}"; do
+  [[ " ${SCENARIOS[*]} " == *" $s "* ]] || {
+    sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'
+    exit 2
+  }
+done
+if ! wine_ready >"$OUT/pair.wine.reason"; then
+  say "cannot run wine: $(cat "$OUT/pair.wine.reason")"
+  exit 2
+fi
+if [[ ! -x "$FP" && -z "${FAKEPEER:-}" ]]; then
+  IT_FAKEPEER_ARCHES="$ARCH" "$IT_LINUX_DIR/check.sh" fakepeer >"$OUT/pair.build.log" 2>&1 ||
+    { cat "$OUT/pair.build.log"; say "fakepeer build failed"; exit 1; }
+fi
+[[ -f "$FP" ]] || { say "no fakepeer.exe at $FP"; exit 1; }
+say "fakepeer: $FP ($ARCH), port $PORT, outputs in $OUT/pair"
+for SC in "${want[@]}"; do
+  head1 "pair: $SC"
+  SC_FAILS=0
+  if ! "sc_$SC"; then :; fi
+  if [[ $HOST_UP != yes ]]; then
+    bad "host starts listening" "exit $HRC; last host output:"
+    tail -n 20 "$H" | sed 's/^/      /'
+  elif [[ ! -s "$J" ]]; then
+    bad "join runs" "exit $JRC, no output"
+  elif ((SC_FAILS)); then
+    say "  --- last lines of host.txt"; tail -n 12 "$H" | sed 's/^/      /'
+    say "  --- last lines of join.txt"; tail -n 12 "$J" | sed 's/^/      /'
+  fi
+done
+summary
+((FAILS == 0))
