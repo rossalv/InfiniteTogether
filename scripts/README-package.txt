@@ -3,8 +3,10 @@ InfiniteTogether {VERSION} - 2-player co-op mod for BioShock Infinite (Steam, Le
 Work in progress: it connects the two games and, in Clash in the Clouds, shows the other
 player as a walking, running character (a stand-in body). In the first arena (The O.P.S.
 Zeal) the two players fight the host's wave together: the host's game runs the enemies, the
-joiner sees frozen copies that follow them, and the joiner's hits and kills count on the host.
-Not shared yet: the joiner cannot be hurt, and vigors, money, loot and Elizabeth are separate.
+joiner sees copies that follow them, and the joiner's hits and kills count on the host.
+Enemies nearer the joiner are handed to the joiner: they shoot the joiner instead of the host.
+Not shared yet: melee enemies cannot hurt the joiner, and vigors, money, loot and Elizabeth
+are separate.
 TWO-PC-TEST.md in this folder is the step-by-step test script.
 
 INSTALL (each PC)

@@ -22,6 +22,7 @@
 //                             lethal ones kill. --hp <n> sets their health (default 300)
 //            --kill-every <s> host only: the host kills one alive enemy every s seconds
 //            --target-client <n> host only: the first n enemies target the client (may shoot it)
+//            --at <x,y,z>     stand still at this point (e.g. next to the host's enemies)
 #include <windows.h>
 
 #include <cmath>
@@ -61,6 +62,8 @@ int main(int argc, char** argv) {
   std::string hash = core::kExpectedExeSha256;
   int seconds = 0;
   bool still = false, tour = false;
+  bool has_at = false;
+  float at[3] = {};
   float shoot = 0;
   int every_ms = 700;
   std::string bind;  // host only: "" = all interfaces
@@ -86,6 +89,8 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--bind") && i + 1 < argc) bind = argv[++i];
     else if (!std::strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--still")) still = true;
+    else if (!std::strcmp(argv[i], "--at") && i + 1 < argc &&
+             sscanf_s(argv[++i], "%f,%f,%f", &at[0], &at[1], &at[2]) == 3) has_at = true;
     else if (!std::strcmp(argv[i], "--tour")) tour = true;
     else if (!std::strcmp(argv[i], "--shoot") && i + 1 < argc) shoot = static_cast<float>(std::atof(argv[++i]));
     else if (!std::strcmp(argv[i], "--every") && i + 1 < argc) every_ms = std::atoi(argv[++i]);
@@ -324,6 +329,7 @@ int main(int argc, char** argv) {
     s.loc[0] = cx + r * std::cos(t);
     s.loc[1] = cy + r * std::sin(t);
     s.loc[2] = cz;
+    if (has_at) std::memcpy(s.loc, at, sizeof(s.loc));
     // Face along the circle: yaw = angle + 90 deg, in UE units.
     s.rot[1] = static_cast<int32_t>((t + 1.5708f) / 6.28318f * 65536.0f) & 0xFFFF;
     if (tour && !centred) {

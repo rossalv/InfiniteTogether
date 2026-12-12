@@ -201,6 +201,7 @@ void SetHostBlock(std::vector<uintptr_t> v) {
 // nearer (distance ratio below kSwitchRatio) and the last change is kHoldMs old.
 constexpr float kSwitchRatio = 0.75f;
 constexpr ULONGLONG kHoldMs = 3000;
+constexpr float kDriftMax = 400.f;  // client: a fighting copy may wander this far from the host's
 float Dist2(const float a[3], const float b[3]) {
   float d = 0;
   for (int i = 0; i < 3; ++i) d += (a[i] - b[i]) * (a[i] - b[i]);
@@ -530,6 +531,7 @@ struct GtCopy {
   float expect_h = -1, expect_s = 0;  // last known health/shield (ours or the host's)
   uint32_t last_sent = 0;             // newest Hit seq for this enemy
   bool killed = false;
+  ULONGLONG last_snap = 0;            // fighting copies: last correction teleport
 };
 std::unordered_map<uint16_t, GtCopy> g_gt;
 std::unordered_map<uintptr_t, bool> g_no_fire;  // game thread: pawns whose weapons may not fire
@@ -697,6 +699,15 @@ void ClientFrame() {
         yaw = d.a.yaw + static_cast<int32_t>(f * dy);
       } else {
         std::memcpy(loc, d.b.loc, sizeof(loc));
+      }
+      if (d.targets_client) {
+        // A fighting copy moves by itself. Teleporting it every frame keeps it falling
+        // (PHYS_Falling, BaseChange every frame) and it never shoots (seen 2026-12-12), so it
+        // is only pulled back when it drifts far from the host's enemy, at most once a second.
+        float cur[3] = {};
+        core::SafeCopy(cur, reinterpret_cast<const void*>(p + static_cast<uintptr_t>(r.loc.offset)), 12);
+        if (Dist2(cur, loc) < kDriftMax * kDriftMax || now - g.last_snap < 1000) continue;
+        g.last_snap = now;
       }
       call::Params l(*r.set_loc), q(*r.set_rot);
       const int32_t rot[3] = {0, yaw, 0};
