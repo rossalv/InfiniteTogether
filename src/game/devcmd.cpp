@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -275,7 +276,23 @@ void CmdSet(const std::vector<std::string>& w, const PlayerSnapshot& s) {
   if (!target || !ue::reflection::FindProp(obj::ClassOf(target), w[2].c_str(), p))
     return LOG_WARN("[dev] set: target or property not found");
   std::vector<uint8_t> bytes;
-  if (p.type == "BoolProperty") return LOG_WARN("[dev] set: bool fields need a bitmask, use 'setraw'");
+  if (p.type == "BoolProperty") {  // bitfield: flip only this property's bit
+    constexpr uintptr_t kBoolMask = 0x58;  // UBoolProperty::BitMask (docs/offsets.md)
+    uint32_t mask = 0;
+    if (!obj::IsValid(p.ptr) || !core::SafeRead(p.ptr + kBoolMask, mask) || !mask)
+      return LOG_WARN("[dev] set: no bitmask for %s", w[2].c_str());
+    const bool on = w[3] == "1" || w[3] == "true";
+    const std::string name = w[2];
+    gt::Post([=] {
+      uint32_t v = 0;
+      if (!obj::IsValid(target) || !core::SafeRead(target + p.offset, v)) return;
+      v = on ? (v | mask) : (v & ~mask);
+      const bool ok = core::SafeWrite(target + p.offset, v);
+      LOG_INFO("[dev] set %s.%s = %d (mask 0x%X) -> %s", obj::FullName(target).c_str(), name.c_str(),
+               on ? 1 : 0, mask, ok ? "ok" : "FAILED");
+    });
+    return;
+  }
   if (!ParseValue(p.type, p.elem_size, w[3], s, bytes)) return LOG_WARN("[dev] set: bad value");
   bytes.resize(static_cast<size_t>(p.elem_size));
   const std::string name = w[2];
@@ -319,6 +336,95 @@ void CmdList(const std::vector<std::string>& w, const PlayerSnapshot& s) {
   }
 }
 
+// ---- test helpers: god mode, AI switch ------------------------------------------------------
+// god: the player's XHealth/XShield are refilled every frame (tests without dying).
+std::atomic<uintptr_t> g_god_pawn{0};
+Prop g_god_health, g_god_health_max, g_god_shield, g_god_shield_max;
+
+void GodFrame() {
+  const uintptr_t p = g_god_pawn.load();
+  if (!p || !obj::IsValid(p)) return;
+  float hm = 0, sm = 0;
+  if (core::SafeRead(p + g_god_health_max.offset, hm) && hm > 0) core::SafeWrite(p + g_god_health.offset, hm);
+  if (g_god_shield_max.offset >= 0 && core::SafeRead(p + g_god_shield_max.offset, sm) && sm > 0)
+    core::SafeWrite(p + g_god_shield.offset, sm);
+}
+
+void CmdGod(const std::vector<std::string>& w, const PlayerSnapshot& s) {
+  const bool on = w.size() < 2 || w[1] != "off";
+  if (on) {
+    const uintptr_t xpawn = obj::FindByPath("XCore.XPawn", "Class");
+    if (!xpawn || !ue::reflection::FindProp(xpawn, "XHealth", g_god_health) ||
+        !ue::reflection::FindProp(xpawn, "XHealthMax", g_god_health_max) ||
+        !ue::reflection::FindProp(xpawn, "XShield", g_god_shield))
+      return LOG_WARN("[dev] god: XPawn fields not found");
+    if (!ue::reflection::FindProp(xpawn, "XShieldMax", g_god_shield_max)) g_god_shield_max = {};
+    g_god_pawn = obj::IsValid(s.pawn) ? s.pawn : 0;
+    gt::AddFrameCallback(&GodFrame);
+  } else {
+    g_god_pawn = 0;
+  }
+  LOG_INFO("[dev] god %s", on ? "on" : "off");
+}
+
+// ai off <tick|freeze|both> | ai on: switch every AI enemy's brain off (or back on), and keep
+// re-applying it every second (new spawns, respawns) until 'ai on'. Test of PLAN.md step 5.
+int g_ai_mode = 0;  // 0 on, 1 tick, 2 freeze, 3 both
+ULONGLONG g_ai_next = 0;
+
+void ApplyAi(const PlayerSnapshot& s, int mode) {
+  static uintptr_t xpawn = 0, ai = 0, liz = 0;
+  static Prop ctrl;
+  static const call::Function *tick_fn = nullptr, *freeze_fn = nullptr;
+  if (!xpawn) {
+    xpawn = obj::FindByPath("XCore.XPawn", "Class");
+    ai = obj::FindByPath("XCore.XAIController", "Class");
+    liz = obj::FindByPath("XCore.XAIElizabethController", "Class");
+    if (xpawn) ue::reflection::FindProp(xpawn, "Controller", ctrl);
+    tick_fn = call::Describe("Engine.Actor.SetTickIsDisabled");
+    freeze_fn = call::Describe("XCore.XPawn.FreezePawn");
+  }
+  if (!xpawn || !ai || ctrl.offset < 0 || !tick_fn || !freeze_fn) return LOG_WARN("[dev] ai: lookup failed");
+  std::vector<std::pair<uintptr_t, uintptr_t>> targets;  // pawn, controller
+  for (const auto& [d, o] : Instances(xpawn, nullptr)) {
+    if (o == s.pawn || obj::NameOf(obj::Outermost(o)) != s.map) continue;
+    const uintptr_t c = ue::RPtr(o + ctrl.offset);
+    if (!c || !obj::IsValid(c)) continue;
+    const uintptr_t cc = obj::ClassOf(c);
+    if (!ue::reflection::IsA(cc, ai) || (liz && ue::reflection::IsA(cc, liz))) continue;
+    targets.emplace_back(o, c);
+  }
+  const bool off = mode != 0;
+  gt::Post([=] {
+    int n = 0;
+    for (const auto& [pawn, c] : targets) {
+      if (!obj::IsValid(pawn) || !obj::IsValid(c)) continue;
+      if (!off || (mode & 1)) {
+        call::Params pr(*tick_fn);
+        pr.Set("bInDisabled", static_cast<uint32_t>(off ? 1 : 0));
+        call::Invoke(c, pr);
+      }
+      if (!off || (mode & 2)) {
+        call::Params pr(*freeze_fn);
+        pr.Set("bEnabled", static_cast<uint32_t>(off ? 1 : 0));
+        call::Invoke(pawn, pr);
+      }
+      ++n;
+    }
+    static int last_n = -1;
+    if (n != last_n) LOG_INFO("[dev] ai %s (mode %d): %d enemies", off ? "off" : "on", mode, n);
+    last_n = n;
+  });
+}
+
+void TickAi(const PlayerSnapshot& s) {
+  if (!g_ai_mode) return;
+  const ULONGLONG now = GetTickCount64();
+  if (now < g_ai_next) return;
+  g_ai_next = now + 1000;
+  ApplyAi(s, g_ai_mode);
+}
+
 void Run(const std::string& line, const PlayerSnapshot& s) {
   const auto w = Words(line);
   if (w.empty() || w[0][0] == '#') return;
@@ -355,6 +461,17 @@ void Run(const std::string& line, const PlayerSnapshot& s) {
     net::Join(w[1], static_cast<uint16_t>(w.size() > 2 ? std::atoi(w[2].c_str()) : net::kDefaultPort));
   } else if (w[0] == "disconnect") {
     net::Disconnect();
+  } else if (w[0] == "god") {
+    CmdGod(w, s);
+  } else if (w[0] == "ai" && w.size() > 1) {
+    if (w[1] == "on") {
+      g_ai_mode = 0;
+      ApplyAi(s, 0);
+    } else {
+      const std::string m = w.size() > 2 ? w[2] : "both";
+      g_ai_mode = m == "tick" ? 1 : m == "freeze" ? 2 : 3;
+      g_ai_next = 0;
+    }
   } else {
     LOG_WARN("[dev] unknown command");
   }
@@ -399,6 +516,8 @@ void Tick(const PlayerSnapshot& s) {
     if (enabled) LOG_INFO("[dev] developer commands enabled (InfiniteTogether.cmd)");
   }
   if (!enabled) return;
+  if (g_god_pawn && s.pawn != g_god_pawn && obj::IsValid(s.pawn)) g_god_pawn = s.pawn;  // respawn
+  TickAi(s);
   const ULONGLONG now = GetTickCount64();
   if (g_trace_until && now >= g_trace_until) {
     g_trace_until = 0;

@@ -14,6 +14,13 @@
 //                             every --every ms send a Hit of <dmg> health damage on the alive
 //                             enemy with the lowest net id; prints the host's enemy table
 //            --every <ms>     time between hits (default 700)
+//            --enemies <Archetype:n,...>   host only (Phase 5): act as the host of a wave with
+//                             these enemies (archetype paths as the game logs them). They appear
+//                             once the joined player has a pawn: the first stands still 350
+//                             units in front of where that player looked (shoot it), the others
+//                             walk circles 900 units ahead. Client hits are applied and acked;
+//                             lethal ones kill. --hp <n> sets their health (default 300)
+//            --kill-every <s> host only: the host kills one alive enemy every s seconds
 #include <windows.h>
 
 #include <cmath>
@@ -22,6 +29,8 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <vector>
+#include <algorithm>
 
 #include "core/version.h"
 #include "net/net.h"
@@ -33,7 +42,8 @@ void Usage() {
       "usage: fakepeer host [port]\n"
       "       fakepeer join <ip> [port]\n"
       "options: --hash <sha256>  --seconds <n>  --still  --tour  --bind <ip> (host)\n"
-      "         --shoot <dmg> --every <ms> (join: hit the host's enemies)");
+      "         --shoot <dmg> --every <ms> (join: hit the host's enemies)\n"
+      "         --enemies <Arch:n,...> --hp <n> --kill-every <s> (host: run a fake wave)");
 }
 
 }  // namespace
@@ -53,6 +63,9 @@ int main(int argc, char** argv) {
   float shoot = 0;
   int every_ms = 700;
   std::string bind;  // host only: "" = all interfaces
+  std::string enemy_spec;
+  float enemy_hp = 300;
+  int kill_every = 0;
 
   int i = 2;
   if (mode == "join") {
@@ -74,6 +87,9 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--tour")) tour = true;
     else if (!std::strcmp(argv[i], "--shoot") && i + 1 < argc) shoot = static_cast<float>(std::atof(argv[++i]));
     else if (!std::strcmp(argv[i], "--every") && i + 1 < argc) every_ms = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--enemies") && i + 1 < argc) enemy_spec = argv[++i];
+    else if (!std::strcmp(argv[i], "--hp") && i + 1 < argc) enemy_hp = static_cast<float>(std::atof(argv[++i]));
+    else if (!std::strcmp(argv[i], "--kill-every") && i + 1 < argc) kill_every = std::atoi(argv[++i]);
     else {
       Usage();
       return 2;
@@ -104,6 +120,43 @@ int main(int argc, char** argv) {
   std::map<uint16_t, Seen> enemies;
   uint32_t hit_seq = 0, hits_sent = 0, deaths = 0;
   ULONGLONG next_hit = start + 3000;
+  // --enemies: our own fake wave (host mode).
+  struct Fake {
+    uint16_t id = 0;
+    std::string archetype;
+    uint16_t order = 0;
+    float health = 0, loc[3] = {};
+    int32_t yaw = 0;
+    uint32_t acked = 0;
+    bool alive = true;
+  };
+  std::vector<Fake> wave;
+  bool wave_started = false;
+  float wave_c[3] = {}, wave_front[3] = {}, wave_face = 0;
+  uint32_t wave_session = 0;
+  ULONGLONG next_states = 0, next_kill = 0;
+  if (!enemy_spec.empty()) {
+    std::map<std::string, uint16_t> order;
+    size_t pos = 0;
+    while (pos < enemy_spec.size()) {
+      size_t end = enemy_spec.find(',', pos);
+      if (end == std::string::npos) end = enemy_spec.size();
+      const std::string item = enemy_spec.substr(pos, end - pos);
+      const size_t colon = item.rfind(':');
+      const std::string arch = item.substr(0, colon);
+      const int n = colon == std::string::npos ? 1 : std::atoi(item.c_str() + colon + 1);
+      for (int k = 0; k < n; ++k) {
+        Fake f;
+        f.id = static_cast<uint16_t>(wave.size() + 1);
+        f.archetype = arch;
+        f.order = order[arch]++;
+        f.health = enemy_hp;
+        wave.push_back(f);
+      }
+      pos = end + 1;
+    }
+    std::printf("fake wave: %zu enemies, %.0f hp each\n", wave.size(), enemy_hp);
+  }
   for (;;) {
     const ULONGLONG now = GetTickCount64();
     for (const auto& m : net::TakeGame()) {
@@ -137,10 +190,110 @@ int main(int argc, char** argv) {
         enemies[d.id].alive = false;
         ++deaths;
         std::printf("death  #%u killer %s\n", d.id, d.killer == 1 ? "client (us)" : d.killer == 0 ? "host" : "other");
+      } else if (type == p::Type::Hit && !wave.empty()) {
+        p::Hit h;
+        if (!p::Decode(m.data(), m.size(), h)) continue;
+        for (Fake& f : wave) {
+          if (f.id != h.id) continue;
+          f.acked = std::max(f.acked, h.seq);
+          if (!f.alive) {
+            std::printf("hit    #%u on #%u refused: dead\n", h.seq, h.id);
+            break;
+          }
+          f.health -= h.health_damage + h.shield_damage;
+          std::printf("hit    #%u on #%u: %.0f + %.0f shield -> health %.0f\n", h.seq, h.id,
+                      h.health_damage, h.shield_damage, f.health);
+          if (f.health <= 0) {
+            f.alive = false;
+            p::EnemyDeath d;
+            d.id = f.id;
+            d.killer = 1;
+            net::SendGame(p::Encode(d), true);
+            std::printf("death  #%u killed by the client\n", f.id);
+          }
+          break;
+        }
       } else if (type == p::Type::WaveState) {
         p::WaveState w;
         if (p::Decode(m.data(), m.size(), w))
           std::printf("wave   %s %d phase %u left %d\n", w.arena.c_str(), w.wave, w.phase, w.enemies_left);
+      }
+    }
+    if (!wave.empty()) {
+      namespace p = net::proto;
+      const net::Status st = net::GetStatus();
+      const bool connected = st.phase == net::Phase::Connected;
+      if (connected && st.session != wave_session && wave_started) {  // a rejoin: announce again
+        wave_session = st.session;
+        for (const Fake& f : wave) {
+          if (!f.alive) continue;
+          p::EnemySpawn e;
+          e.id = f.id; e.archetype = f.archetype; e.order = f.order;
+          std::memcpy(e.loc, f.loc, sizeof(e.loc));
+          e.yaw = f.yaw; e.health_max = enemy_hp;
+          net::SendGame(p::Encode(e), true);
+        }
+      }
+      if (connected && !wave_started && st.has_remote && st.remote.has_pawn) {
+        wave_started = true;
+        wave_session = st.session;
+        wave_face = static_cast<float>(st.remote.rot[1] & 0xFFFF) / 65536.0f * 6.28318f;
+        for (int k = 0; k < 3; ++k) wave_front[k] = wave_c[k] = st.remote.loc[k];
+        wave_front[0] += 350.0f * std::cos(wave_face);
+        wave_front[1] += 350.0f * std::sin(wave_face);
+        wave_c[0] += 900.0f * std::cos(wave_face);
+        wave_c[1] += 900.0f * std::sin(wave_face);
+        for (Fake& f : wave) {
+          p::EnemySpawn e;
+          e.id = f.id; e.archetype = f.archetype; e.order = f.order;
+          std::memcpy(f.loc, f.id == 1 ? wave_front : wave_c, sizeof(f.loc));
+          std::memcpy(e.loc, f.loc, sizeof(e.loc));
+          e.health_max = enemy_hp;
+          net::SendGame(p::Encode(e), true);
+          std::printf("spawn  #%u %s #%u\n", f.id, f.archetype.c_str(), f.order);
+        }
+        next_kill = now + static_cast<ULONGLONG>(kill_every) * 1000;
+      }
+      if (wave_started && connected && now >= next_states) {
+        next_states = now + 50;
+        p::EnemyStates b;
+        b.time_ms = net::NowMs();
+        const float tt = static_cast<float>(now - start) / 1000.0f;
+        for (Fake& f : wave) {
+          if (!f.alive) continue;
+          if (f.id == 1) {  // stands still, facing the player
+            std::memcpy(f.loc, wave_front, sizeof(f.loc));
+            f.yaw = static_cast<int32_t>((wave_face + 3.14159f) / 6.28318f * 65536.0f) & 0xFFFF;
+          } else {  // circles of 250 units at ~150 u/s, spread around
+            const float a = tt * 0.6f + static_cast<float>(f.id) * 1.3f;
+            f.loc[0] = wave_c[0] + 250.0f * std::cos(a);
+            f.loc[1] = wave_c[1] + 250.0f * std::sin(a);
+            f.loc[2] = wave_c[2];
+            f.yaw = static_cast<int32_t>((a + 1.5708f) / 6.28318f * 65536.0f) & 0xFFFF;
+          }
+          p::EnemyEntry en;
+          en.id = f.id;
+          std::memcpy(en.loc, f.loc, sizeof(en.loc));
+          en.yaw = f.yaw;
+          en.health = f.health;
+          en.flags = p::kEnemyAlive;
+          en.last_hit_seq = f.acked;
+          b.enemies.push_back(en);
+        }
+        if (!b.enemies.empty()) net::SendGame(p::Encode(b), false);
+      }
+      if (wave_started && kill_every > 0 && now >= next_kill) {
+        next_kill = now + static_cast<ULONGLONG>(kill_every) * 1000;
+        for (Fake& f : wave) {
+          if (!f.alive || f.id == 1) continue;  // #1 is the shooting target
+          f.alive = false;
+          p::EnemyDeath d;
+          d.id = f.id;
+          d.killer = 0;
+          net::SendGame(p::Encode(d), true);
+          std::printf("death  #%u killed by the host\n", f.id);
+          break;
+        }
       }
     }
     if (shoot > 0 && now >= next_hit) {

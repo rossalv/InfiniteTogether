@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -45,6 +46,11 @@ struct Resolved {
   uintptr_t xpawn = 0, ai_ctrl = 0, liz_ctrl = 0, game_info = 0;
   Prop controller, health, health_max, shield, loc, rot, archetype, delete_me;
   uint32_t delete_mask = 0;
+  Prop instigator;                            // Actor.Instigator (who fires a weapon)
+  const call::Function* freeze = nullptr;     // XPawn.FreezePawn(bEnabled)
+  const call::Function* set_loc = nullptr;    // Actor.XSetFloatingLocationAndMoveActor
+  const call::Function* set_rot = nullptr;    // Actor.XSetFloatingRotationAndMoveActor
+  int fire_name = -1;                         // FName "StandardFire"
   const call::Function* killed_by = nullptr;  // XPawn.XKilledBy(EventInstigator)
   const call::Function* killed = nullptr;     // XGameInfo.Killed (event we watch)
   int killed_name = -1;
@@ -79,6 +85,11 @@ bool Resolve() {
                      rf::FindProp(actor, "XPrivateLocalRotation", x.rot) &&
                      rf::FindProp(object, "ObjectArchetype", x.archetype);
   BoolMask(actor, "bDeleteMe", x.delete_me, x.delete_mask);  // optional
+  rf::FindProp(actor, "Instigator", x.instigator);           // optional (client fire block)
+  x.freeze = call::Describe("XCore.XPawn.FreezePawn");
+  x.set_loc = call::Describe("Engine.Actor.XSetFloatingLocationAndMoveActor");
+  x.set_rot = call::Describe("Engine.Actor.XSetFloatingRotationAndMoveActor");
+  x.fire_name = ue::names::IndexOf("StandardFire");
   x.killed_by = call::Describe("XCore.XPawn.XKilledBy");
   x.killed = call::Describe("XCore.XGameInfo.Killed");
   if (x.killed) {
@@ -407,6 +418,424 @@ void HandleClientMessages(uintptr_t pc) {
   }
 }
 
+
+// =============================================================================================
+// Client side (PLAN.md Phase 5 step 5). The client's own game spawns its own copy of each wave;
+// every local enemy is frozen (XPawn.FreezePawn, re-applied: a hit reaction unfreezes it) and
+// its weapon cannot fire (StandardFire is skipped for it). Each host enemy is paired with a
+// local enemy of the same archetype and from then on that pawn follows the host's position and
+// health. Health drops on a paired pawn that the host did not send are the client's own hits:
+// they go to the host as Hit. A host death kills the paired pawn through the game.
+// =============================================================================================
+struct Sample {
+  ULONGLONG t = 0;  // local receive time
+  float loc[3] = {};
+  int32_t yaw = 0;
+};
+
+struct Copy {  // sampler thread
+  uint16_t id = 0;
+  std::string archetype;
+  uint16_t order = 0;
+  float health_max = 0, health = 0, shield = 0;
+  uint32_t acked = 0;
+  Sample a, b;  // the two newest states (b newest)
+  int samples = 0;
+  bool dead = false;
+  Ref local;  // paired local pawn (ptr 0 = none yet)
+};
+
+struct LocalEnemy {  // sampler thread: a local enemy pawn
+  Ref ref;
+  std::string archetype;
+  uint16_t order = 0;
+  bool paired = false;
+};
+
+// What the game thread drives each frame (published by the sampler at ~20 Hz).
+struct Drive {
+  uint16_t id = 0;
+  Ref local;
+  Sample a, b;
+  int samples = 0;
+  float health = 0, shield = 0;
+  uint32_t acked = 0;
+  bool dead = false;
+};
+
+std::map<uint16_t, Copy> g_copies;          // sampler thread
+std::vector<LocalEnemy> g_locals;           // sampler thread
+std::map<std::string, uint16_t> g_lorder;   // sampler thread: local per-archetype order
+ULONGLONG g_next_local_scan = 0;
+uintptr_t g_client_pc = 0;
+
+std::mutex g_drive_mu;  // guards the four below
+std::vector<Drive> g_drive;
+std::vector<Ref> g_frozen;   // every local enemy (paired or not): freeze + no fire
+bool g_client_on = false;    // client role active (fire block, frame callback)
+uintptr_t g_drive_pc = 0;    // the client's own controller (kill instigator)
+
+// Game thread only.
+struct GtCopy {
+  float expect_h = -1, expect_s = 0;  // last known health/shield (ours or the host's)
+  uint32_t last_sent = 0;             // newest Hit seq for this enemy
+  bool killed = false;
+};
+std::unordered_map<uint16_t, GtCopy> g_gt;
+std::unordered_map<uintptr_t, bool> g_no_fire;  // game thread: pawns whose weapons may not fire
+uint32_t g_hit_seq = 0;
+ULONGLONG g_next_freeze = 0;
+
+void Freeze(uintptr_t pawn, bool on) {
+  if (!r.freeze) return;
+  call::Params pr(*r.freeze);
+  pr.Set("bEnabled", static_cast<uint32_t>(on ? 1 : 0));
+  call::Invoke(pawn, pr);
+}
+
+// Game thread, inside ProcessEvent: a frozen enemy's weapon must not fire (recon 2026-12-12:
+// frozen pistol soldiers kept shooting through XWeapon.StandardFire).
+bool OnStandardFire(uintptr_t self, uintptr_t /*fn*/, void* /*parms*/) {
+  if (g_no_fire.empty() || r.instigator.offset < 0 || !obj::IsValid(self)) return true;
+  uintptr_t inst = 0;
+  if (!core::SafeRead(self + static_cast<uintptr_t>(r.instigator.offset), inst) || !inst) return true;
+  return g_no_fire.find(inst) == g_no_fire.end();
+}
+
+// Game thread, every frame while we are a connected client.
+void ClientFrame() {
+  std::vector<Drive> drive;
+  std::vector<Ref> frozen;
+  uintptr_t pc = 0;
+  {
+    std::lock_guard lock(g_drive_mu);
+    if (!g_client_on) {
+      if (!g_no_fire.empty() || !g_gt.empty()) {  // just left the client role: let them go
+        for (const Ref& f : g_frozen)
+          if (Same(f)) Freeze(f.ptr, false);
+        g_frozen.clear();
+        g_no_fire.clear();
+        g_gt.clear();
+      }
+      return;
+    }
+    drive = g_drive;
+    frozen = g_frozen;
+    pc = g_drive_pc;
+  }
+  core::crash::last = "combat.client_frame";
+  const ULONGLONG now = GetTickCount64();
+  const bool refreeze = now >= g_next_freeze;
+  if (refreeze) {
+    g_next_freeze = now + 500;
+    g_no_fire.clear();
+    for (const Ref& f : frozen) {
+      if (!Same(f)) continue;
+      g_no_fire[f.ptr] = true;
+      if (Field<float>(f.ptr, r.health) > 0.f && Field<uintptr_t>(f.ptr, r.controller)) Freeze(f.ptr, true);
+    }
+  }
+  for (const Drive& d : drive) {
+    if (!Same(d.local)) continue;
+    const uintptr_t p = d.local.ptr;
+    GtCopy& g = g_gt[d.id];
+    float h = Field<float>(p, r.health), sh = Field<float>(p, r.shield);
+    if (!std::isfinite(sh) || sh < 0.f) sh = 0.f;
+    const bool alive = h > 0.f && Field<uintptr_t>(p, r.controller) != 0;
+    if (d.dead) {  // the host says it died: kill our copy through the game
+      if (alive && !g.killed && r.killed_by && obj::IsValid(pc)) {
+        g.killed = true;
+        Freeze(p, false);
+        core::SafeWrite(p + static_cast<uintptr_t>(r.health.offset), 0.f);
+        call::Params params(*r.killed_by);
+        params.Set("EventInstigator", static_cast<uint32_t>(pc));
+        const bool ok = call::Invoke(p, params);
+        LOG_INFO("[combat] host killed enemy #%u: local copy killed (XKilledBy %s)", d.id, ok ? "called" : "REFUSED");
+      }
+      continue;
+    }
+    if (!alive) {
+      // Died here: our lethal hit (the game killed it at once, so the drop was never seen
+      // above). Report the rest of its health once; the host's death message follows.
+      if (!g.killed && g.expect_h > 0.f) {
+        g.killed = true;
+        proto::Hit hit;
+        hit.seq = ++g_hit_seq;
+        hit.id = d.id;
+        hit.health_damage = g.expect_h;
+        hit.shield_damage = std::max(g.expect_s - sh, 0.f);
+        hit.flags = 0;
+        net::SendGame(proto::Encode(hit), true);
+        g.last_sent = hit.seq;
+        LOG_INFO("[combat] client: our hit #%u killed enemy #%u here (%.0f damage sent)", hit.seq, d.id,
+                 hit.health_damage);
+        std::lock_guard lock(g_mu);
+        ++g_status.hits_applied;
+      }
+      continue;
+    }
+    // 1. Our own hits: a drop below what we last knew.
+    if (g.expect_h >= 0.f) {
+      const float dh = g.expect_h - h, ds = g.expect_s - sh;
+      if (dh > 0.5f || ds > 0.5f) {
+        proto::Hit hit;
+        hit.seq = ++g_hit_seq;
+        hit.id = d.id;
+        hit.health_damage = std::max(dh, 0.f);
+        hit.shield_damage = std::max(ds, 0.f);
+        hit.flags = 0;
+        net::SendGame(proto::Encode(hit), true);
+        g.last_sent = hit.seq;
+        Freeze(p, true);  // the hit reaction just unfroze it
+        {
+          std::lock_guard lock(g_mu);
+          ++g_status.hits_applied;  // client: hits sent
+        }
+      }
+    }
+    g.expect_h = h;
+    g.expect_s = sh;
+    // 2. The host's health once it has seen all our hits (until then keep our lowered value).
+    if (d.acked >= g.last_sent && d.health > 0.f &&
+        (std::fabs(d.health - h) > 0.5f || std::fabs(d.shield - sh) > 0.5f)) {
+      core::SafeWrite(p + static_cast<uintptr_t>(r.health.offset), d.health);
+      core::SafeWrite(p + static_cast<uintptr_t>(r.shield.offset), d.shield);
+      g.expect_h = d.health;
+      g.expect_s = d.shield;
+    }
+    // 3. Position: 100 ms in the past, between the two newest states.
+    if (d.samples > 0 && r.set_loc && r.set_rot) {
+      float loc[3];
+      int32_t yaw = d.b.yaw;
+      const double rt = static_cast<double>(now) - 100.0;
+      if (d.samples > 1 && d.b.t > d.a.t) {
+        double f = (rt - static_cast<double>(d.a.t)) / static_cast<double>(d.b.t - d.a.t);
+        f = std::clamp(f, 0.0, 1.25);  // a little extrapolation, then hold
+        for (int i = 0; i < 3; ++i) loc[i] = d.a.loc[i] + static_cast<float>(f) * (d.b.loc[i] - d.a.loc[i]);
+        const int32_t dy = static_cast<int16_t>(static_cast<uint16_t>((d.b.yaw - d.a.yaw) & 0xFFFF));
+        yaw = d.a.yaw + static_cast<int32_t>(f * dy);
+      } else {
+        std::memcpy(loc, d.b.loc, sizeof(loc));
+      }
+      call::Params l(*r.set_loc), q(*r.set_rot);
+      const int32_t rot[3] = {0, yaw, 0};
+      struct V { float x, y, z; } v{loc[0], loc[1], loc[2]};
+      struct R { int32_t p, y, r; } rr{rot[0], rot[1], rot[2]};
+      if (l.SetAt(0, v)) call::Invoke(p, l);
+      if (q.SetAt(0, rr)) call::Invoke(p, q);
+    }
+  }
+}
+
+void ClientReset(const char* why) {
+  if (!g_copies.empty() || !g_locals.empty())
+    SetLast("client: forgetting %zu host enemies, %zu local (%s)", g_copies.size(), g_locals.size(), why);
+  g_copies.clear();
+  g_locals.clear();
+  g_lorder.clear();
+  std::lock_guard lock(g_drive_mu);
+  g_drive.clear();
+  // g_frozen stays until the game thread has unfrozen them (see ClientFrame).
+}
+
+// Sampler thread: local enemy pawns (same test as the host's Scan).
+void ScanLocal(const std::string& map) {
+  static std::unordered_map<uintptr_t, bool> pawn_class;
+  if (pawn_class.size() > 8192) pawn_class.clear();
+  std::erase_if(g_locals, [](const LocalEnemy& l) {
+    return !Same(l.ref) || Field<float>(l.ref.ptr, r.health) <= 0.f || !Field<uintptr_t>(l.ref.ptr, r.controller);
+  });
+  for (uintptr_t o : obj::Snapshot()) {
+    if (!o) continue;
+    const uintptr_t c = obj::ClassOf(o);
+    if (!c) continue;
+    auto it = pawn_class.find(c);
+    if (it == pawn_class.end()) it = pawn_class.emplace(c, ue::reflection::IsA(c, r.xpawn)).first;
+    if (!it->second) continue;
+    if (!IsEnemyController(Field<uintptr_t>(o, r.controller))) continue;
+    if (Field<float>(o, r.health) <= 0.f) continue;
+    if (std::any_of(g_locals.begin(), g_locals.end(), [&](const LocalEnemy& l) { return l.ref.ptr == o; }))
+      continue;
+    if (obj::NameOf(obj::Outermost(o)) != map) continue;
+    LocalEnemy l;
+    l.ref = Capture(o);
+    if (!l.ref.ptr) continue;
+    const uintptr_t arch = Field<uintptr_t>(o, r.archetype);
+    l.archetype = obj::IsValid(arch) ? obj::PathOf(arch) : "?";
+    l.order = g_lorder[l.archetype]++;
+    g_locals.push_back(l);
+    SetLast("client: local enemy %s (%s #%u)", obj::NameOf(o).c_str(), l.archetype.c_str(), l.order);
+  }
+}
+
+// Sampler thread: give every unpaired live host enemy a free local pawn of its archetype.
+void Pair() {
+  for (LocalEnemy& l : g_locals) l.paired = false;
+  for (auto& [id, c] : g_copies) {
+    if (!c.local.ptr) continue;
+    if (c.dead) {  // its pawn is about to be killed by the game thread: never reuse it
+      auto it = std::find_if(g_locals.begin(), g_locals.end(), [&](const LocalEnemy& l) { return l.ref.ptr == c.local.ptr; });
+      if (it != g_locals.end()) it->paired = true;
+      continue;
+    }
+    if (!Same(c.local)) {  // the pawn is gone: pair again
+      c.local = {};
+      continue;
+    }
+    // A copy that died here (our lethal hit) stays paired until the host's death message:
+    // never hand the host enemy to another pawn meanwhile.
+    auto it = std::find_if(g_locals.begin(), g_locals.end(), [&](const LocalEnemy& l) { return l.ref.ptr == c.local.ptr; });
+    if (it != g_locals.end()) it->paired = true;
+  }
+  for (int pass = 0; pass < 2; ++pass) {  // same archetype and spawn order first, then any order
+    for (auto& [id, c] : g_copies) {
+      if (c.dead || c.local.ptr) continue;
+      for (LocalEnemy& l : g_locals) {
+        if (l.paired || l.archetype != c.archetype || (pass == 0 && l.order != c.order)) continue;
+        l.paired = true;
+        c.local = l.ref;
+        SetLast("client: host enemy #%u paired with %s (%s)", id, obj::NameOf(l.ref.ptr).c_str(),
+                pass == 0 ? "same order" : "other order");
+        break;
+      }
+    }
+  }
+}
+
+void HandleHostMessages() {
+  const ULONGLONG now = GetTickCount64();
+  for (const auto& m : net::TakeGame()) {
+    {
+      std::lock_guard lock(g_mu);
+      ++g_status.msgs_received;
+    }
+    const auto type = proto::PeekType(m.data(), m.size());
+    if (!type) continue;
+    switch (*type) {
+      case proto::Type::EnemySpawn: {
+        proto::EnemySpawn e;
+        if (!proto::Decode(m.data(), m.size(), e)) break;
+        Copy& c = g_copies[e.id];
+        const bool fresh = c.id == 0;
+        c.id = e.id;
+        c.archetype = e.archetype;
+        c.order = e.order;
+        c.health_max = e.health_max;
+        c.dead = false;
+        if (c.samples == 0) {
+          c.b.t = now;
+          std::memcpy(c.b.loc, e.loc, sizeof(c.b.loc));
+          c.b.yaw = e.yaw;
+          c.a = c.b;
+          c.samples = 1;
+        }
+        if (fresh) SetLast("client: host enemy #%u %s #%u", e.id, e.archetype.c_str(), e.order);
+        break;
+      }
+      case proto::Type::EnemyStates: {
+        proto::EnemyStates b;
+        if (!proto::Decode(m.data(), m.size(), b)) break;
+        for (const auto& e : b.enemies) {
+          auto it = g_copies.find(e.id);
+          if (it == g_copies.end() || it->second.dead) continue;
+          Copy& c = it->second;
+          c.a = c.b;
+          c.b.t = now;
+          std::memcpy(c.b.loc, e.loc, sizeof(c.b.loc));
+          c.b.yaw = e.yaw;
+          c.samples = std::min(c.samples + 1, 2);
+          c.health = e.health;
+          c.shield = e.shield;
+          c.acked = e.last_hit_seq;
+        }
+        break;
+      }
+      case proto::Type::EnemyDeath: {
+        proto::EnemyDeath d;
+        if (!proto::Decode(m.data(), m.size(), d)) break;
+        auto it = g_copies.find(d.id);
+        if (it == g_copies.end() || it->second.dead) break;
+        it->second.dead = true;
+        {
+          std::lock_guard lock(g_mu);
+          ++g_status.deaths_sent;  // client: deaths received
+          if (d.killer == 1) ++g_status.kills_by_client;
+        }
+        SetLast("client: host enemy #%u died (killer %s)", d.id,
+                d.killer == 1 ? "us" : d.killer == 0 ? "host" : "other");
+        break;
+      }
+      default:
+        break;
+    }
+  }
+}
+
+void ClientTick(const PlayerSnapshot& s) {
+  if (s.map != g_map) {
+    ClientReset("map change");
+    g_map = s.map;
+  }
+  HandleHostMessages();
+  const ULONGLONG now = GetTickCount64();
+  if (now >= g_next_local_scan) {
+    g_next_local_scan = now + 1000;
+    ScanLocal(s.map);
+  }
+  Pair();
+  std::vector<Drive> drive;
+  int alive = 0, paired = 0;
+  for (const auto& [id, c] : g_copies) {
+    if (!c.dead) ++alive;
+    if (!c.local.ptr) continue;
+    if (!c.dead) ++paired;
+    Drive d;
+    d.id = id;
+    d.local = c.local;
+    d.a = c.a;
+    d.b = c.b;
+    d.samples = c.samples;
+    d.health = c.health;
+    d.shield = c.shield;
+    d.acked = c.acked;
+    d.dead = c.dead;
+    drive.push_back(d);
+  }
+  // Dead host enemies stay one more second (so the game thread sees `dead`), then go.
+  static std::map<uint16_t, ULONGLONG> dead_since;
+  for (auto it = g_copies.begin(); it != g_copies.end();) {
+    if (!it->second.dead) {
+      ++it;
+      continue;
+    }
+    auto [d, inserted] = dead_since.emplace(it->first, now);
+    if (now - d->second > 3000) {
+      dead_since.erase(d);
+      it = g_copies.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  std::vector<Ref> frozen;
+  for (const LocalEnemy& l : g_locals) frozen.push_back(l.ref);
+  {
+    std::lock_guard lock(g_drive_mu);
+    g_drive = std::move(drive);
+    g_frozen = std::move(frozen);
+    g_client_on = true;
+    g_drive_pc = s.pc;
+  }
+  std::lock_guard lock(g_mu);
+  g_status.tracked = static_cast<int>(g_locals.size());
+  g_status.alive = alive;
+  g_status.spawns_sent = static_cast<uint32_t>(paired);  // client: paired copies
+}
+
+void ClientOff() {
+  std::lock_guard lock(g_drive_mu);
+  g_client_on = false;
+  g_drive.clear();
+}
 }  // namespace
 
 void Tick(const PlayerSnapshot& s) {
@@ -417,9 +846,23 @@ void Tick(const PlayerSnapshot& s) {
     std::lock_guard lock(g_mu);
     if (g_status.role != role) g_status.role = role;
   }
+  if (connected && !ns.hosting && s.has_pawn && Resolve()) {  // client
+    if (!g_enemies.empty()) Reset("now a client");
+    static bool hooked = false;
+    if (!hooked) {
+      hooked = true;
+      if (r.fire_name >= 0) gt::AddEventHook(r.fire_name, &OnStandardFire);
+      gt::AddFrameCallback(&ClientFrame);
+      LOG_INFO("[combat] client: frame callback + StandardFire block installed");
+    }
+    ClientTick(s);
+    return;
+  }
+  ClientOff();
+  if (!g_copies.empty() || !g_locals.empty()) ClientReset(connected ? "no pawn" : "not connected");
   if (!connected || !ns.hosting || !s.has_pawn) {
     if (!g_enemies.empty()) Reset(connected ? "no pawn" : "not connected");
-    if (connected && !ns.hosting) net::TakeGame();  // client side comes in step 5
+    if (connected) net::TakeGame();
     return;
   }
   if (!Resolve()) return;
