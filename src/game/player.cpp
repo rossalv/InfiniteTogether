@@ -204,14 +204,19 @@ void Sample(PlayerSnapshot& s) {
     const uintptr_t base = ue::RPtr(pawn + c.base.offset);
     if (obj::IsValid(base)) s.base = obj::NameOf(base);
   }
+  bool have_x = false, have_xmax = false;  // Infinite's XHealth wins over Pawn.Health
   for (const auto& p : c.stats) {
     s.stats.emplace_back(p.name, ReadValue(pawn, p));
     // Infinite: XHealth / XHealthMax (verified, PLAN.md section 1); stock: Health / HealthMax.
     const std::string n = Lower(p.name);
+    // Pawn.Health is a constant in Infinite (800, PLAN.md Phase 5 step 1); only XHealth moves.
+    if ((n == "health" && have_x) || (n == "healthmax" && have_xmax)) continue;
     float* dst = (n == "xhealth" || n == "health")         ? &s.health
                  : (n == "xhealthmax" || n == "healthmax") ? &s.health_max
                                                            : nullptr;
     if (!dst) continue;
+    if (n == "xhealth") have_x = true;
+    if (n == "xhealthmax") have_xmax = true;
     if (p.type == "FloatProperty") core::SafeRead(pawn + p.offset, *dst);
     else if (p.type == "IntProperty") *dst = static_cast<float>(ue::RI32(pawn + p.offset));
     if (dst == &s.health) s.has_health = true;

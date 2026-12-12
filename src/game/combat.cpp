@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdarg>
@@ -20,6 +21,7 @@
 #include "game/assign.h"
 #include "game/call.h"
 #include "game/game_thread.h"
+#include "game/interp.h"
 #include "net/net.h"
 #include "ue/layout.h"
 #include "ue/mem.h"
@@ -175,22 +177,22 @@ struct Enemy {
   // Phase 6 target choice inputs (game/assign.h).
   float prev_health = -1;
   ULONGLONG hit_by_host = 0, hit_by_client = 0;
-  // Ownership flip (protocol 5): the client's reports of this enemy while it owns it.
-  struct Owned {
-    ULONGLONG t = 0;  // local receive time
-    float loc[3] = {};
-    int32_t yaw = 0;
-    float vel[3] = {};
-  } oa, ob;
-  int owned_samples = 0;
+  // Ownership flip (protocol 5): the client's reports of this enemy while it owns it, on the
+  // client's clock (the same snapshot interpolation as the player puppet).
+  Interp owned;
+  float owned_vel[3] = {};
+  ULONGLONG owned_at = 0;  // GetTickCount64 of the newest report (0 = none for this owner)
+  // Not dead yet: its pawn vanished (not killed) at this time. Held ~1 s to tell a wave restart
+  // (all of them vanish) from a normal removal (send its death).
+  ULONGLONG vanished_at = 0;
 };
 
 // Host role, ownership flip: an enemy the client owns, as the game thread drives our pawn.
 struct HostDrive {
   uint16_t id = 0;
   Ref ref;
-  Enemy::Owned a, b;  // the client's two newest reports (b newest)
-  int samples = 0;
+  Interp track;  // the client's reports
+  float vel[3] = {};
 };
 
 // What the game thread learns from applying hits, by net id.
@@ -238,6 +240,13 @@ void Freeze(uintptr_t pawn, bool on);  // client section
 // Client: the copy of an enemy we own fights by itself. Only if it ends up this far from where
 // the host last had it (a desync, not normal movement: the host follows our copy) is it moved.
 constexpr float kDesyncSnap = 2000.f;
+constexpr ULONGLONG kVanishHoldMs = 1000;  // host: a vanished pawn waits this long (restart?)
+constexpr ULONGLONG kNoReportMs = 3000;    // host: hand-over without client reports, then back
+constexpr ULONGLONG kNewWaveMs = 5000;     // host: cleared this long before enemies = new wave
+constexpr ULONGLONG kNoPawnResetMs = 15000;  // host: forget enemies after this long without a pawn
+ULONGLONG g_last_kill = 0;
+ULONGLONG g_cleared_at = 0;
+ULONGLONG g_no_pawn_since = 0;
 float Dist2(const float a[3], const float b[3]) {
   float d = 0;
   for (int i = 0; i < 3; ++i) d += (a[i] - b[i]) * (a[i] - b[i]);
@@ -272,14 +281,13 @@ void SetNotice(const char* fmt, ...) {
 // A frozen copy slides to its positions in its idle pose. With this on, the mod also writes the
 // other PC's Actor.Velocity into the frozen copy every frame, in the hope that the game's
 // speed-driven animation blend then plays walk/run. Off by default until seen working.
-bool g_copy_velocity = false;
-bool g_copy_velocity_loaded = false;
+std::atomic<bool> g_copy_velocity{false};
+std::once_flag g_copy_velocity_once;
 bool CopyVelocityOn() {
-  if (!g_copy_velocity_loaded) {
-    g_copy_velocity_loaded = true;
+  std::call_once(g_copy_velocity_once, [] {
     g_copy_velocity = GetPrivateProfileIntW(L"Combat", L"CopyVelocity", 0,
                                             (core::paths::SelfDir() + L"\\InfiniteTogether.ini").c_str()) != 0;
-  }
+  });
   return g_copy_velocity;
 }
 void WriteVelocity(uintptr_t pawn, const float v[3]) {
@@ -364,6 +372,7 @@ void Scan(const std::string& map) {
     e.archetype = obj::IsValid(arch) ? obj::PathOf(arch) : "?";
     e.order = g_order[e.archetype]++;
     e.health_max = Field<float>(o, r.health_max);
+    e.target_since = GetTickCount64();  // no hand-over before the client can have a copy
     e.id = g_next_id++;
     if (!g_next_id) g_next_id = 1;  // 0 means "none"
     g_enemies.push_back(e);
@@ -388,9 +397,7 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
   std::vector<Enemy*> live;
   std::vector<proto::EnemyEntry> entries;
   std::vector<HostDrive> drive;
-  int vanished = 0;
-  const int before = static_cast<int>(std::count_if(g_enemies.begin(), g_enemies.end(),
-                                                    [](const Enemy& e) { return e.alive; }));
+  int vanished = 0;  // pawns gone (not killed) less than kVanishHoldMs ago
   proto::EnemyStates batch;
   batch.time_ms = net::NowMs();
   auto flush = [&] {
@@ -404,9 +411,13 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
     const bool same = Same(e.ref);
     const float health = same ? Field<float>(e.ref.ptr, r.health) : 0.f;
     const uintptr_t ctrl = same ? Field<uintptr_t>(e.ref.ptr, r.controller) : 0;
+    if (!same && !e.vanished_at) e.vanished_at = now;
+    if (!same && now - e.vanished_at < kVanishHoldMs) {
+      ++vanished;  // undecided: restart or removal (see below)
+      continue;
+    }
     if (!same || health <= 0.f || !ctrl) {
       e.alive = false;
-      if (!same) ++vanished;
       proto::EnemyDeath d;
       d.id = e.id;
       uintptr_t killer = 0;
@@ -419,6 +430,7 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
         if (client) ++g_status.kills_by_client;
       }
       d.killer = client ? 1 : (killer && killer == host_pc) ? 0 : 2;
+      if (same) g_last_kill = now;
       net::SendGame(proto::Encode(d), true);
       SetLast("enemy #%u died (%s, killer %s)", e.id, same ? "health 0" : "pawn gone",
               d.killer == 1 ? "client" : d.killer == 0 ? "host" : "other");
@@ -473,24 +485,34 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
     for (size_t i = 0; i < live.size(); ++i) {
       Enemy& e = *live[i];
       if (in[i].to_client != e.targets_client) {
-        e.owned_samples = 0;  // a new owner: forget the old owner's reports
+        e.owned.Clear();  // a new owner: forget the old owner's reports
+        e.owned_at = 0;
         SetLast("enemy #%u now targets the %s", e.id, in[i].to_client ? "client" : "host");
       }
       e.targets_client = in[i].to_client;
       e.target_since = in[i].since_ms;
       if (e.targets_client) {
         entries[i].flags |= proto::kEnemyTargetsClient;
-        block.push_back(e.ref.ptr);
         // Ownership flip: while the client's reports are fresh, its copy is the real one and
-        // ours follows it (frozen, moved every frame by HostFrame).
-        if (e.owned_samples > 0 && now - e.ob.t < 1000) {
+        // ours follows it (frozen, weapon blocked, moved every frame by HostFrame). Without
+        // fresh reports (no copy there yet, or it went missing) ours keeps fighting the host;
+        // if none come for kNoReportMs after the hand-over, the enemy comes back to the host.
+        const bool fresh = e.owned_at && now - e.owned_at < 1000;
+        if (fresh) {
+          block.push_back(e.ref.ptr);
           HostDrive hd;
           hd.ref = e.ref;
           hd.id = e.id;
-          hd.a = e.oa;
-          hd.b = e.ob;
-          hd.samples = e.owned_samples;
+          hd.track = e.owned;
+          std::memcpy(hd.vel, e.owned_vel, sizeof(hd.vel));
           drive.push_back(hd);
+        } else if (now - std::max(e.target_since, e.owned_at) > kNoReportMs) {
+          e.targets_client = false;
+          e.target_since = now;
+          e.owned.Clear();
+          e.owned_at = 0;
+          entries[i].flags &= static_cast<uint8_t>(~proto::kEnemyTargetsClient);
+          SetLast("enemy #%u back to the host (no reports from the client's copy)", e.id);
         }
       }
     }
@@ -509,16 +531,26 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
   // when enemies appear and is cleared when the last one dies. Restart: every tracked enemy
   // vanished at once without dying (the level was reset), see PLAN.md Phase 6.
   {
-    const uint8_t phase = alive > 0 ? 1 : (g_wave > 0 ? 2 : 0);
-    if (phase == 1 && g_wave_phase != 1) ++g_wave;
-    if (vanished > 0 && vanished == before && alive == 0) {
+    const int killed_now = now - g_last_kill < kVanishHoldMs + 500 ? 1 : 0;
+    uint8_t phase = (alive > 0 || vanished > 0) ? 1 : (g_wave > 0 ? 2 : 0);
+    // A new wave only after the last one stayed cleared a while: waves spawn in groups, and a
+    // group can die before the 1 Hz scan finds the next one.
+    if (phase == 2 && g_wave_phase == 1) g_cleared_at = now;
+    if (phase == 1 && g_wave_phase != 1 && (g_wave == 0 || now - g_cleared_at >= kNewWaveMs)) ++g_wave;
+    // A restart: at least 2 enemies, every one of them vanished (none was killed) within the
+    // hold window. Their deaths are never sent; the client drops its copies on WaveRestart.
+    if (vanished >= 2 && alive == 0 && killed_now == 0) {
       proto::PlayerEvent ev;
       ev.kind = proto::PlayerEventKind::WaveRestart;
       ev.wave = g_wave;
       ev.map = s.map;
       net::SendGame(proto::Encode(ev), true);
       SetNotice("wave restarted here (%d enemies reset): the client should restart too", vanished);
+      std::erase_if(g_enemies, [](const Enemy& e) { return e.vanished_at != 0; });
       if (g_wave > 0) --g_wave;  // the same wave comes again
+      g_wave_phase = 0;
+      phase = 0;  // until the restarted wave's enemies appear
+      vanished = 0;
     }
     if (phase != g_wave_phase || alive != g_wave_left || ns.session != g_wave_session) {
       g_wave_phase = phase;
@@ -593,6 +625,7 @@ void HandleClientMessages(uintptr_t pc) {
   const ULONGLONG now = GetTickCount64();
   tokens = std::min(30.0, tokens + static_cast<double>(now - last) * 0.03);
   last = now;
+  const uint32_t recv_ms = net::NowMs();
   for (const auto& m : net::TakeGame()) {
     {
       std::lock_guard lock(g_mu);
@@ -606,15 +639,14 @@ void HandleClientMessages(uintptr_t pc) {
         auto e = std::find_if(g_enemies.begin(), g_enemies.end(),
                               [&](const Enemy& x) { return x.id == o.id && x.alive; });
         if (e == g_enemies.end() || !e->targets_client) continue;  // not (or no longer) theirs
-        if (e->owned_samples == 0)
+        if (!e->owned_at)
           SetLast("enemy #%u: the client's copy leads now (ours follows it)", e->id);
-        e->oa = e->ob;
-        e->ob.t = now;
-        std::memcpy(e->ob.loc, o.loc, sizeof(o.loc));
-        e->ob.yaw = o.yaw;
-        std::memcpy(e->ob.vel, o.vel, sizeof(o.vel));
-        if (e->owned_samples == 0) e->oa = e->ob;
-        e->owned_samples = std::min(e->owned_samples + 1, 2);
+        Pose pose;
+        std::memcpy(pose.loc, o.loc, sizeof(o.loc));
+        pose.yaw = o.yaw;
+        e->owned.Push(os.time_ms, recv_ms, pose);
+        std::memcpy(e->owned_vel, o.vel, sizeof(o.vel));
+        e->owned_at = now;
       }
       continue;
     }
@@ -665,6 +697,7 @@ struct Sample {
 struct Copy {  // sampler thread
   uint16_t id = 0;
   float vel[3] = {};  // the host's Actor.Velocity for it (copy animation)
+  Interp track;       // host positions on the host's clock (EnemyStates.time_ms)
   std::string archetype;
   uint16_t order = 0;
   float health_max = 0, health = 0, shield = 0;
@@ -696,6 +729,7 @@ struct Drive {
   bool dead = false;
   bool targets_client = false;
   float vel[3] = {};
+  Interp track;
 };
 
 std::map<uint16_t, Copy> g_copies;          // sampler thread
@@ -780,6 +814,10 @@ void ClientFrame() {
     // copy #1 fired at once). They fight with our game's own AI (aimed at us, animated) while
     // step 3 below keeps them where the host's enemy is. Every other local enemy stays frozen
     // and silent.
+    // Forget fighting marks of pawns that are gone (an address can be reused, PLAN.md Q8).
+    std::erase_if(g_fighting, [&](const auto& kv) {
+      return std::none_of(frozen.begin(), frozen.end(), [&](const Ref& f) { return f.ptr == kv.first && Same(f); });
+    });
     std::unordered_map<uintptr_t, bool> may_fire;
     for (const Drive& d : drive)
       if (d.targets_client && !d.dead) may_fire[d.local.ptr] = true;
@@ -870,17 +908,15 @@ void ClientFrame() {
       g.expect_h = d.health;
       g.expect_s = d.shield;
     }
-    // 3. Position: 100 ms in the past, between the two newest states.
+    // 3. Position: the host's track 100 ms in the past on the host's clock (game/interp.h, the
+    // same smoothing as the player puppet); before the first state, the spawn position.
     if (d.samples > 0 && r.set_loc && r.set_rot) {
       float loc[3];
       int32_t yaw = d.b.yaw;
-      const double rt = static_cast<double>(now) - 100.0;
-      if (d.samples > 1 && d.b.t > d.a.t) {
-        double f = (rt - static_cast<double>(d.a.t)) / static_cast<double>(d.b.t - d.a.t);
-        f = std::clamp(f, 0.0, 1.25);  // a little extrapolation, then hold
-        for (int i = 0; i < 3; ++i) loc[i] = d.a.loc[i] + static_cast<float>(f) * (d.b.loc[i] - d.a.loc[i]);
-        const int32_t dy = static_cast<int16_t>(static_cast<uint16_t>((d.b.yaw - d.a.yaw) & 0xFFFF));
-        yaw = d.a.yaw + static_cast<int32_t>(f * dy);
+      Pose pose;
+      if (d.track.Sample(net::NowMs(), pose)) {
+        std::memcpy(loc, pose.loc, sizeof(loc));
+        yaw = pose.yaw;
       } else {
         std::memcpy(loc, d.b.loc, sizeof(loc));
       }
@@ -913,9 +949,9 @@ void ClientReset(const char* why) {
   g_copies.clear();
   g_locals.clear();
   g_lorder.clear();
+  g_next_local_scan = 0;  // find (and freeze) the local enemies again at once
   std::lock_guard lock(g_drive_mu);
   g_drive.clear();
-  // g_frozen stays until the game thread has unfrozen them (see ClientFrame).
 }
 
 // Sampler thread: local enemy pawns (same test as the host's Scan).
@@ -1023,6 +1059,7 @@ void HandleHostMessages() {
       case proto::Type::EnemyStates: {
         proto::EnemyStates b;
         if (!proto::Decode(m.data(), m.size(), b)) break;
+        const uint32_t recv_ms = net::NowMs();
         for (const auto& e : b.enemies) {
           auto it = g_copies.find(e.id);
           if (it == g_copies.end() || it->second.dead) continue;
@@ -1036,6 +1073,10 @@ void HandleHostMessages() {
           c.shield = e.shield;
           c.acked = e.last_hit_seq;
           std::memcpy(c.vel, e.vel, sizeof(c.vel));
+          Pose pose;
+          std::memcpy(pose.loc, e.loc, sizeof(pose.loc));
+          pose.yaw = e.yaw;
+          c.track.Push(b.time_ms, recv_ms, pose);
           const bool tc = (e.flags & proto::kEnemyTargetsClient) != 0;
           if (tc != c.targets_client) {
             c.targets_client = tc;
@@ -1148,6 +1189,7 @@ void ClientTick(const PlayerSnapshot& s) {
     d.dead = c.dead;
     d.targets_client = c.targets_client;
     std::memcpy(d.vel, c.vel, sizeof(d.vel));
+    d.track = c.track;
     drive.push_back(d);
   }
   // Dead host enemies stay a few seconds (so the game thread sees `dead` and kills the copy);
@@ -1207,25 +1249,14 @@ void HostFrame() {
       } else if (refreeze) {
         Freeze(p, true);
       }
-      if (!r.set_loc || !r.set_rot) continue;
-      float loc[3];
-      int32_t yaw = d.b.yaw;
-      const double rt = static_cast<double>(now) - 100.0;
-      if (d.samples > 1 && d.b.t > d.a.t) {
-        double f = (rt - static_cast<double>(d.a.t)) / static_cast<double>(d.b.t - d.a.t);
-        f = std::clamp(f, 0.0, 1.25);
-        for (int i = 0; i < 3; ++i) loc[i] = d.a.loc[i] + static_cast<float>(f) * (d.b.loc[i] - d.a.loc[i]);
-        const int32_t dy = static_cast<int16_t>(static_cast<uint16_t>((d.b.yaw - d.a.yaw) & 0xFFFF));
-        yaw = d.a.yaw + static_cast<int32_t>(f * dy);
-      } else {
-        std::memcpy(loc, d.b.loc, sizeof(loc));
-      }
+      Pose pose;
+      if (!r.set_loc || !r.set_rot || !d.track.Sample(net::NowMs(), pose)) continue;
       call::Params l(*r.set_loc), q(*r.set_rot);
-      struct V { float x, y, z; } v{loc[0], loc[1], loc[2]};
-      struct R { int32_t p, y, r; } rr{0, yaw, 0};
+      struct V { float x, y, z; } v{pose.loc[0], pose.loc[1], pose.loc[2]};
+      struct R { int32_t p, y, r; } rr{0, pose.yaw, 0};
       if (l.SetAt(0, v)) call::Invoke(p, l);
       if (q.SetAt(0, rr)) call::Invoke(p, q);
-      WriteVelocity(p, d.b.vel);
+      WriteVelocity(p, d.vel);
     }
   }
   for (auto it = g_host_frozen.begin(); it != g_host_frozen.end();) {
@@ -1263,7 +1294,11 @@ void TrackLife(const PlayerSnapshot& s) {
   g_life = life;
   proto::PlayerEvent ev;
   ev.kind = alive ? proto::PlayerEventKind::Respawned : proto::PlayerEventKind::Died;
-  ev.wave = g_wave;
+  {
+    const bool host = net::GetStatus().hosting;
+    std::lock_guard lock(g_mu);
+    ev.wave = host ? g_wave : g_status.wave;
+  }
   ev.map = s.map;
   net::SendGame(proto::Encode(ev), true);
   if (!alive) g_dead_since = now;
@@ -1314,12 +1349,18 @@ void Tick(const PlayerSnapshot& s) {
   if (!connected) g_life = -1;
   else TrackLife(s);
   if (!connected || !ns.hosting || !s.has_pawn) {
-    if (!g_enemies.empty()) Reset(connected ? "no pawn" : "not connected");
+    // A short gap without a pawn (death, respawn, loading) keeps the enemies: forgetting them
+    // would re-announce the same pawns under new ids and leave the client's copies stranded.
+    const ULONGLONG t = GetTickCount64();
+    if (connected && ns.hosting && !g_no_pawn_since) g_no_pawn_since = t;
+    if (!g_enemies.empty() && (!connected || !ns.hosting || t - g_no_pawn_since > kNoPawnResetMs))
+      Reset(connected ? "no pawn for a while" : "not connected");
     HostOff();
     SetHostBlock({});
     if (connected) net::TakeGame();
     return;
   }
+  g_no_pawn_since = 0;
   if (!Resolve()) return;
   EnsureFireHook();
   {

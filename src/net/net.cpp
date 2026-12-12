@@ -249,7 +249,9 @@ void OnReceive(ENetPeer* peer, const uint8_t* data, size_t size) {
     case proto::Type::EnemyDeath:
     case proto::Type::WaveState:
     case proto::Type::Fire:
-    case proto::Type::Hit: {
+    case proto::Type::Hit:
+    case proto::Type::OwnedStates:
+    case proto::Type::PlayerEvent: {
       if (!t_peer_ok) return;
       std::lock_guard lock(g_mutex);
       if (g_in.size() >= kMaxQueued) {
