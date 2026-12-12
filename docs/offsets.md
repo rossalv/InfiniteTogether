@@ -70,7 +70,7 @@ The offsets are documentation only. "In game" says whether the running game has 
 | Field | Offset | Type | Used by | In game |
 |---|---|---|---|---|
 | Actor.Physics / XFloatingSectionIndex / Velocity / Acceleration | +0x84 / +0xBC / +0xE8 / +0xF4 | byte / int / FVector / FVector | suspend, section, steering | Physics, Velocity, Acceleration writes seen (0.8.1); the section value not yet |
-| Pawn.bIsCrouched / CrouchHeight / AccelRate / CylinderComponent | +0x22C / +0x23C / +0x268 / +0x2E8 | bool / float / float / ComponentProperty | crouch lift, steering | resolved and used (0.9.0); the lift measured 60 units |
+| Pawn.bIsCrouched / CrouchHeight / AccelRate / CylinderComponent | +0x22C / +0x23C / +0x268 / +0x2E8 | bool / float / float / ComponentProperty | crouch lift, steering | resolved and used (0.9.0); the lift (CollisionHeight minus CrouchHeight) came out at about 53 units for the copy measured, a melee soldier |
 | XPawn.LastTakeHitInfo / LastDamager | +0x2720 (72 B) / +0x27BC | struct / object | damage log (combat.cpp TrackDamage) | yes (0.9.0): LastDamager named the melee enemy for every hit |
 | XPawn.ActionModel | +0x5400 | object (XActionModel) | steering | yes (0.8.1) |
 | XActionModel.MovementModel / AimTracker / LookTracker / FaceTracker | +0xE30 / +0xE44 / +0xE4C / +0xE54 | objects | steering, trackers | MovementModel yes (0.8.1); trackers resolved and written without faults (0.9.0) |
