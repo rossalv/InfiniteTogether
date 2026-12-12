@@ -221,7 +221,7 @@ BioShockInfinite.exe (host)                 BioShockInfinite.exe (client)
 | 1 | dinput8 proxy, MinHook, D3D11 Present hook, ImGui overlay (F8), hash check, log console | ✔ Done 2026-12-11 |
 | 2 | GNames/GObjects pattern scans, object dump to text, local pawn: position, rotation, health, map | ✔ Done 2026-12-11 (damage → health change still to confirm) |
 | 3 | Two game instances exchange player transforms via ENet (no visual puppet yet) | Each overlay shows the other player's live position |
-| 4 | Spawn a visible puppet pawn for P2 on the host, and the host Booker on the client | Puppets move smoothly in CitC hub — ✔ on one PC vs fakepeer 2026-12-11 (walk/run/sprint animation added 2026-12-11 yet); two-PC check pending |
+| 4 | Spawn a visible puppet pawn for P2 on the host, and the host Booker on the client | Puppets move smoothly in CitC hub — ✔ on one PC vs fakepeer 2026-12-11 (walk/run/sprint animation added the same day); two-PC check pending |
 | 5 | CitC combat: client inputs → host fires/damages; enemy state replicated to client; client AI suppressed | Both can fight one wave together |
 | 6 | Full CitC: waves, deaths/respawn, money, Elizabeth, skylines, arena transitions | A full arena completes in co-op |
 | 7+ | Main campaign: scripted-sequence teleports, level streaming, saves, Steam join | Long-term |
