@@ -22,6 +22,7 @@
 #include "game/call.h"
 #include "game/game_thread.h"
 #include "game/interp.h"
+#include "game/kismet.h"
 #include "net/net.h"
 #include "ue/layout.h"
 #include "ue/mem.h"
@@ -315,15 +316,18 @@ void SetNotice(const char* fmt, ...) {
 //   own AI (its weapon blocked) this long first, so it draws its weapon (a pawn held from its
 //   spawn stays empty-handed, per the notes cited at SuspendFields). Melee is not blocked in
 //   that time (to check in game).
-// AutoRestart (default 1): when the other player presses "Restart the arena on both PCs", run
-//   RestartCommand here too.
-// FollowRestarts (default 0, unverified): also run it when the other PC's arena was reset by the
-//   game itself (death menu "restart", pause menu), detected from its enemies all vanishing.
-// RestartCommand (default LoadCheckpoint): the console command that restarts the arena here.
+// A restart here fires the arena's own "Restart room from wave 1" step (game/kismet.h).
+// AutoRestart (default 1): when the other player presses "Restart the arena on both PCs",
+//   restart here too.
+// FollowRestarts (default 0, unverified): also restart when the other PC's arena was reset by
+//   the game itself (its death menu's "Restart room from wave 1"), detected from its enemies
+//   all vanishing.
+// RestartCommand (default empty): a console command to run instead when that step is not found
+//   (the console has no working restart on this build: LoadCheckpoint does nothing).
 struct Options {
   std::atomic<int> copy_mode{0};
   std::atomic<bool> auto_restart{true}, follow_restarts{false};
-  std::string restart_cmd = "LoadCheckpoint";
+  std::string restart_cmd;
   ULONGLONG suspend_delay_ms = 2500;
 };
 Options g_opt;
@@ -340,12 +344,12 @@ const Options& Opt() {
     g_opt.auto_restart = GetPrivateProfileIntW(L"Combat", L"AutoRestart", 1, ini.c_str()) != 0;
     g_opt.follow_restarts = GetPrivateProfileIntW(L"Combat", L"FollowRestarts", 0, ini.c_str()) != 0;
     wchar_t cmd[96] = {};
-    GetPrivateProfileStringW(L"Combat", L"RestartCommand", L"LoadCheckpoint", cmd, 96, ini.c_str());
+    GetPrivateProfileStringW(L"Combat", L"RestartCommand", L"", cmd, 96, ini.c_str());
     std::string c;
     for (const wchar_t* p = cmd; *p; ++p)
       if (*p >= 0x20 && *p < 0x7F) c.push_back(static_cast<char>(*p));  // ASCII only
     if (!c.empty()) g_opt.restart_cmd = c;
-    LOG_INFO("[combat] options: CopyMode=%d SuspendDelayMs=%llu AutoRestart=%d FollowRestarts=%d RestartCommand=%s",
+    LOG_INFO("[combat] options: CopyMode=%d SuspendDelayMs=%llu AutoRestart=%d FollowRestarts=%d RestartCommand='%s'",
              g_opt.copy_mode.load(), g_opt.suspend_delay_ms, g_opt.auto_restart.load() ? 1 : 0,
              g_opt.follow_restarts.load() ? 1 : 0, g_opt.restart_cmd.c_str());
   });
@@ -842,8 +846,8 @@ void HandlePlayerEvent(const proto::PlayerEvent& ev, bool we_host, const std::st
         g_pending_restart_why = std::string("the ") + other + "'s arena was reset";
         SetNotice("the %s's arena was reset: restarting here too", other);
       } else {
-        SetNotice("the %s restarted the arena: press \"Restart the arena on both PCs\" (F8) or "
-                  "Esc > Restart Checkpoint here too", other);
+        SetNotice("the %s restarted the arena: press \"Restart the arena on both PCs\" (F8) to "
+                  "restart here too", other);
       }
       break;
     case proto::PlayerEventKind::RestartRequest:
@@ -866,8 +870,8 @@ void HandlePlayerEvent(const proto::PlayerEvent& ev, bool we_host, const std::st
         g_pending_restart_why = std::string("the ") + other + " asked";
         SetNotice("the %s restarted the arena for both: restarting here too", other);
       } else {
-        SetNotice("the %s restarted the arena for both (auto-restart is off here: Esc > Restart "
-                  "Checkpoint)", other);
+        SetNotice("the %s restarted the arena for both (auto-restart is off here: press \"Restart "
+                  "the arena on both PCs\" in F8 to follow)", other);
         if (we_host) Announce("a restart request we did not run");
       }
       break;
@@ -1930,7 +1934,8 @@ void ClientOff() {
 }
 
 // Both roles, sampler thread: a restart asked for here (overlay button) or by the other PC
-// (g_restart_pending, see HandlePlayerEvent) runs RestartCommand on the game thread.
+// (g_restart_pending, see HandlePlayerEvent) fires the arena's "Restart room from wave 1" step
+// on the game thread (game/kismet.h), or RestartCommand if that step is not found.
 void RunRestarts(const PlayerSnapshot& s, bool connected) {
   static ULONGLONG pending_since = 0;
   const ULONGLONG now = GetTickCount64();
@@ -1963,10 +1968,25 @@ void RunRestarts(const PlayerSnapshot& s, bool connected) {
   g_restart_pending = false;
   const uintptr_t pc = s.pc;
   const std::string cmd = Opt().restart_cmd;
-  LOG_INFO("[combat] restarting the arena here (%s): console '%s'", g_pending_restart_why.c_str(), cmd.c_str());
+  kismet::Step step;
+  const bool found = kismet::FindRestartRoom(step);  // scans every object: once per restart
+  if (!found && cmd.empty()) {
+    LOG_WARN("[combat] restart (%s): this map has no \"Restart room\" step", g_pending_restart_why.c_str());
+    SetNotice("could not restart here: no arena \"Restart room\" step in this map");
+    return;
+  }
+  if (found)
+    LOG_INFO("[combat] restarting the arena here (%s): the arena's \"Restart room\" step",
+             g_pending_restart_why.c_str());
+  else
+    LOG_INFO("[combat] restarting the arena here (%s): no \"Restart room\" step, console '%s'",
+             g_pending_restart_why.c_str(), cmd.c_str());
   g_expect_reset_until = now + kExpectResetMs;  // the reset our detection sees next is this one
   g_restart_quiet_until = std::max(g_restart_quiet_until, now + kRestartQuietMs);
-  gt::Post([=] { call::ConsoleCommand(pc, cmd); });
+  gt::Post([=] {
+    if (found && kismet::Fire(step)) return;
+    if (!cmd.empty()) call::ConsoleCommand(pc, cmd);
+  });
 }
 }  // namespace
 

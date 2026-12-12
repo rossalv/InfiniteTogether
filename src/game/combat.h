@@ -47,9 +47,10 @@ Status GetStatus();
 int CopyMode();
 void SetCopyMode(int mode);
 
-// Restarts in sync (Phase 6, unverified in-game). RequestRestartBoth: our player pressed
-// "Restart the arena on both PCs": the other PC is asked to restart too (RestartRequest) and
-// [Combat] RestartCommand (default "LoadCheckpoint") runs here. AutoRestart (default on): obey
+// Restarts in sync (Phase 6). RequestRestartBoth: our player pressed "Restart the arena on both
+// PCs": the other PC is asked to restart too (RestartRequest) and the arena's own "Restart room
+// from wave 1" step fires here (game/kismet.h; verified on one PC, 2026-12-12; [Combat]
+// RestartCommand, default empty, is a console fallback). AutoRestart (default on): obey
 // the other player's button. FollowRestarts (default off): also restart when the other PC's
 // arena was reset by the game itself (detected, so less certain). Saved in InfiniteTogether.ini.
 void RequestRestartBoth();

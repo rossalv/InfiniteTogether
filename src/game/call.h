@@ -82,7 +82,7 @@ bool Invoke(uintptr_t obj, Params& p);
 // ReturnValue) is engine-allocated and deliberately leaked: never free it with our allocator.
 bool InvokeWithStrings(uintptr_t obj, Params& p);
 
-// PlayerController.ConsoleCommand(command) on `pc` (ASCII command, e.g. "LoadCheckpoint").
+// PlayerController.ConsoleCommand(command) on `pc` (ASCII command, e.g. "open <map>").
 // GAME THREAD ONLY. Logs the outcome; false if the call was refused or not possible.
 bool ConsoleCommand(uintptr_t pc, const std::string& command);
 

@@ -52,6 +52,7 @@ Derived 2026-12-11 by reading `Engine.Actor.Spawn`, `SkeletalMeshComponent.SetSk
 | PropertyFlags (low) | +0x34 |
 | Offset | +0x48 |
 | UBoolProperty bitmask | +0x58 |
+| UArrayProperty Inner / UStructProperty Struct / UObjectProperty PropertyClass | +0x58 (same slot as the bitmask; used with a live-object class check each time; the bitmask is verified; Struct (SuspendFields) and Inner (game/kismet.cpp, 0.8.1) not yet seen in game) |
 
 ## Gameplay fields found by reflection
 | Field | Offset | Type | Notes |

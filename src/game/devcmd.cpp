@@ -17,6 +17,7 @@
 #include "core/paths.h"
 #include "core/safe_read.h"
 #include "game/call.h"
+#include "game/combat.h"
 #include "game/game_thread.h"
 #include "net/net.h"
 #include "ue/layout.h"
@@ -477,6 +478,8 @@ void Run(const std::string& line, const PlayerSnapshot& s) {
     CmdConsole(line, s);
   } else if (w[0] == "god") {
     CmdGod(w, s);
+  } else if (w[0] == "restart") {
+    combat::RequestRestartBoth();
   } else if (w[0] == "ai" && w.size() > 1) {
     if (w[1] == "on") {
       g_ai_mode = 0;

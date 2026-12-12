@@ -1,8 +1,8 @@
 # Two-PC test (Phase 4 puppet retest + Phase 5/6 co-op wave) — about 15 minutes
 
 Two players: the **Host** (the PC that hosts) and the **Client** (the PC that joins). Both run
-the same package (`InfiniteTogether-0.8.0.zip` or later; the overlay title shows the version;
-0.7.0 and older do not connect to 0.8.0).
+the same package (`InfiniteTogether-0.8.1.zip` or later; the overlay title shows the version;
+0.7.0 and older do not connect to 0.8.x).
 Read a step out loud, both do it, then go on. Write down anything marked **Note:**.
 
 ## Part 1. Setup (3 min)
@@ -55,20 +55,24 @@ Read a step out loud, both do it, then go on. Write down anything marked **Note:
 19. Both: Esc > Exit to Desktop.
 20. Both: send `<game>\Binaries\Win32\InfiniteTogether.log` (one file per PC).
 
-## Extra checks for 0.8.0 (if there is time; none of this has run in the game yet)
-All of these are in the overlay (F8), Net tab, under the Combat line.
+## Extra checks for 0.8.x (if there is time)
+All of these are in the overlay (F8), Net tab, under the Combat line. Seen working on one PC
+against a test program (not yet between two real PCs): the death lines, the restart button,
+and a restart from the death screen being noticed.
 - **Deaths.** One player dies on purpose: the other player's overlay shows a yellow line
   "the ... player died", then "... is back" after the respawn. **Note:** did it?
 - **Restart button.** Mid-wave, the Host presses **Restart the arena on both PCs**. Both games
-  should reload the arena by themselves. The Client's yellow line says "the host restarted the
-  arena for both: restarting here too". Both press Enter on "Prepare for battle" (3-2-1).
-  **Note:** did both PCs reload? What did it restart (this wave, wave 1, nothing)? After the
-  restart, does the Client's Combat line show the Host's enemies alive and paired again?
+  should restart the room from wave 1 by themselves, in about 3 seconds, the same as the
+  death screen's "Restart room from wave 1". The Client's yellow line says "the host
+  restarted the arena for both: restarting here too". Both press Enter on "Prepare for
+  battle" (3-2-1). **Note:** did both PCs restart? After the restart, does the Client's
+  Combat line show the Host's enemies alive and paired again?
   Then once more with the **Client** pressing the button. **Note:** same questions.
-- **A restart from the game's own menu.** Host: Esc > Restart Checkpoint mid-wave (not the
-  button). The Client's yellow line should say "the host restarted the arena: press
-  "Restart the arena on both PCs" (F8) or Esc > Restart Checkpoint here too". The Client
-  does that. **Note:** did the line appear, and only then (not at a normal wave end)?
+- **A restart from the game's own death screen.** The Host lets the enemies win. On "You have
+  died" the Host picks **Restart room from wave 1**. The Client's yellow line should say
+  "the host restarted the arena: press "Restart the arena on both PCs" (F8) to restart here
+  too". The Client presses that button. **Note:** did the line appear, and only then (not at
+  a normal wave end)? Do not use Esc > Restart Checkpoint: it goes back to the hub.
 - **Walking copies.** Both: next to "Other PC's enemies here" pick **suspended (walk,
   experimental)**. Watch enemies the OTHER PC is fighting. **Note:** do they walk and turn
   where the other PC's enemies go, and stand still when those stop? Or do they float, freeze,
@@ -77,7 +81,8 @@ All of these are in the overlay (F8), Net tab, under the Combat line.
 
 ## Known limits in this build (not bugs to report)
 - If the Client dies, the Client's game shows its own death screen; use the restart button
-  if things get out of step.
+  if things get out of step. Pressing the button while a death screen is open is untested.
+- Esc > Restart Checkpoint takes that player back to the hub, not to wave 1.
 - Enemies the other PC runs are frozen copies on your screen by default: they slide without
   walking animations (the "walk" setting above is the experiment to fix that).
 - A restart from the game's own menu on one PC is announced on the other PC but not copied
