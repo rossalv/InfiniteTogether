@@ -6,6 +6,7 @@
 #include "ui/d3d11_hook.h"
 #include "ui/overlay.h"
 #include "game/puppet.h"
+#include "game/side.h"
 #include "game/sections.h"
 #include "game/devcmd.h"
 #include "game/combat.h"
@@ -347,6 +348,7 @@ DWORD WINAPI SamplerThread(LPVOID) {
       sections::NotePlayer(s.map, s.has_pawn, s.floating_section);
       puppet::Tick(s);
       combat::Tick(s);
+      side::Tick(s);
       devcmd::Tick(s);
     }
     HandleTap(s);

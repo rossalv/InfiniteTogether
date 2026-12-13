@@ -1,0 +1,1216 @@
+#include "game/side.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "core/crash.h"
+#include "core/log.h"
+#include "core/paths.h"
+#include "core/safe_read.h"
+#include "game/arena.h"
+#include "game/call.h"
+#include "game/game_thread.h"
+#include "game/lobby.h"
+#include "game/money.h"
+#include "net/net.h"
+#include "ue/layout.h"
+#include "ue/mem.h"
+#include "ue/names.h"
+#include "ue/objects.h"
+#include "ue/reflection.h"
+
+namespace it::game::side {
+namespace {
+
+namespace rf = ue::reflection;
+namespace obj = ue::objects;
+namespace proto = net::proto;
+using rf::Prop;
+
+std::wstring IniPath() { return core::paths::SelfDir() + L"\\InfiniteTogether.ini"; }
+
+// ---- what is read from the game, by name (sampler thread) -----------------------------------
+// Every name below is from this exe's class and object lists (CL 29795, 2026-12-12).
+struct Res {
+  bool ok = false;
+  int tries = 0;
+  uintptr_t pawn_cls = 0;      // XCore.XPawn
+  uintptr_t weapon_cls = 0;    // XCore.XWeapon
+  uintptr_t pc_cls = 0;        // XCore.XPlayerController
+  uintptr_t level_cls = 0;     // Engine.Level
+  Prop archetype;              // Object.ObjectArchetype
+  Prop slot[3];                // XPawn.CurrentRHWeapon / CurrentLHWeapon / CurrentDedicatedMeleeWeapon
+  Prop last_fired, ammo, trace_end;  // XWeapon.LastFiredTime / AmmoCount / TraceShotEndLocation
+  Prop firing, reloading, melee_fire;  // XWeapon bools
+  uint32_t firing_mask = 0, reloading_mask = 0, melee_mask = 0;
+  Prop melee_state;            // XWeaponDedicatedMelee.MeleeState
+  uintptr_t melee_cls = 0;     // XCore.XWeaponDedicatedMelee
+  // The game's third-person model of a weapon.
+  uintptr_t model_cls = 0, model_tp_cls = 0;  // XCore.XWeaponModel / XWeaponModelThirdPerson
+  uintptr_t effect_cls = 0, particle_cls = 0, psys_cls = 0;  // Engine.XEffect, XCore.XEffectParticle, Engine.ParticleSystem
+  uintptr_t animset_cls = 0;   // Engine.AnimSet
+  Prop tp_arch;                // XWeapon.ThirdPersonModelDefinitionArchetype
+  Prop model_mesh, model_socket, model_muzzle, model_flash, model_sets;  // XWeaponModel.Mesh / AttachmentSocket /
+                               // MuzzleSocketName / MuzzleFlashPrimary / OwnerAnimSets
+  Prop equipped_socket;        // XWeaponModelThirdPerson.EquippedSocket
+  Prop comp_mesh;              // SkeletalMeshComponent.SkeletalMesh
+  int flash_visual = -1;       // XEffectContainer.VisualEffect, inside MuzzleFlashPrimary
+  Prop particle_system;        // XEffectParticle.ParticleSystem
+  Prop set_seqs, seq_name, seq_additive;  // AnimSet.Sequences, AnimSequence.SequenceName / bIsAdditive
+  uint32_t additive_mask = 0;
+  int clip_fire[3] = {-1, -1, -1}, clip_reload[3] = {-1, -1, -1};  // FName offsets inside a model (see ClipOffset)
+  // Money.
+  Prop cur_def, money;         // XPlayerController.CurrentCharacterDefinition (a native pointer), XCharacterDefinition.Money
+  bool wallet_ok = false;
+  // Lobby.
+  Prop use_target, using_use, priv_rot;  // XPlayerController.ButtonUseTarget / bIsUsingButtonUseTarget, Actor.XPrivateLocalRotation
+  uint32_t using_mask = 0;
+  const call::Function* set_loc = nullptr;    // Actor.XSetFloatingLocationAndMoveActor
+  const call::Function* start_use = nullptr;  // XPlayerController.StartUsingButtonUseTarget
+  const call::Function* stop_use = nullptr;   // XPlayerController.StopUsingButtonUseTarget
+  bool lobby_ok = false;
+} r;
+
+// Where `leaf` sits inside a weapon model: OwnerAnimationStates.<state>.GenericSingleAnimActionParameters.<leaf>.
+int ClipOffset(const char* state, const char* leaf) {
+  Prop states, st, gen, name;
+  if (!rf::FindProp(r.model_cls, "OwnerAnimationStates", states)) return -1;
+  const uintptr_t s1 = rf::StructOf(states);
+  if (!s1 || !rf::FindProp(s1, state, st)) return -1;
+  const uintptr_t s2 = rf::StructOf(st);
+  if (!s2 || !rf::FindProp(s2, "GenericSingleAnimActionParameters", gen)) return -1;
+  const uintptr_t s3 = rf::StructOf(gen);
+  if (!s3 || !rf::FindProp(s3, leaf, name) || name.type != "NameProperty") return -1;
+  return states.offset + st.offset + gen.offset + name.offset;
+}
+
+bool Resolve() {
+  if (r.ok) return true;
+  static ULONGLONG next = 0;
+  const ULONGLONG tick = GetTickCount64();
+  if (r.tries >= 40 || tick < next) return false;  // each try walks every object several times
+  next = tick + 500;
+  ++r.tries;
+  const uintptr_t object = obj::FindByPath("Core.Object", "Class");
+  r.pawn_cls = obj::FindByPath("XCore.XPawn", "Class");
+  r.weapon_cls = obj::FindByPath("XCore.XWeapon", "Class");
+  r.pc_cls = obj::FindByPath("XCore.XPlayerController", "Class");
+  r.level_cls = obj::FindByPath("Engine.Level", "Class");
+  const uintptr_t actor = obj::FindByPath("Engine.Actor", "Class");
+  if (!object || !r.pawn_cls || !r.weapon_cls || !r.pc_cls || !r.level_cls || !actor) return false;
+  std::string missing;
+  const auto need = [&](uintptr_t cls, const char* name, Prop& p) {
+    if (cls && rf::FindProp(cls, name, p) && p.offset > 0) return true;
+    p = Prop{};
+    missing += std::string(missing.empty() ? "" : ", ") + name;
+    return false;
+  };
+  const auto need_bool = [&](uintptr_t cls, const char* name, Prop& p, uint32_t& mask) {
+    if (cls && rf::FindBool(cls, name, p, mask) && p.offset > 0) return true;
+    p = Prop{};
+    mask = 0;
+    missing += std::string(missing.empty() ? "" : ", ") + name;
+    return false;
+  };
+  // Actions: without the weapon slots and one fire signal there is nothing to send.
+  bool core_ok = need(object, "ObjectArchetype", r.archetype);
+  core_ok = need(r.pawn_cls, "CurrentRHWeapon", r.slot[0]) && core_ok;
+  need(r.pawn_cls, "CurrentLHWeapon", r.slot[1]);
+  need(r.pawn_cls, "CurrentDedicatedMeleeWeapon", r.slot[2]);
+  core_ok = need(r.weapon_cls, "LastFiredTime", r.last_fired) && core_ok;
+  need(r.weapon_cls, "AmmoCount", r.ammo);
+  need(r.weapon_cls, "TraceShotEndLocation", r.trace_end);
+  need_bool(r.weapon_cls, "bIsInTheProcessOfFiring", r.firing, r.firing_mask);
+  need_bool(r.weapon_cls, "bHasBegunReloading", r.reloading, r.reloading_mask);
+  need_bool(r.weapon_cls, "bFiringMeleeAttack", r.melee_fire, r.melee_mask);
+  r.melee_cls = obj::FindByPath("XCore.XWeaponDedicatedMelee", "Class");
+  need(r.melee_cls, "MeleeState", r.melee_state);
+  if (!core_ok) {
+    if (r.tries == 40) LOG_WARN("[side] the player's weapons cannot be read (missing: %s): actions are not sent", missing.c_str());
+    return false;
+  }
+  // The third-person models (optional: without them the stand-in holds nothing).
+  r.model_cls = obj::FindByPath("XCore.XWeaponModel", "Class");
+  r.model_tp_cls = obj::FindByPath("XCore.XWeaponModelThirdPerson", "Class");
+  r.effect_cls = obj::FindByPath("Engine.XEffect", "Class");
+  r.particle_cls = obj::FindByPath("XCore.XEffectParticle", "Class");
+  r.psys_cls = obj::FindByPath("Engine.ParticleSystem", "Class");
+  r.animset_cls = obj::FindByPath("Engine.AnimSet", "Class");
+  need(r.weapon_cls, "ThirdPersonModelDefinitionArchetype", r.tp_arch);
+  need(r.model_cls, "Mesh", r.model_mesh);
+  need(r.model_cls, "AttachmentSocket", r.model_socket);
+  need(r.model_cls, "MuzzleSocketName", r.model_muzzle);
+  need(r.model_cls, "OwnerAnimSets", r.model_sets);
+  need(r.model_tp_cls, "EquippedSocket", r.equipped_socket);
+  need(obj::FindByPath("Engine.SkeletalMeshComponent", "Class"), "SkeletalMesh", r.comp_mesh);
+  if (need(r.model_cls, "MuzzleFlashPrimary", r.model_flash)) {
+    Prop visual;
+    const uintptr_t container = rf::StructOf(r.model_flash);
+    if (container && rf::FindProp(container, "VisualEffect", visual)) r.flash_visual = visual.offset;
+  }
+  need(r.particle_cls, "ParticleSystem", r.particle_system);
+  need(r.animset_cls, "Sequences", r.set_seqs);
+  const uintptr_t seq_cls = obj::FindByPath("Engine.AnimSequence", "Class");
+  need(seq_cls, "SequenceName", r.seq_name);
+  need_bool(seq_cls, "bIsAdditive", r.seq_additive, r.additive_mask);
+  if (r.model_cls) {
+    const char* fire[3] = {"FireAnimationStateParameters", "UnifiedFireAnimationStateParameters",
+                           "BeginFireAnimationStateParameters"};
+    const char* reload[3] = {"ReloadAnimationStateParameters", "BeginReloadAnimationStateParameters",
+                             "EndReloadAnimationStateParameters"};
+    for (int i = 0; i < 3; ++i) {
+      r.clip_fire[i] = ClipOffset(fire[i], "AnimSequenceName");
+      r.clip_reload[i] = ClipOffset(reload[i], "AnimSequenceName");
+    }
+  }
+  // Money: the wallet is XCharacterDefinition.Money, reached through the controller's native
+  // pointer CurrentCharacterDefinition (a 4-byte "pointer" struct).
+  const uintptr_t chardef = obj::FindByPath("XCore.XItemSupport.XCharacterDefinition", "ScriptStruct");
+  if (need(r.pc_cls, "CurrentCharacterDefinition", r.cur_def) && chardef && rf::FindProp(chardef, "Money", r.money) &&
+      r.money.type == "IntProperty" && r.money.offset >= 0) {
+    const uintptr_t ptr_struct = rf::StructOf(r.cur_def);
+    const std::string kind = ptr_struct ? obj::NameOf(ptr_struct) : "?";
+    r.wallet_ok = r.cur_def.elem_size == 4 && kind == "Pointer";
+    if (!r.wallet_ok)
+      LOG_WARN("[side] CurrentCharacterDefinition is a %s of %d bytes, not a native pointer: money is left alone",
+               kind.c_str(), r.cur_def.elem_size);
+  } else {
+    missing += std::string(missing.empty() ? "" : ", ") + "XCharacterDefinition.Money";
+  }
+  // Lobby.
+  need(r.pc_cls, "ButtonUseTarget", r.use_target);
+  need_bool(r.pc_cls, "bIsUsingButtonUseTarget", r.using_use, r.using_mask);
+  need(actor, "XPrivateLocalRotation", r.priv_rot);
+  r.set_loc = call::Describe("Engine.Actor.XSetFloatingLocationAndMoveActor");
+  r.start_use = call::Describe("XCore.XPlayerController.StartUsingButtonUseTarget");
+  r.stop_use = call::Describe("XCore.XPlayerController.StopUsingButtonUseTarget");
+  r.lobby_ok = r.use_target.offset > 0 && r.priv_rot.offset > 0 && r.set_loc && r.start_use && r.stop_use &&
+               r.set_loc->native_index == 0 && r.start_use->native_index == 0 && r.stop_use->native_index == 0;
+  r.ok = true;
+  LOG_INFO("[side] resolved: weapon slots +0x%X/+0x%X/+0x%X, LastFiredTime +0x%X, AmmoCount +0x%X, third-person model "
+           "%s, wallet %s, lobby %s%s%s",
+           r.slot[0].offset, r.slot[1].offset, r.slot[2].offset, r.last_fired.offset, r.ammo.offset,
+           r.tp_arch.offset > 0 && r.model_mesh.offset > 0 && r.comp_mesh.offset > 0 ? "readable" : "NOT readable",
+           r.wallet_ok ? "readable" : "NOT readable", r.lobby_ok ? "usable" : "NOT usable",
+           missing.empty() ? "" : "; missing: ", missing.c_str());
+  return true;
+}
+
+// ---- shared state ---------------------------------------------------------------------------
+std::mutex g_mu;  // guards everything below unless it says otherwise
+actions::Shown g_shown;
+std::atomic<uint32_t> g_shown_version{0};
+std::map<std::string, Gear> g_gear;
+std::vector<std::string> g_gear_wanted;
+MeleeClip g_melee_clip;
+Status g_status;
+std::string g_last, g_notice, g_follow_text;
+
+std::atomic<bool> g_show_actions{true}, g_follow{true}, g_lock{true};
+std::atomic<uint8_t> g_money_mode{proto::kMoneySharedIncome};
+std::atomic<uintptr_t> g_pc{0}, g_pawn{0};  // our own, as the sampler last saw them
+std::atomic<bool> g_connected{false}, g_we_host{false};
+
+void SetLast(const char* fmt, ...) {
+  char buf[320];
+  va_list ap;
+  va_start(ap, fmt);
+  std::vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  {
+    std::lock_guard lock(g_mu);
+    if (g_last == buf) return;
+    g_last = buf;
+  }
+  LOG_INFO("[side] %s", buf);
+}
+void SetNotice(const std::string& text) {
+  {
+    std::lock_guard lock(g_mu);
+    if (g_notice == text) return;
+    g_notice = text;
+  }
+  if (!text.empty()) LOG_INFO("[lobby] notice: %s", text.c_str());
+}
+void SetFollowText(const std::string& text) {
+  {
+    std::lock_guard lock(g_mu);
+    if (g_follow_text == text) return;
+    g_follow_text = text;
+  }
+  if (!text.empty()) LOG_INFO("[lobby] %s", text.c_str());
+}
+
+void Send(const std::vector<uint8_t>& bytes, bool reliable) {
+  if (g_connected) net::SendGame(bytes, reliable);
+}
+
+// ---- our own weapons ------------------------------------------------------------------------
+std::string ArchetypePath(uintptr_t o) {  // sampler thread
+  static std::unordered_map<uintptr_t, std::string> cache;
+  const uintptr_t arch = ue::RPtr(o + static_cast<uintptr_t>(r.archetype.offset));
+  if (!obj::IsValid(arch)) return "";
+  if (cache.size() > 256) cache.clear();
+  auto it = cache.find(arch);
+  if (it == cache.end()) it = cache.emplace(arch, obj::PathOf(arch)).first;
+  return it->second;
+}
+
+bool Bit(uintptr_t o, const Prop& p, uint32_t mask) {
+  uint32_t v = 0;
+  return mask && p.offset > 0 && core::SafeRead(o + static_cast<uintptr_t>(p.offset), v) && (v & mask);
+}
+
+actions::WeaponSample ReadWeapon(uintptr_t pawn, int hand) {
+  actions::WeaponSample w;
+  if (r.slot[hand].offset <= 0) return w;
+  const uintptr_t wp = ue::RPtr(pawn + static_cast<uintptr_t>(r.slot[hand].offset));
+  if (!wp || !obj::IsValid(wp)) return w;
+  const uintptr_t cls = obj::ClassOf(wp);
+  if (!rf::IsA(cls, r.weapon_cls)) return w;
+  w.present = true;
+  w.archetype = ArchetypePath(wp);
+  core::SafeRead(wp + static_cast<uintptr_t>(r.last_fired.offset), w.last_fired);
+  if (!std::isfinite(w.last_fired)) w.last_fired = 0;
+  if (r.ammo.offset > 0 && !core::SafeRead(wp + static_cast<uintptr_t>(r.ammo.offset), w.ammo)) w.ammo = -1;
+  w.firing = Bit(wp, r.firing, r.firing_mask);
+  w.reloading = Bit(wp, r.reloading, r.reloading_mask);
+  w.melee = Bit(wp, r.melee_fire, r.melee_mask);
+  if (hand == proto::kHandMelee && r.melee_state.offset > 0 && r.melee_cls && rf::IsA(cls, r.melee_cls))
+    core::SafeRead(wp + static_cast<uintptr_t>(r.melee_state.offset), w.state);
+  if (hand == proto::kHandRight && r.trace_end.offset > 0 && r.trace_end.elem_size >= 16) {
+    struct {
+      float v[3];
+      int32_t section;
+    } fp{};
+    if (core::SafeRead(wp + static_cast<uintptr_t>(r.trace_end.offset), fp) && std::isfinite(fp.v[0]) &&
+        std::isfinite(fp.v[1]) && std::isfinite(fp.v[2]) && fp.section >= 0 && fp.section <= proto::kMaxSection &&
+        (fp.v[0] != 0 || fp.v[1] != 0 || fp.v[2] != 0)) {
+      w.has_end = true;
+      std::memcpy(w.end, fp.v, sizeof(w.end));
+      w.section = static_cast<int8_t>(fp.section);
+    }
+  }
+  return w;
+}
+
+actions::Sample ReadSample(const PlayerSnapshot& s) {
+  actions::Sample out;
+  if (!s.has_pawn || !obj::IsValid(s.pawn) || !rf::IsA(obj::ClassOf(s.pawn), r.pawn_cls)) return out;
+  out.valid = true;
+  for (int h = 0; h < 3; ++h) out.hand[h] = ReadWeapon(s.pawn, h);
+  return out;
+}
+
+// ---- how to show a weapon (sampler thread) --------------------------------------------------
+template <typename Fn>
+void ForEachClip(uintptr_t set, Fn fn) {  // fn(FName index, additive)
+  if (r.set_seqs.offset <= 0 || r.seq_name.offset <= 0 || !obj::IsValid(set)) return;
+  ue::TArrayRaw seqs{};
+  if (!core::SafeRead(set + static_cast<uintptr_t>(r.set_seqs.offset), seqs) || !seqs.data || seqs.num > 2048 ||
+      seqs.max < seqs.num)
+    return;
+  for (uint32_t i = 0; i < seqs.num; ++i) {
+    const uintptr_t seq = ue::RPtr(seqs.data + i * 4);
+    if (!obj::IsValid(seq)) continue;
+    fn(ue::RI32(seq + static_cast<uintptr_t>(r.seq_name.offset)), Bit(seq, r.seq_additive, r.additive_mask));
+  }
+}
+
+bool Contains(const std::string& hay, const char* needle) {
+  const std::string h = lobby::Upper(hay), n = lobby::Upper(needle);
+  return h.find(n) != std::string::npos;
+}
+
+// The first clip of `sets` that is not additive and whose name has one of `words` (in order
+// of preference). -1 if none.
+int32_t PickClip(const std::vector<uintptr_t>& sets, std::initializer_list<const char*> words) {
+  for (const char* word : words) {
+    int32_t found = -1;
+    for (uintptr_t set : sets)
+      ForEachClip(set, [&](int32_t name, bool additive) {
+        if (found < 0 && !additive && name > 0 && Contains(ue::names::Get(name), word)) found = name;
+      });
+    if (found >= 0) return found;
+  }
+  return -1;
+}
+bool HasClip(const std::vector<uintptr_t>& sets, int32_t name) {
+  bool found = false;
+  for (uintptr_t set : sets)
+    ForEachClip(set, [&](int32_t n, bool additive) { found = found || (n == name && !additive); });
+  return found;
+}
+std::string ClipList(const std::vector<uintptr_t>& sets, size_t max_names) {
+  std::string out;
+  size_t count = 0;
+  for (uintptr_t set : sets)
+    ForEachClip(set, [&](int32_t name, bool additive) {
+      if (++count > max_names) return;
+      out += (out.empty() ? "" : " ") + ue::names::Get(name) + (additive ? "(+)" : "");
+    });
+  if (count > max_names) out += " ... (" + std::to_string(count) + " in all)";
+  return out;
+}
+
+// The particle system inside an effect: the effect itself, or the first one found in what it
+// is made of (XEffectMultiple.Effects, the selectors' branches; a third-person branch first).
+uintptr_t FindParticle(uintptr_t effect, int depth) {
+  if (depth > 5 || !obj::IsValid(effect)) return 0;
+  const uintptr_t cls = obj::ClassOf(effect);
+  if (!rf::IsA(cls, r.effect_cls)) return 0;
+  if (r.particle_cls && rf::IsA(cls, r.particle_cls)) {
+    const uintptr_t ps = ue::RPtr(effect + static_cast<uintptr_t>(r.particle_system.offset));
+    return obj::IsValid(ps) && rf::IsA(obj::ClassOf(ps), r.psys_cls) ? ps : 0;
+  }
+  std::vector<uintptr_t> first, rest;
+  rf::ForEachProp(cls, true, [&](const Prop& p) {
+    if (p.offset <= 0) return true;
+    if (p.type == "ObjectProperty") {
+      const uintptr_t child = ue::RPtr(effect + static_cast<uintptr_t>(p.offset));
+      if (!child || child == effect) return true;
+      if (Contains(p.name, "FirstPerson")) return true;
+      (Contains(p.name, "ThirdPerson") ? first : rest).push_back(child);
+    } else if (p.type == "ArrayProperty" && p.name == "Effects") {
+      ue::TArrayRaw arr{};
+      if (core::SafeRead(effect + static_cast<uintptr_t>(p.offset), arr) && arr.data && arr.num <= 16 &&
+          arr.max >= arr.num)
+        for (uint32_t i = 0; i < arr.num; ++i) rest.push_back(ue::RPtr(arr.data + i * 4));
+    }
+    return true;
+  });
+  for (const auto* list : {&first, &rest})
+    for (uintptr_t child : *list)
+      if (const uintptr_t ps = FindParticle(child, depth + 1)) return ps;
+  return 0;
+}
+
+Gear ResolveGear(const std::string& weapon) {
+  Gear g;
+  g.weapon = weapon;
+  const auto fail = [&](const char* why) {
+    g.why = why;
+    return g;
+  };
+  if (r.tp_arch.offset <= 0 || r.model_mesh.offset <= 0 || r.comp_mesh.offset <= 0)
+    return fail("the game's third-person weapon models cannot be read");
+  const uintptr_t w = obj::FindByPath(weapon.c_str());
+  if (!obj::IsValid(w) || !rf::IsA(obj::ClassOf(w), r.weapon_cls)) return fail("that weapon is not loaded here");
+  const uintptr_t model = ue::RPtr(w + static_cast<uintptr_t>(r.tp_arch.offset));
+  if (!obj::IsValid(model) || !rf::IsA(obj::ClassOf(model), r.model_cls)) return fail("it has no third-person model");
+  g.model = model;
+  const uintptr_t comp = ue::RPtr(model + static_cast<uintptr_t>(r.model_mesh.offset));
+  const uintptr_t mesh = obj::IsValid(comp) ? ue::RPtr(comp + static_cast<uintptr_t>(r.comp_mesh.offset)) : 0;
+  if (!obj::IsValid(mesh) || obj::NameOf(obj::ClassOf(mesh)) != "SkeletalMesh")
+    return fail("its third-person model has no mesh");
+  g.mesh = mesh;
+  // The socket on the holder: the one for "in the hand" where the model has it, else the plain one.
+  if (r.equipped_socket.offset > 0 && r.model_tp_cls && rf::IsA(obj::ClassOf(model), r.model_tp_cls))
+    core::SafeRead(model + static_cast<uintptr_t>(r.equipped_socket.offset), g.socket);
+  if (g.socket[0] <= 0 || ue::names::Get(g.socket[0]) == "None")
+    if (r.model_socket.offset > 0) core::SafeRead(model + static_cast<uintptr_t>(r.model_socket.offset), g.socket);
+  if (g.socket[0] <= 0 || ue::names::Get(g.socket[0]) == "None") return fail("its model names no socket to hold it by");
+  if (r.model_muzzle.offset > 0) core::SafeRead(model + static_cast<uintptr_t>(r.model_muzzle.offset), g.muzzle);
+  if (g.muzzle[0] > 0 && ue::names::Get(g.muzzle[0]) == "None") g.muzzle[0] = g.muzzle[1] = 0;
+  if (r.model_flash.offset > 0 && r.flash_visual >= 0 && r.effect_cls && r.particle_system.offset > 0)
+    g.flash = FindParticle(
+        ue::RPtr(model + static_cast<uintptr_t>(r.model_flash.offset) + static_cast<uintptr_t>(r.flash_visual)), 0);
+  // The holder's own clips for this weapon.
+  if (r.model_sets.offset > 0 && r.animset_cls) {
+    ue::TArrayRaw sets{};
+    if (core::SafeRead(model + static_cast<uintptr_t>(r.model_sets.offset), sets) && sets.data && sets.num <= 16 &&
+        sets.max >= sets.num)
+      for (uint32_t i = 0; i < sets.num; ++i) {
+        const uintptr_t set = ue::RPtr(sets.data + i * 4);
+        if (obj::IsValid(set) && rf::IsA(obj::ClassOf(set), r.animset_cls)) g.owner_sets.push_back(set);
+      }
+  }
+  const auto named = [&](const int offsets[3]) -> int32_t {
+    for (int i = 0; i < 3; ++i) {
+      if (offsets[i] < 0) continue;
+      const int32_t name = ue::RI32(model + static_cast<uintptr_t>(offsets[i]));
+      if (name > 0 && ue::names::Get(name) != "None" && HasClip(g.owner_sets, name)) return name;
+    }
+    return -1;
+  };
+  if (!g.owner_sets.empty()) {
+    g.clip_fire = named(r.clip_fire);
+    if (g.clip_fire < 0) g.clip_fire = PickClip(g.owner_sets, {"Fire", "Shoot", "Throw", "Cast", "Attack"});
+    g.clip_reload = named(r.clip_reload);
+    if (g.clip_reload < 0) g.clip_reload = PickClip(g.owner_sets, {"Reload"});
+  }
+  g.ok = true;
+  return g;
+}
+
+void ResolveWantedGear() {
+  std::vector<std::string> wanted;
+  {
+    std::lock_guard lock(g_mu);
+    wanted.swap(g_gear_wanted);
+  }
+  for (const std::string& weapon : wanted) {
+    const Gear g = ResolveGear(weapon);
+    if (g.ok) {
+      std::string sets;
+      for (uintptr_t set : g.owner_sets) sets += (sets.empty() ? "" : ", ") + obj::PathOf(set);
+      LOG_INFO("[side] how to show %s: model %s, mesh %s, held by socket '%s', muzzle '%s', flash %s, holder's clip "
+               "sets [%s], fire clip '%s', reload clip '%s'",
+               weapon.c_str(), obj::PathOf(g.model).c_str(), obj::PathOf(g.mesh).c_str(),
+               ue::names::Get(g.socket[0]).c_str(), g.muzzle[0] > 0 ? ue::names::Get(g.muzzle[0]).c_str() : "",
+               g.flash ? obj::PathOf(g.flash).c_str() : "(none found)", sets.c_str(),
+               g.clip_fire >= 0 ? ue::names::Get(g.clip_fire).c_str() : "",
+               g.clip_reload >= 0 ? ue::names::Get(g.clip_reload).c_str() : "");
+      if (!g.owner_sets.empty())
+        LOG_INFO("[side] clips a holder of %s has: %s", actions::ShortName(weapon).c_str(),
+                 ClipList(g.owner_sets, 60).c_str());
+    } else {
+      SetLast("%s cannot be shown in the other player's hand: %s", actions::ShortName(weapon).c_str(), g.why.c_str());
+    }
+    std::lock_guard lock(g_mu);
+    if (g_gear.size() > 64) g_gear.clear();
+    g_gear[weapon] = g;
+  }
+}
+
+// The swing clip: from the game's male melee set (its thugs' swings), which the hub has loaded.
+constexpr const char* kMeleeSet = "GenMale_Melee_Animations.GenMale_ME_Melee_AnimSet";
+void ResolveMeleeClip(ULONGLONG now) {
+  static ULONGLONG next = 0;
+  static int tries = 0;
+  {
+    std::lock_guard lock(g_mu);
+    if (g_melee_clip.resolved && obj::IsValid(g_melee_clip.set)) return;
+  }
+  if (now < next || tries >= 30 || !r.animset_cls) return;
+  next = now + 5000;
+  ++tries;
+  MeleeClip m;
+  const uintptr_t set = obj::FindByPath(kMeleeSet);
+  if (obj::IsValid(set) && rf::IsA(obj::ClassOf(set), r.animset_cls)) {
+    m.set = set;
+    m.clip = PickClip({set}, {"Attack", "Swing", "Melee", "Strike", "Hit", ""});
+    m.resolved = m.clip >= 0;
+    if (m.resolved)
+      LOG_INFO("[side] melee swings are shown with clip '%s' of %s (it has: %s)", ue::names::Get(m.clip).c_str(),
+               kMeleeSet, ClipList({set}, 40).c_str());
+  }
+  std::lock_guard lock(g_mu);
+  g_melee_clip = m;
+}
+
+// ---- money ----------------------------------------------------------------------------------
+// Guarded by g_mu.
+money::Ledger g_ledger;
+bool g_wallet_known = false;
+uintptr_t g_wallet_addr = 0;
+int32_t g_balance = 0;
+uint32_t g_money_seq = 0;
+bool g_host_mode_known = false;
+uint8_t g_host_mode = 0;
+int32_t g_other_wallet = -1;
+int32_t g_last_added = 0;
+uint32_t g_last_added_ms = 0;
+bool g_announce_money = false;
+std::atomic<bool> g_money_queued{false};
+std::atomic<bool> g_money_off{false};  // a write did not hold: left alone for this run of the game
+
+uint8_t ModeNow() {  // g_mu held
+  return money::EffectiveMode(g_we_host, g_money_mode, g_host_mode_known, g_host_mode);
+}
+
+void SendMoney(int32_t delta, int32_t balance) {  // g_mu held
+  proto::Money m;
+  m.seq = ++g_money_seq;
+  m.mode = g_money_mode;
+  m.delta = delta;
+  m.balance = balance;
+  Send(proto::Encode(m), true);
+}
+
+// Where our wallet is right now. 0 = not known (no controller, no character).
+uintptr_t WalletAddr(uintptr_t pc) {
+  if (!r.wallet_ok || !obj::IsValid(pc) || !rf::IsA(obj::ClassOf(pc), r.pc_cls)) return 0;
+  const uintptr_t def = ue::RPtr(pc + static_cast<uintptr_t>(r.cur_def.offset));
+  return def > 0x10000 ? def + static_cast<uintptr_t>(r.money.offset) : 0;
+}
+
+// Game thread (gt::Post): reads our wallet, reports what our own game did to it, and adds what
+// is due from the other player's income. The read and the write are in one place so that our
+// own addition is never taken for income.
+void MoneyStep() {
+  core::crash::last = "side.money";
+  g_money_queued = false;
+  if (g_money_off) return;
+  const uintptr_t addr = WalletAddr(g_pc);
+  int32_t now_balance = 0;
+  std::lock_guard lock(g_mu);
+  if (!addr || !core::SafeRead(addr, now_balance) || !money::PlausibleBalance(now_balance)) {
+    g_wallet_known = false;
+    return;
+  }
+  const uint32_t now = net::NowMs();
+  if (!g_wallet_known || addr != g_wallet_addr) {
+    // A new wallet (first look, a new map): a baseline, not income.
+    LOG_INFO("[money] our wallet: %d Silver Eagles (compare with the game's own counter)", now_balance);
+    g_wallet_known = true;
+    g_wallet_addr = addr;
+    g_balance = now_balance;
+    g_announce_money = true;
+  } else if (now_balance != g_balance) {
+    const int32_t delta = now_balance - g_balance;
+    g_balance = now_balance;
+    const uint8_t mode = ModeNow();
+    if (g_connected)
+      LOG_INFO("[money] our game %s %d (wallet %d)%s", delta > 0 ? "paid" : "took", delta > 0 ? delta : -delta,
+               now_balance, mode == proto::kMoneySharedIncome ? "" : "; not shared");
+    if (g_connected && mode == proto::kMoneySharedIncome) {
+      g_ledger.Local(delta, now);
+      SendMoney(delta, now_balance);
+    }
+  }
+  if (g_announce_money && g_connected) {
+    g_announce_money = false;
+    SendMoney(0, g_balance);
+  }
+  if (!g_connected || ModeNow() != proto::kMoneySharedIncome) return;
+  const int32_t due = g_ledger.Due(now);
+  if (due <= 0) return;
+  const int64_t want = static_cast<int64_t>(g_balance) + due;
+  int32_t check = 0;
+  if (want > money::kMaxBalance) {
+    g_ledger.Unpay(due);
+    LOG_WARN("[money] %d from the other player's income not added: the wallet would pass %d", due, money::kMaxBalance);
+    return;
+  }
+  if (!core::SafeWrite(addr, static_cast<int32_t>(want)) || !core::SafeRead(addr, check) ||
+      check != static_cast<int32_t>(want)) {
+    g_ledger.Unpay(due);
+    g_money_off = true;
+    LOG_ERROR("[money] adding %d to the wallet did not hold (wanted %lld, it reads %d): money is left alone from now on",
+              due, static_cast<long long>(want), check);
+    return;
+  }
+  g_balance = check;
+  g_last_added = due;
+  g_last_added_ms = now;
+  LOG_INFO("[money] +%d from the other player's income (wallet %d -> %d). The game's own counter shows it at its "
+           "next change.", due, check - due, check);
+}
+
+void HandleMoney(const proto::Money& m, uint32_t recv_ms) {
+  std::lock_guard lock(g_mu);
+  g_other_wallet = m.balance;
+  if (!g_we_host && (!g_host_mode_known || g_host_mode != m.mode)) {
+    g_host_mode_known = true;
+    g_host_mode = m.mode;
+    LOG_INFO("[money] the host's setting rules: %s%s", money::ModeName(m.mode),
+             m.mode != g_money_mode ? " (ours differs)" : "");
+  }
+  if (m.delta == 0) return;
+  const uint8_t mode = ModeNow();
+  LOG_INFO("[money] the other player's game %s %d (their wallet %d)%s", m.delta > 0 ? "paid" : "took",
+           m.delta > 0 ? m.delta : -m.delta, m.balance, mode == proto::kMoneySharedIncome ? "" : "; not shared");
+  if (mode == proto::kMoneySharedIncome) g_ledger.Remote(m.delta, recv_ms);
+}
+
+// ---- place and lobby ------------------------------------------------------------------------
+lobby::Where g_own, g_own_stable;   // sampler thread; g_own_stable: the last place that was not Loading
+int g_own_wave = 0, g_own_waves = 0;
+// Guarded by g_mu.
+lobby::Where g_other;
+int g_other_wave = 0;
+lobby::Paintings g_paintings;
+bool g_other_known = false;
+
+std::vector<std::string> ScanLevels() {  // sampler thread; walks every object
+  std::vector<std::string> out;
+  for (uintptr_t o : obj::Snapshot()) {
+    if (!o || obj::ClassOf(o) != r.level_cls) continue;
+    std::string name = obj::NameOf(obj::Outermost(o));
+    if (name.empty() || name == "Engine") continue;
+    if (std::find(out.begin(), out.end(), name) == out.end()) out.push_back(std::move(name));
+  }
+  return out;
+}
+
+void LoadPaintings() {
+  const std::wstring ini = IniPath();
+  std::lock_guard lock(g_mu);
+  for (const wchar_t* arena : {L"ZEP", L"BW", L"EMP", L"TWN"}) {
+    wchar_t buf[256] = {};
+    GetPrivateProfileStringW(L"Lobby", (std::wstring(L"Painting_") + arena).c_str(), L"", buf, 255, ini.c_str());
+    std::string value, name;
+    for (const wchar_t* c = buf; *c; ++c) value += *c < 0x80 ? static_cast<char>(*c) : '?';
+    for (const wchar_t* c = arena; *c; ++c) name += static_cast<char>(*c);
+    lobby::Painting p;
+    if (lobby::FromIni(name, value, p)) g_paintings.Learn(p);
+  }
+  if (!g_paintings.list.empty()) LOG_INFO("[lobby] %zu painting(s) known from earlier sessions", g_paintings.list.size());
+}
+
+void SavePainting(const lobby::Painting& p) {
+  const std::string value = lobby::ToIni(p);
+  const std::wstring key = L"Painting_" + std::wstring(p.arena.begin(), p.arena.end());
+  if (!WritePrivateProfileStringW(L"Lobby", key.c_str(), std::wstring(value.begin(), value.end()).c_str(),
+                                  IniPath().c_str()))
+    LOG_WARN("[lobby] could not save the painting of arena %s to the ini", p.arena.c_str());
+}
+
+// What our controller is using, or could use, right now.
+struct UseState {
+  bool using_now = false;
+  std::string target;  // full path of ButtonUseTarget ("" = none)
+  int32_t pitch = 0, yaw = 0;
+};
+std::string UseTargetPath(uintptr_t pc) {  // any thread; guarded reads
+  if (r.use_target.offset <= 0 || !obj::IsValid(pc) || !rf::IsA(obj::ClassOf(pc), r.pc_cls)) return "";
+  const uintptr_t target = ue::RPtr(pc + static_cast<uintptr_t>(r.use_target.offset));  // FScriptInterface.Object
+  return obj::IsValid(target) ? obj::PathOf(target) : std::string();
+}
+UseState ReadUse(const PlayerSnapshot& s) {
+  static uintptr_t last_ptr = 0;
+  static std::string last_path;
+  UseState u;
+  if (!s.has_pc || r.use_target.offset <= 0 || !obj::IsValid(s.pc) || !rf::IsA(obj::ClassOf(s.pc), r.pc_cls)) return u;
+  const uintptr_t target = ue::RPtr(s.pc + static_cast<uintptr_t>(r.use_target.offset));
+  if (target != last_ptr) {
+    last_ptr = target;
+    last_path = obj::IsValid(target) ? obj::PathOf(target) : std::string();
+  }
+  u.target = obj::IsValid(target) ? last_path : std::string();
+  u.using_now = Bit(s.pc, r.using_use, r.using_mask);
+  int32_t rot[3] = {};
+  if (r.priv_rot.offset > 0 && core::SafeRead(s.pc + static_cast<uintptr_t>(r.priv_rot.offset), rot)) {
+    u.pitch = rot[0];
+    u.yaw = rot[1];
+  }
+  return u;
+}
+
+// The last thing our player held Use on in the hub, and from where (sampler thread).
+struct LastUse {
+  bool any = false;
+  ULONGLONG at = 0;
+  std::string target;
+  lobby::Spot spot;
+} g_last_use;
+
+lobby::Follow g_follow_run;  // sampler thread
+// Where the host last said it went (sampler thread). Tried once per visit of ours to the hub:
+// a joiner that reaches the hub later (still loading, just connected) follows then.
+lobby::Painting g_host_goal;
+bool g_host_goal_known = false;
+uint32_t g_hub_visit = 0, g_goal_tried_visit = UINT32_MAX;
+
+// Game thread: one step of following (put our player on the spot, press or release Use).
+void Exec(lobby::Cmd cmd, const lobby::Spot& spot) {
+  if (cmd == lobby::Cmd::None || !r.lobby_ok) return;
+  gt::Post([cmd, spot] {
+    core::crash::last = "side.follow";
+    const uintptr_t pc = g_pc, pawn = g_pawn;
+    if (!obj::IsValid(pc) || !rf::IsA(obj::ClassOf(pc), r.pc_cls)) return;
+    if (cmd == lobby::Cmd::Move) {
+      if (!obj::IsValid(pawn) || !rf::IsA(obj::ClassOf(pawn), r.pawn_cls)) return;
+      struct {
+        float x, y, z;
+        int32_t section;
+      } fp{spot.loc[0], spot.loc[1], spot.loc[2], spot.section};
+      call::Params l(*r.set_loc);
+      const int32_t rot[3] = {spot.pitch, spot.yaw, 0};
+      const bool moved = l.SetAt(0, fp) && call::Invoke(pawn, l);
+      const bool turned = core::SafeWrite(pc + static_cast<uintptr_t>(r.priv_rot.offset), rot);
+      LOG_INFO("[lobby] our player put where the host stood (%.0f %.0f %.0f, section %d, yaw %d): %s, %s", spot.loc[0],
+               spot.loc[1], spot.loc[2], spot.section, spot.yaw, moved ? "moved" : "MOVE FAILED",
+               turned ? "turned" : "TURN FAILED");
+    } else {
+      call::Params p(*(cmd == lobby::Cmd::Press ? r.start_use : r.stop_use));
+      const bool ok = call::Invoke(pc, p);
+      LOG_INFO("[lobby] Use %s%s", cmd == lobby::Cmd::Press ? "pressed" : "released", ok ? "" : ": CALL FAILED");
+    }
+  });
+}
+
+proto::Lobby GoingMsg(const lobby::Painting& p) {
+  proto::Lobby m;
+  m.kind = proto::LobbyKind::Going;
+  m.arena = p.arena;
+  m.target = p.target;
+  m.section = p.spot.section;
+  std::memcpy(m.loc, p.spot.loc, sizeof(m.loc));
+  m.pitch = p.spot.pitch;
+  m.yaw = p.spot.yaw;
+  return m;
+}
+
+void SendPlace() {
+  proto::Place p;
+  p.kind = g_own.kind;
+  p.arena = g_own.arena;
+  p.wave = std::max(g_own_wave, 0);
+  Send(proto::Encode(p), true);
+}
+
+// The host tells the joiner which painting leads to where the host is.
+void SendGoing(const std::string& arena) {
+  lobby::Painting p;
+  {
+    std::lock_guard lock(g_mu);
+    if (const lobby::Painting* known = g_paintings.ByArena(arena)) p = *known;
+  }
+  p.arena = arena;  // an unknown painting still says where the host is
+  Send(proto::Encode(GoingMsg(p)), true);
+  LOG_INFO("[lobby] told the joiner: we are in arena %s through %s", arena.c_str(),
+           p.target.empty() ? "(a painting we do not know yet)" : p.target.c_str());
+}
+
+// Our own place, every 2 s or when the map or controller changes (sampler thread).
+void UpdatePlace(const PlayerSnapshot& s, ULONGLONG now) {
+  static ULONGLONG next = 0;
+  static std::string last_map;
+  static bool last_pc = false;
+  const arena::GameWave gw = s.has_pc ? arena::ReadGameWave(s.pc) : arena::GameWave{};
+  const int wave = gw.known ? gw.wave : 0;
+  const bool wave_changed = wave != g_own_wave;
+  g_own_wave = wave;
+  g_own_waves = gw.known ? gw.waves : 0;
+  if (now < next && s.map == last_map && s.has_pc == last_pc) {
+    if (wave_changed && g_own.kind == proto::PlaceKind::Arena) SendPlace();
+    return;
+  }
+  next = now + 2000;
+  last_map = s.map;
+  last_pc = s.has_pc;
+  std::vector<std::string> levels;
+  if (s.has_pc && s.map == lobby::kCitcMap) levels = ScanLevels();
+  const lobby::Where w = lobby::Classify(s.has_pc, s.map, levels);
+  if (w == g_own) return;
+  if (w.kind == proto::PlaceKind::Hub) ++g_hub_visit;
+  g_own = w;
+  std::string list;
+  for (const auto& l : levels) list += (list.empty() ? "" : " ") + l;
+  LOG_INFO("[lobby] we are %s%s%s", lobby::Describe(w).c_str(), levels.empty() ? "" : "; levels loaded: ", list.c_str());
+  SendPlace();
+  if (w.kind == proto::PlaceKind::Loading || w.kind == proto::PlaceKind::Unknown) return;
+  const lobby::Where before = g_own_stable;
+  g_own_stable = w;
+  if (w.kind != proto::PlaceKind::Arena) return;
+  // Hub -> arena: what we last held Use on is this arena's painting.
+  if (before.kind == proto::PlaceKind::Hub && g_last_use.any && now - g_last_use.at < 120000) {
+    lobby::Painting p;
+    p.arena = w.arena;
+    p.target = g_last_use.target;
+    p.spot = g_last_use.spot;
+    bool news = false;
+    {
+      std::lock_guard lock(g_mu);
+      news = g_paintings.Learn(p);
+    }
+    if (news) {
+      LOG_INFO("[lobby] learned: arena %s is entered through %s (used from %.0f %.0f %.0f, section %d)", p.arena.c_str(),
+               p.target.c_str(), p.spot.loc[0], p.spot.loc[1], p.spot.loc[2], p.spot.section);
+      SavePainting(p);
+    }
+  }
+  if (g_connected && g_we_host) SendGoing(w.arena);
+}
+
+void TrackUse(const PlayerSnapshot& s, const UseState& u, ULONGLONG now) {
+  if (!u.using_now || u.target.empty() || g_own.kind != proto::PlaceKind::Hub || !s.has_pawn ||
+      s.floating_section < 0 || s.floating_section > proto::kMaxSection)
+    return;
+  g_last_use.any = true;
+  g_last_use.at = now;
+  g_last_use.target = u.target;
+  g_last_use.spot.section = static_cast<int8_t>(s.floating_section);
+  std::memcpy(g_last_use.spot.loc, s.location, sizeof(g_last_use.spot.loc));
+  g_last_use.spot.pitch = u.pitch;
+  g_last_use.spot.yaw = u.yaw;
+}
+
+void HandleLobby(const proto::Lobby& m, bool we_host, uint32_t now_ms) {
+  if (m.kind == proto::LobbyKind::Ask) {
+    if (we_host)
+      SetNotice("The other player would like to go to arena " + m.arena + ": take that painting to go there together");
+    return;
+  }
+  if (we_host) return;  // only the host leads
+  lobby::Painting p;
+  p.arena = m.arena;
+  p.target = m.target;
+  p.spot.section = m.section;
+  std::memcpy(p.spot.loc, m.loc, sizeof(p.spot.loc));
+  p.spot.pitch = m.pitch;
+  p.spot.yaw = m.yaw;
+  bool news = false;
+  {
+    std::lock_guard lock(g_mu);
+    news = !p.target.empty() && g_paintings.Learn(p);
+  }
+  if (news) {
+    LOG_INFO("[lobby] learned from the host: arena %s is entered through %s", p.arena.c_str(), p.target.c_str());
+    SavePainting(p);
+  }
+  g_host_goal = p;
+  g_host_goal_known = true;
+  g_goal_tried_visit = UINT32_MAX;  // a new word from the host: try (again) from where we are
+  (void)now_ms;
+}
+
+// The joiner goes where the host went: once per visit to the hub, while the host is there.
+void MaybeFollow(bool connected, bool we_host, uint32_t now_ms) {
+  if (!connected || we_host || !g_host_goal_known || g_follow_run.Busy() || g_goal_tried_visit == g_hub_visit) return;
+  const lobby::Painting& p = g_host_goal;
+  {
+    std::lock_guard lock(g_mu);
+    // The host has left that arena again: nothing to follow.
+    if (g_other_known && g_other.kind != proto::PlaceKind::Loading &&
+        !(g_other.kind == proto::PlaceKind::Arena && g_other.arena == p.arena)) {
+      g_host_goal_known = false;
+      return;
+    }
+  }
+  if (g_own.kind == proto::PlaceKind::Arena && g_own.arena == p.arena) {
+    g_goal_tried_visit = g_hub_visit;
+    return SetNotice("");
+  }
+  if (g_own.kind == proto::PlaceKind::Menu) {
+    g_goal_tried_visit = g_hub_visit;
+    return SetNotice("The host is in Clash in the Clouds, arena " + p.arena + ": choose Clash in the Clouds in the main menu");
+  }
+  if (g_own.kind != proto::PlaceKind::Hub) return;  // loading, or another arena: wait for the hub
+  g_goal_tried_visit = g_hub_visit;
+  if (!g_follow) return SetNotice("The host went to arena " + p.arena + ". Following is switched off: take the same painting");
+  if (!r.lobby_ok) return SetNotice("The host went to arena " + p.arena + ": take the same painting (the mod cannot do it here)");
+  const lobby::Cmd cmd = g_follow_run.Start(p, g_own, now_ms);
+  if (g_follow_run.step == lobby::Step::Failed) {
+    SetFollowText("not following the host to arena " + p.arena + ": " + g_follow_run.why);
+    return SetNotice("The host went to arena " + p.arena + ": take the same painting");
+  }
+  SetFollowText("following the host to arena " + p.arena);
+  SetNotice("");
+  Exec(cmd, p.spot);
+}
+
+void HandlePlace(const proto::Place& m, bool we_host) {
+  lobby::Where w{m.kind, m.arena};
+  bool changed = false;
+  {
+    std::lock_guard lock(g_mu);
+    changed = !g_other_known || w != g_other;
+    g_other = w;
+    g_other_wave = m.wave;
+    g_other_known = true;
+  }
+  if (!changed) return;
+  LOG_INFO("[lobby] the other player is %s", lobby::Describe(w, m.wave).c_str());
+  const bool other_in_citc = w.kind == proto::PlaceKind::Hub || w.kind == proto::PlaceKind::Arena;
+  if (!we_host && other_in_citc && g_own.kind == proto::PlaceKind::Menu)
+    SetNotice("The host is in Clash in the Clouds: choose Clash in the Clouds in the main menu to join");
+  else if (we_host && w.kind == proto::PlaceKind::Arena && g_own.kind == proto::PlaceKind::Hub)
+    SetNotice("The other player is in arena " + w.arena + " without you");
+  else if (w == g_own || w.kind == proto::PlaceKind::Loading)
+    SetNotice("");
+}
+
+// Game thread, before our controller's own Use functions run (key presses come through
+// ProcessEvent): as the joiner, a known painting is not used but asked for.
+bool OnUse(uintptr_t self, uintptr_t /*fn*/, void* /*parms*/) {
+  if (self != g_pc.load() || !g_connected || g_we_host || !g_lock) return true;
+  const std::string target = UseTargetPath(self);
+  if (target.empty()) return true;
+  std::string arena;
+  {
+    std::lock_guard lock(g_mu);
+    if (!lobby::BlockUse(true, true, g_paintings, target, g_other_known ? g_other : lobby::Where{}, &arena)) return true;
+  }
+  static ULONGLONG last_ask = 0;
+  const ULONGLONG now = GetTickCount64();
+  if (now - last_ask > 1500) {
+    last_ask = now;
+    proto::Lobby ask;
+    ask.kind = proto::LobbyKind::Ask;
+    ask.arena = arena;
+    ask.target = target;
+    Send(proto::Encode(ask), true);
+    SetNotice("The host picks the arena. The host was asked to go to arena " + arena);
+  }
+  return false;
+}
+
+void InstallUseHooks() {  // sampler thread, once
+  static bool done = false;
+  if (done || !r.lobby_ok) return;
+  done = true;
+  int hooked = 0;
+  for (const char* name : {"StartUsingButtonUseTarget", "XUseAnyObject", "XUseNonWeaponObject",
+                           "XUseNonWeaponObjectOrReload", "XReloadOrUseNonWeaponObject", "XAllUseButtonPress",
+                           "XUseObjectThatIsNotUnsubstantiated", "XUseNonWeaponObjectThatIsNotUnsubstantiated"}) {
+    const int index = ue::names::IndexOf(name);
+    if (index >= 0 && gt::AddEventHook(index, &OnUse) >= 0) ++hooked;
+  }
+  LOG_INFO("[lobby] watching %d of the controller's Use functions (a joiner's use of a known painting asks the host)",
+           hooked);
+}
+
+// ---- options --------------------------------------------------------------------------------
+void LoadOptions() {
+  const std::wstring ini = IniPath();
+  g_show_actions = GetPrivateProfileIntW(L"Puppet", L"ShowActions", 1, ini.c_str()) != 0;
+  const UINT share = GetPrivateProfileIntW(L"Money", L"Share", proto::kMoneySharedIncome, ini.c_str());
+  g_money_mode = share <= proto::kLastMoneyMode ? static_cast<uint8_t>(share) : proto::kMoneySeparate;
+  g_follow = GetPrivateProfileIntW(L"Lobby", L"Follow", 1, ini.c_str()) != 0;
+  g_lock = GetPrivateProfileIntW(L"Lobby", L"LockPaintings", 1, ini.c_str()) != 0;
+  LoadPaintings();
+  LOG_INFO("[side] options: show the other player's actions %d, money %s, follow the host %d, joiner's paintings "
+           "locked %d",
+           g_show_actions.load(), money::ModeName(g_money_mode), g_follow.load(), g_lock.load());
+}
+void Save(const wchar_t* section, const wchar_t* key, int value) {
+  if (!WritePrivateProfileStringW(section, key, std::to_wstring(value).c_str(), IniPath().c_str()))
+    LOG_WARN("[side] could not save an option to the ini");
+}
+
+actions::Detector g_detector;  // sampler thread
+uint32_t g_sent_fires = 0, g_sent_other = 0, g_recv_actions = 0;
+
+}  // namespace
+
+void Tick(const PlayerSnapshot& s) {
+  static bool loaded = false;
+  if (!loaded) {
+    loaded = true;
+    LoadOptions();
+  }
+  if (!s.ue_ready) return;
+  if (!Resolve()) {
+    net::TakeSide();  // nothing can be done with them
+    return;
+  }
+  core::crash::last = "side.tick";
+  InstallUseHooks();
+  const net::Status ns = net::GetStatus();
+  const bool connected = ns.phase == net::Phase::Connected;
+  const ULONGLONG now = GetTickCount64();
+  const uint32_t now_ms = net::NowMs();
+  g_pc = s.has_pc ? s.pc : 0;
+  g_pawn = s.has_pawn ? s.pawn : 0;
+  g_we_host = ns.hosting;
+
+  // A new session: everything the other PC needs to know from the start, again.
+  static uint32_t session = 0;
+  static bool was_connected = false;
+  const bool fresh = connected && (!was_connected || ns.session != session);
+  if (fresh) {
+    session = ns.session;
+    g_connected = true;
+    g_detector.Reannounce();
+    {
+      std::lock_guard lock(g_mu);
+      g_shown = actions::Shown{};
+      ++g_shown_version;
+      g_ledger.Clear();
+      g_host_mode_known = false;
+      g_other_wallet = -1;
+      g_other_known = false;
+      g_other = lobby::Where{};
+      g_announce_money = true;
+    }
+    SendPlace();
+    if (ns.hosting && g_own.kind == proto::PlaceKind::Arena) SendGoing(g_own.arena);
+  } else if (!connected && was_connected) {
+    g_connected = false;
+    {
+      std::lock_guard lock(g_mu);
+      g_shown = actions::Shown{};
+      ++g_shown_version;
+      g_ledger.Clear();
+      g_other_known = false;
+    }
+    Exec(g_follow_run.Cancel("the connection ended"), {});
+    g_host_goal_known = false;
+    SetNotice("");
+    SetFollowText("");
+  }
+  was_connected = connected;
+  g_connected = connected;
+
+  // Our own weapons.
+  const actions::Sample sample = ReadSample(s);
+  for (const auto& o : g_detector.Update(sample, now_ms)) {
+    if (!connected) continue;
+    net::SendGame(proto::Encode(o.action), o.reliable);
+    ++(o.action.kind == proto::ActionKind::Fire ? g_sent_fires : g_sent_other);
+    if (o.action.kind != proto::ActionKind::Fire)
+      LOG_INFO("[side] sent: %s %s", o.action.kind == proto::ActionKind::Equip    ? "we hold"
+                                     : o.action.kind == proto::ActionKind::Reload ? "we reload"
+                                     : o.action.kind == proto::ActionKind::Melee  ? "we swing"
+                                                                                  : "we cast",
+               o.action.weapon.empty() ? "(nothing)" : o.action.weapon.c_str());
+  }
+
+  // Where we are, and what we use.
+  UpdatePlace(s, now);
+  const UseState use = ReadUse(s);
+  TrackUse(s, use, now);
+
+  // What the other PC says.
+  for (const auto& m : net::TakeSide()) {
+    const auto type = proto::PeekType(m.data(), m.size());
+    if (!type || !connected) continue;
+    switch (*type) {
+      case proto::Type::Action: {
+        proto::Action a;
+        if (!proto::Decode(m.data(), m.size(), a)) break;
+        ++g_recv_actions;
+        {
+          std::lock_guard lock(g_mu);
+          g_shown.Apply(a, m.recv_ms);
+          ++g_shown_version;
+        }
+        if (a.kind != proto::ActionKind::Fire)
+          LOG_INFO("[side] the other player %s %s", a.kind == proto::ActionKind::Equip    ? "holds"
+                                                    : a.kind == proto::ActionKind::Reload ? "reloads"
+                                                    : a.kind == proto::ActionKind::Melee  ? "swings"
+                                                                                          : "casts",
+                   a.weapon.empty() ? "(nothing)" : a.weapon.c_str());
+        break;
+      }
+      case proto::Type::Money: {
+        proto::Money mm;
+        if (proto::Decode(m.data(), m.size(), mm)) HandleMoney(mm, m.recv_ms);
+        break;
+      }
+      case proto::Type::Place: {
+        proto::Place p;
+        if (proto::Decode(m.data(), m.size(), p)) HandlePlace(p, ns.hosting);
+        break;
+      }
+      case proto::Type::Lobby: {
+        proto::Lobby l;
+        if (proto::Decode(m.data(), m.size(), l)) HandleLobby(l, ns.hosting, now_ms);
+        break;
+      }
+      default: break;
+    }
+  }
+
+  // Following the host through a painting.
+  MaybeFollow(connected, ns.hosting, now_ms);
+  if (g_follow_run.Busy()) {
+    const lobby::Cmd cmd = connected && g_follow ? g_follow_run.Tick(g_own, use.target, now_ms)
+                                                 : g_follow_run.Cancel("following was switched off");
+    Exec(cmd, g_follow_run.goal.spot);
+    if (g_follow_run.step == lobby::Step::Done)
+      SetFollowText("followed the host to arena " + g_follow_run.goal.arena);
+    else if (g_follow_run.step == lobby::Step::Failed)
+      SetFollowText("could not follow the host to arena " + g_follow_run.goal.arena + ": " + g_follow_run.why);
+  }
+
+  ResolveWantedGear();
+  ResolveMeleeClip(now);
+
+  // Money, 5 times a second, on the game thread.
+  static ULONGLONG next_money = 0;
+  if (r.wallet_ok && now >= next_money && !g_money_queued.exchange(true)) {
+    next_money = now + 200;
+    gt::Post(&MoneyStep);
+  }
+
+  // What the overlay shows.
+  std::lock_guard lock(g_mu);
+  Status& st = g_status;
+  st.sampling = sample.valid;
+  for (int h = 0; h < 3; ++h) {
+    st.own[h] = sample.valid && sample.hand[h].present ? actions::ShortName(sample.hand[h].archetype) : "";
+    st.other[h] = actions::ShortName(g_shown.weapon[h]);
+  }
+  st.sent_fires = g_sent_fires;
+  st.sent_other = g_sent_other;
+  st.recv_actions = g_recv_actions;
+  st.other_doing = connected ? actions::DoingName(g_shown.At(now_ms)) : "";
+  st.wallet_known = g_wallet_known;
+  st.wallet = g_balance;
+  st.other_wallet = connected ? g_other_wallet : -1;
+  st.mode = ModeNow();
+  st.mode_from_host = connected && !ns.hosting && g_host_mode_known && g_host_mode != g_money_mode;
+  st.mirrored = g_ledger.mirrored;
+  st.matched = g_ledger.matched;
+  st.refused = g_ledger.refused;
+  st.own_gained = g_ledger.own_gained;
+  st.last_added = g_last_added;
+  st.last_added_age_ms = g_last_added ? now_ms - g_last_added_ms : 0;
+  st.own_place = lobby::Describe(g_own, g_own_wave, g_own_waves);
+  st.other_place = connected && g_other_known ? lobby::Describe(g_other, g_other_wave) : "";
+  st.notice = g_notice;
+  st.follow = g_follow_text;
+  st.paintings_known = static_cast<int>(g_paintings.list.size());
+  st.last = g_last;
+}
+
+uint32_t ShownVersion() { return g_shown_version; }
+actions::Shown GetShown() {
+  std::lock_guard lock(g_mu);
+  return g_shown;
+}
+bool ShowActions() { return g_show_actions; }
+void SetShowActions(bool on) {
+  g_show_actions = on;
+  Save(L"Puppet", L"ShowActions", on);
+}
+
+bool GetGear(const std::string& weapon, Gear& out) {
+  if (weapon.empty()) return false;
+  std::lock_guard lock(g_mu);
+  const auto it = g_gear.find(weapon);
+  if (it != g_gear.end()) {
+    out = it->second;
+    return true;
+  }
+  if (std::find(g_gear_wanted.begin(), g_gear_wanted.end(), weapon) == g_gear_wanted.end() && g_gear_wanted.size() < 16)
+    g_gear_wanted.push_back(weapon);
+  return false;
+}
+MeleeClip GetMeleeClip() {
+  std::lock_guard lock(g_mu);
+  return g_melee_clip;
+}
+
+uint8_t MoneyMode() { return g_money_mode; }
+void SetMoneyMode(uint8_t m) {
+  if (m > proto::kLastMoneyMode) m = proto::kMoneySeparate;
+  g_money_mode = m;
+  Save(L"Money", L"Share", m);
+  std::lock_guard lock(g_mu);
+  g_announce_money = true;  // tell the other PC
+  g_ledger.Clear();
+}
+
+bool Follow() { return g_follow; }
+void SetFollow(bool on) {
+  g_follow = on;
+  Save(L"Lobby", L"Follow", on);
+}
+bool LockPaintings() { return g_lock; }
+void SetLockPaintings(bool on) {
+  g_lock = on;
+  Save(L"Lobby", L"LockPaintings", on);
+}
+
+Status GetStatus() {
+  std::lock_guard lock(g_mu);
+  return g_status;
+}
+
+}  // namespace it::game::side

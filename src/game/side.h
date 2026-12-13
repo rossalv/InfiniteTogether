@@ -54,6 +54,12 @@ MeleeClip GetMeleeClip();
 uint8_t MoneyMode();            // our own setting ([Money] Share), proto::kMoney*
 void SetMoneyMode(uint8_t m);   // saved to the ini
 
+// ---- lobby ----------------------------------------------------------------------------------
+bool Follow();              // [Lobby] Follow (default 1): as the joiner, take the painting the host took
+void SetFollow(bool on);
+bool LockPaintings();       // [Lobby] LockPaintings (default 1): as the joiner, known paintings only ask the host
+void SetLockPaintings(bool on);
+
 struct Status {
   // Actions.
   bool sampling = false;         // our own weapons are being read
@@ -74,6 +80,8 @@ struct Status {
   // Place.
   std::string own_place, other_place;  // "hub", "arena DLCA_ZEP_Game, wave 3", ...
   std::string notice;                  // e.g. the other player went into an arena
+  std::string follow;                  // what following the host is doing, or why it stopped
+  int paintings_known = 0;
   std::string last;                    // newest outcome worth showing
 };
 Status GetStatus();
