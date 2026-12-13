@@ -82,6 +82,10 @@ struct Res {
   const call::Function* start_use = nullptr;  // XPlayerController.StartUsingButtonUseTarget
   const call::Function* stop_use = nullptr;   // XPlayerController.StopUsingButtonUseTarget
   bool lobby_ok = false;
+  // The main menu: the menu level's game info and its screens (all optional).
+  uintptr_t menu_game_cls = 0, main_menu_cls = 0;  // XCore.XGameInfoMenu / XCore.XMainMenu
+  Prop press_start, intro_started, menu_screen, front_state, main_state;
+  uint32_t press_start_mask = 0, intro_mask = 0;
 } r;
 
 // Where `leaf` sits inside a weapon model: OwnerAnimationStates.<state>.GenericSingleAnimActionParameters.<leaf>.
@@ -193,6 +197,17 @@ bool Resolve() {
   } else {
     missing += std::string(missing.empty() ? "" : ", ") + "XCharacterDefinition.Money";
   }
+  // The main menu (optional; only the lobby panel's timing depends on it).
+  r.menu_game_cls = obj::FindByPath("XCore.XGameInfoMenu", "Class");
+  r.main_menu_cls = obj::FindByPath("XCore.XMainMenu", "Class");
+  if (r.menu_game_cls) {
+    if (!rf::FindBool(r.menu_game_cls, "bPressStartScreenComplete", r.press_start, r.press_start_mask)) r.press_start = Prop{};
+    if (!rf::FindBool(r.menu_game_cls, "bHasStartedIntroMatinee", r.intro_started, r.intro_mask)) r.intro_started = Prop{};
+    rf::FindProp(r.menu_game_cls, "MenuUtilityScreenInstance", r.menu_screen);
+  }
+  if (const uintptr_t util = obj::FindByPath("XCore.XMenuLevelUtilityScreen", "Class"))
+    rf::FindProp(util, "FrontEndMatineeState", r.front_state);
+  if (r.main_menu_cls) rf::FindProp(r.main_menu_cls, "MainMenuState", r.main_state);
   // Lobby.
   need(r.pc_cls, "ButtonUseTarget", r.use_target);
   need_bool(r.pc_cls, "bIsUsingButtonUseTarget", r.using_use, r.using_mask);
@@ -226,6 +241,26 @@ std::atomic<bool> g_show_actions{true}, g_flash{true}, g_follow{true}, g_lock{tr
 std::atomic<uint8_t> g_money_mode{proto::kMoneySharedIncome};
 std::atomic<uintptr_t> g_pc{0}, g_pawn{0};  // our own, as the sampler last saw them
 std::atomic<bool> g_connected{false}, g_we_host{false};
+
+// ---- the lobby panel: names and Ready ---------------------------------------------------------
+// Guarded by g_mu.
+std::string g_name;          // ours, as typed
+bool g_ready = false;
+bool g_tell_player = false;  // our name or Ready changed: the other PC is told on the next tick
+std::string g_other_name;
+bool g_other_ready = false, g_other_player_known = false;
+std::atomic<bool> g_panel{true};
+
+// What a name may hold on the wire: printable ASCII, no leading or trailing blanks.
+std::string CleanName(const std::string& in) {
+  std::string out;
+  for (char c : in)
+    if (c >= 0x20 && c <= 0x7E && out.size() < proto::kMaxPlayerName) out += c;
+  const size_t b = out.find_first_not_of(' ');
+  if (b == std::string::npos) return {};
+  return out.substr(b, out.find_last_not_of(' ') - b + 1);
+}
+
 
 void SetLast(const char* fmt, ...) {
   char buf[320];
@@ -739,6 +774,64 @@ std::vector<std::string> ScanLevels() {  // sampler thread; walks every object
   return out;
 }
 
+// The name of value `v` of a UEnum (UEnum.Names is the TArray<FName> after UField, docs/offsets.md).
+std::string EnumName(const char* path, uint8_t v) {
+  const uintptr_t type = obj::FindByPath(path, "Enum");
+  ue::TArrayRaw names{};
+  if (!obj::IsValid(type) || !core::SafeRead(type + 0x2C, names) || !names.data || v >= names.num || names.num > 255 ||
+      names.max < names.num)
+    return "?";
+  return ue::names::Get(ue::RI32(names.data + v * 8u));
+}
+
+// Whether the main menu itself is up. The menu level (XEntry_P) is also what the game passes
+// through on every full reload, and it starts on a "press any key" screen: neither is the
+// place for the lobby panel, which takes the mouse and the keyboard. The menu level's game
+// info says when its start screen is done (XGameInfoMenu.bPressStartScreenComplete). What
+// else it and its screens say is logged whenever it changes, to tell a reload from the menu
+// (not seen in the game yet). Sampler thread; walks every object.
+bool g_menu_up = false;       // guarded by g_mu
+ULONGLONG g_menu_since = 0;   // sampler thread: when the menu level was first seen this time
+bool ScanMenu(ULONGLONG now) {
+  if (!g_menu_since) g_menu_since = now;
+  uintptr_t game = 0;
+  int screens = 0;
+  uint8_t main_state = 0xFF;
+  for (uintptr_t o : obj::Snapshot()) {
+    if (!o) continue;
+    const uintptr_t cls = obj::ClassOf(o);
+    if (cls != r.menu_game_cls && cls != r.main_menu_cls) continue;
+    if (obj::NameOf(o).compare(0, 9, "Default__") == 0 || obj::NameOf(obj::Outermost(o)) != lobby::kMenuMap) continue;
+    if (cls == r.menu_game_cls) {
+      game = o;
+    } else {
+      ++screens;
+      if (r.main_state.offset > 0) core::SafeRead(o + static_cast<uintptr_t>(r.main_state.offset), main_state);
+    }
+  }
+  const bool known = game && r.press_start.offset > 0;
+  const bool pressed = known && Bit(game, r.press_start, r.press_start_mask);
+  const bool intro = game && r.intro_started.offset > 0 && Bit(game, r.intro_started, r.intro_mask);
+  const uintptr_t screen = game && r.menu_screen.offset > 0 ? ue::RPtr(game + static_cast<uintptr_t>(r.menu_screen.offset)) : 0;
+  uint8_t front = 0xFF;
+  if (obj::IsValid(screen) && r.front_state.offset > 0) core::SafeRead(screen + static_cast<uintptr_t>(r.front_state.offset), front);
+  // Without the game info's word: a menu level that has stayed for 25 s is not a reload.
+  const bool up = known ? pressed : now - g_menu_since >= 25000;
+  static int last_sig = -1;
+  const int sig = (known ? 1 : 0) | (pressed ? 2 : 0) | (intro ? 4 : 0) | (screen ? 8 : 0) | (front << 4) | (main_state << 12) |
+                  (screens << 20) | (up ? 1 << 28 : 0);
+  if (sig != last_sig) {
+    last_sig = sig;
+    LOG_INFO("[lobby] menu level: game info %s, start screen passed %d, intro started %d, utility screen %s, front-end "
+             "state %s, main menu screens %d (state %s) => main menu %s",
+             game ? "found" : "not found", pressed, intro, screen ? "there" : "none",
+             front == 0xFF ? "?" : EnumName("XCore.XUIUtils.EFrontEndMatineeState", front).c_str(), screens,
+             main_state == 0xFF ? "?" : EnumName("XCore.XMainMenu.EXMainMenuState", main_state).c_str(),
+             up ? "up" : "not up");
+  }
+  return up;
+}
+
 void LoadPaintings() {
   const std::wstring ini = IniPath();
   std::lock_guard lock(g_mu);
@@ -889,11 +982,23 @@ void UpdatePlace(const PlayerSnapshot& s, ULONGLONG now) {
   last_pc = s.has_pc;
   std::vector<std::string> levels;
   if (s.has_pc && s.map == lobby::kCitcMap) levels = ScanLevels();
+  {
+    const bool at_menu_level = s.has_pc && s.map == lobby::kMenuMap;
+    if (!at_menu_level) g_menu_since = 0;
+    const bool up = at_menu_level && ScanMenu(now);
+    std::lock_guard lock(g_mu);
+    g_menu_up = up;
+  }
   const lobby::Where w = lobby::Classify(s.has_pc, s.map, levels);
   if (w == g_own) return;
   if (w.kind == proto::PlaceKind::Hub) ++g_hub_visit;
   g_own = w;
   g_money_quiet_until = now + kMoneyQuietMs;
+  if (w.kind != proto::PlaceKind::Menu) {  // Ready is the lobby's: it ends when the game goes on
+    std::lock_guard lock(g_mu);
+    if (g_ready) g_tell_player = true;
+    g_ready = false;
+  }
   std::string list;
   for (const auto& l : levels) list += (list.empty() ? "" : " ") + l;
   LOG_INFO("[lobby] we are %s%s%s", lobby::Describe(w).c_str(), levels.empty() ? "" : "; levels loaded: ", list.c_str());
@@ -933,6 +1038,22 @@ void TrackUse(const PlayerSnapshot& s, const UseState& u, ULONGLONG now) {
   std::memcpy(g_last_use.spot.loc, s.location, sizeof(g_last_use.spot.loc));
   g_last_use.spot.pitch = u.pitch;
   g_last_use.spot.yaw = u.yaw;
+}
+
+void HandlePlayer(const proto::Player& m) {
+  bool changed = false;
+  {
+    std::lock_guard lock(g_mu);
+    const bool ready = (m.flags & proto::kPlayerReady) != 0;
+    changed = !g_other_player_known || ready != g_other_ready;
+    g_other_name = CleanName(m.name);
+    g_other_ready = ready;
+    g_other_player_known = true;
+  }
+  // The name itself stays out of the log.
+  if (changed)
+    LOG_INFO("[lobby] the other player (%s) is %s", m.name.empty() ? "no name given" : "name given",
+             (m.flags & proto::kPlayerReady) ? "ready" : "not ready");
 }
 
 void HandleLobby(const proto::Lobby& m, bool we_host, uint32_t now_ms) {
@@ -1069,6 +1190,15 @@ void LoadOptions() {
   g_money_mode = share <= proto::kLastMoneyMode ? static_cast<uint8_t>(share) : proto::kMoneySeparate;
   g_follow = GetPrivateProfileIntW(L"Lobby", L"Follow", 1, ini.c_str()) != 0;
   g_lock = GetPrivateProfileIntW(L"Lobby", L"LockPaintings", 1, ini.c_str()) != 0;
+  g_panel = GetPrivateProfileIntW(L"Lobby", L"Panel", 1, ini.c_str()) != 0;
+  {
+    wchar_t wide[64] = {};
+    GetPrivateProfileStringW(L"Lobby", L"Name", L"", wide, 64, ini.c_str());
+    std::string name;
+    for (const wchar_t* c = wide; *c; ++c) name += *c >= 0x20 && *c <= 0x7E ? static_cast<char>(*c) : '?';
+    std::lock_guard lock(g_mu);
+    g_name = CleanName(name);
+  }
   LoadPaintings();
   LOG_INFO("[side] options: show the other player's actions %d (muzzle flash %d), money %s, follow the host %d, "
            "joiner's paintings locked %d",
@@ -1129,6 +1259,11 @@ void Tick(const PlayerSnapshot& s) {
       g_other_known = false;
       g_other = lobby::Where{};
       g_announce_money = true;
+      g_other_player_known = false;
+      g_other_name.clear();
+      g_other_ready = false;
+      g_ready = false;
+      g_tell_player = true;
     }
     SendPlace();
     if (ns.hosting && g_own.kind == proto::PlaceKind::Arena) SendGoing(g_own.arena);
@@ -1141,6 +1276,10 @@ void Tick(const PlayerSnapshot& s) {
       g_ledger.Clear();
       g_own_held.clear();
       g_other_known = false;
+      g_other_player_known = false;
+      g_other_name.clear();
+      g_other_ready = false;
+      g_ready = false;
     }
     Exec(g_follow_run.Cancel("the connection ended"), {});
     g_host_goal_known = false;
@@ -1206,7 +1345,29 @@ void Tick(const PlayerSnapshot& s) {
         if (proto::Decode(m.data(), m.size(), l)) HandleLobby(l, ns.hosting, now_ms);
         break;
       }
+      case proto::Type::Player: {
+        proto::Player pl;
+        if (proto::Decode(m.data(), m.size(), pl)) HandlePlayer(pl);
+        break;
+      }
       default: break;
+    }
+  }
+
+  // Our name and Ready, when they changed.
+  if (connected) {
+    proto::Player me;
+    bool tell = false;
+    {
+      std::lock_guard lock(g_mu);
+      tell = g_tell_player;
+      g_tell_player = false;
+      me.name = g_name;
+      me.flags = g_ready ? proto::kPlayerReady : 0;
+    }
+    if (tell) {
+      Send(proto::Encode(me), true);
+      LOG_INFO("[lobby] told the other player: we are %s", me.flags ? "ready" : "not ready");
     }
   }
 
@@ -1259,6 +1420,14 @@ void Tick(const PlayerSnapshot& s) {
   st.other_place = connected && g_other_known ? lobby::Describe(g_other, g_other_wave) : "";
   st.notice = g_notice;
   st.follow = g_follow_text;
+  st.own_name = g_name;
+  st.other_name = connected ? g_other_name : "";
+  st.own_ready = g_ready;
+  st.other_ready = connected && g_other_ready;
+  st.other_player_known = connected && g_other_player_known;
+  st.own_kind = g_own.kind;
+  st.menu_up = g_menu_up && g_own.kind == proto::PlaceKind::Menu;
+  st.other_kind = connected && g_other_known ? g_other.kind : proto::PlaceKind::Unknown;
   st.notice_tick = g_notice_tick;
   st.follow_tick = g_follow_tick;
   st.paintings_known = static_cast<int>(g_paintings.list.size());
@@ -1306,6 +1475,34 @@ void SetMoneyMode(uint8_t m) {
   std::lock_guard lock(g_mu);
   g_announce_money = true;  // tell the other PC
   g_ledger.Clear();
+}
+
+std::string PlayerName() {
+  std::lock_guard lock(g_mu);
+  return g_name;
+}
+void SetPlayerName(const std::string& name) {
+  const std::string clean = CleanName(name);
+  {
+    std::lock_guard lock(g_mu);
+    if (clean == g_name) return;
+    g_name = clean;
+    g_tell_player = true;
+  }
+  const std::wstring wide(clean.begin(), clean.end());  // ASCII only
+  if (!WritePrivateProfileStringW(L"Lobby", L"Name", wide.c_str(), IniPath().c_str()))
+    LOG_WARN("[side] could not save [Lobby] Name");
+}
+void SetReady(bool ready) {
+  std::lock_guard lock(g_mu);
+  if (ready == g_ready) return;
+  g_ready = ready;
+  g_tell_player = true;
+}
+bool LobbyPanel() { return g_panel; }
+void SetLobbyPanel(bool on) {
+  g_panel = on;
+  Save(L"Lobby", L"Panel", on);
 }
 
 bool Follow() { return g_follow; }

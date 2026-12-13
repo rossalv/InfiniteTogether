@@ -397,6 +397,20 @@ bool Decode(const uint8_t* data, size_t size, Money& out) {
          r.I32(out.delta) && r.I32(out.balance) && out.balance >= -1 && r.Done();
 }
 
+std::vector<uint8_t> Encode(const Player& m) {
+  Writer w(Type::Player);
+  w.Str(m.name.size() > kMaxPlayerName ? m.name.substr(0, kMaxPlayerName) : m.name);
+  w.U8(static_cast<uint8_t>(m.flags & kPlayerFlagsMask));
+  return w.Take();
+}
+bool Decode(const uint8_t* data, size_t size, Player& out) {
+  Reader r(data, size);
+  if (!r.Header(Type::Player) || !r.Str(out.name) || out.name.size() > kMaxPlayerName || !r.U8(out.flags) ||
+      (out.flags & ~kPlayerFlagsMask))
+    return false;
+  return r.Done();
+}
+
 std::vector<uint8_t> Encode(const Place& m) {
   Writer w(Type::Place);
   w.U8(static_cast<uint8_t>(m.kind));

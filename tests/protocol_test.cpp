@@ -378,6 +378,30 @@ int main() {
     past[4] = static_cast<uint8_t>(kLastType + 1);
     CHECK(!PeekType(past.data(), past.size()));
   }
+  {  // Protocol 8: a player in the lobby.
+    Player a{"Booker", kPlayerReady};
+    const auto b = Encode(a);
+    Player c;
+    CHECK(PeekType(b.data(), b.size()) == Type::Player);
+    CHECK(Decode(b.data(), b.size(), c) && c.name == "Booker" && c.flags == kPlayerReady);
+    CHECK(Truncations<Player>(b));
+    const auto none = Encode(Player{});
+    CHECK(Decode(none.data(), none.size(), c) && c.name.empty() && c.flags == 0);
+    // A longer name is cut when it is sent; one that arrives longer is refused.
+    const auto cut = Encode(Player{std::string(40, 'x'), 0});
+    CHECK(Decode(cut.data(), cut.size(), c) && c.name == std::string(kMaxPlayerName, 'x'));
+    std::vector<uint8_t> longer = cut;
+    longer[5] = static_cast<uint8_t>(kMaxPlayerName + 1);
+    longer.insert(longer.begin() + 6, 'x');
+    CHECK(!Decode(longer.data(), longer.size(), c));
+    // Unknown flag bits are refused; control characters in a name arrive as '?'.
+    std::vector<uint8_t> bad = b;
+    bad.back() = 2;
+    CHECK(!Decode(bad.data(), bad.size(), c));
+    const auto odd = Encode(Player{std::string("A\x01" "B"), 0});
+    CHECK(Decode(odd.data(), odd.size(), c) && c.name == "A?B");
+    CHECK(Type::Player == static_cast<Type>(kLastType));
+  }
   {  // Protocol 8: going to an arena together.
     Lobby a;
     a.kind = LobbyKind::Going;
@@ -410,7 +434,7 @@ int main() {
     nf.loc[2] = std::nanf("");
     const auto bnf = Encode(nf);
     CHECK(!Decode(bnf.data(), bnf.size(), c));
-    CHECK(Type::Lobby > kFirstSideType && static_cast<uint8_t>(Type::Lobby) == kLastType);
+    CHECK(Type::Lobby > kFirstSideType && static_cast<uint8_t>(Type::Lobby) < kLastType);
   }
   {
     Hello h;

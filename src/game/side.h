@@ -63,7 +63,20 @@ void SetFollow(bool on);
 bool LockPaintings();       // [Lobby] LockPaintings (default 1): as the joiner, known paintings only ask the host
 void SetLockPaintings(bool on);
 
+// The mod's lobby panel at the main menu (ui/overlay.cpp): each player's name and Ready.
+std::string PlayerName();                      // ours, as typed ([Lobby] Name; "" = none)
+void SetPlayerName(const std::string& name);   // printable ASCII, at most proto::kMaxPlayerName; saved
+void SetReady(bool ready);                     // ours; the other PC is told
+bool LobbyPanel();          // [Lobby] Panel (default 1): the panel opens by itself at the main menu
+void SetLobbyPanel(bool on);
+
 struct Status {
+  // The lobby's players.
+  std::string own_name, other_name;
+  bool own_ready = false, other_ready = false;
+  bool other_player_known = false;  // the other PC has told its name and Ready
+  bool menu_up = false;             // we are at the main menu itself (past the start screen, not on a load)
+  net::proto::PlaceKind own_kind = net::proto::PlaceKind::Unknown, other_kind = net::proto::PlaceKind::Unknown;
   // Actions.
   bool sampling = false;         // our own weapons are being read
   std::string own[3];            // what we hold, short names

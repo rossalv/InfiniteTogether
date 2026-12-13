@@ -45,8 +45,9 @@ enum class Type : uint8_t {
   Money = 13,   // reliable: what the sender's wallet gained or spent
   Place = 14,   // reliable: which part of the game the sender is in (hub, an arena)
   Lobby = 15,   // reliable: going to an arena together (game/lobby.h)
+  Player = 16,  // reliable: the sender's player in the lobby: its name, and whether it is ready
 };
-inline constexpr uint8_t kLastType = 15;
+inline constexpr uint8_t kLastType = 16;
 inline constexpr Type kFirstSideType = Type::Action;
 
 // Both sides send Hello on connect; each side validates the other's.
@@ -278,6 +279,18 @@ struct Lobby {
   int32_t pitch = 0, yaw = 0;  // where it looked (UE units)
 };
 
+// The sender's player as the lobby shows it. The name is what that player typed into the mod's
+// lobby panel ([Lobby] Name in the ini; empty = none given), never an account name.
+inline constexpr size_t kMaxPlayerName = 20;
+inline constexpr uint8_t kPlayerReady = 1;      // pressed Ready in the lobby panel
+inline constexpr uint8_t kPlayerFlagsMask = 1;
+struct Player {
+  std::string name;
+  uint8_t flags = 0;
+};
+
+std::vector<uint8_t> Encode(const Player& m);
+bool Decode(const uint8_t* data, size_t size, Player& out);
 std::vector<uint8_t> Encode(const Action& m);
 std::vector<uint8_t> Encode(const Money& m);
 std::vector<uint8_t> Encode(const Place& m);

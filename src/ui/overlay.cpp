@@ -59,7 +59,30 @@ void DrawBadge() {
   const ULONGLONG tick = GetTickCount64();
   const bool notice = side.connected && !side.notice.empty() && tick - side.notice_tick < 15000;
   const bool follow = side.connected && !side.follow.empty() && tick - side.follow_tick < 15000;
-  if (!mismatch && !startup && !notice && !follow) return;
+  // Waves start per player: say when one of the two is waiting for the other.
+  // Only while both are in an arena, and only once it has lasted (a wave ends on both PCs within
+  // a moment of each other).
+  const char* wave_hint = nullptr;
+  {
+    static int held = 0;          // 1 = they started, 2 = we started
+    static ULONGLONG since = 0;
+    int now_state = 0;
+    if (side.connected && side.own_kind == net::proto::PlaceKind::Arena &&
+        side.other_kind == net::proto::PlaceKind::Arena) {
+      const auto cs = game::combat::GetStatus();
+      if (cs.role != "off" && cs.game.known && cs.other_game.known && cs.game.active != cs.other_game.active)
+        now_state = cs.other_game.active ? 1 : 2;
+    }
+    if (now_state != held) {
+      held = now_state;
+      since = tick;
+    }
+    if (held && tick - since >= 1500)
+      wave_hint = held == 1 ? "The other player has started the wave: start yours (Enter on the box, or F at the "
+                              "armory door)"
+                            : "Waiting for the other player to start the wave";
+  }
+  if (!mismatch && !startup && !notice && !follow && !wave_hint) return;
   ImGui::SetNextWindowPos({10, 10});
   ImGui::SetNextWindowBgAlpha(0.6f);
   ImGui::Begin("##it_badge", nullptr,
@@ -72,6 +95,7 @@ void DrawBadge() {
     ImGui::Text("InfiniteTogether loaded - F8 for overlay");
   if (notice) ImGui::TextColored({1.f, 0.8f, 0.3f, 1.f}, "Co-op: %s", side.notice.c_str());
   if (follow) ImGui::Text("Co-op: %s", side.follow.c_str());
+  if (wave_hint) ImGui::TextColored({1.f, 0.8f, 0.3f, 1.f}, "Co-op: %s", wave_hint);
   ImGui::End();
 }
 
@@ -461,28 +485,26 @@ void SaveNetSettings(const char* host, int port) {
   WritePrivateProfileStringW(L"Net", L"Port", std::to_wstring(port).c_str(), ini.c_str());
 }
 
-void DrawNetTab() {
-  static char host_buf[128] = "";
-  static int port = net::kDefaultPort;
+void OpenLobbyByHand();  // below, with the lobby panel
+
+// The Host/Join boxes, shared by the Net tab and the lobby panel (render thread only).
+char g_host_buf[128] = "";
+int g_port = net::kDefaultPort;
+void EnsureNetSettings() {
   static bool loaded = false;
-  if (!loaded) {
-    LoadNetSettings(host_buf, sizeof(host_buf), port);
-    loaded = true;
-  }
-  const net::Status st = net::GetStatus();
+  if (loaded) return;
+  loaded = true;
+  LoadNetSettings(g_host_buf, sizeof(g_host_buf), g_port);
+}
+
+// Host / address / Join / Disconnect, as one row group.
+void DrawHostJoin(const net::Status& st) {
+  char* host_buf = g_host_buf;
+  int& port = g_port;
   const bool idle = st.phase == net::Phase::Idle || st.phase == net::Phase::Error;
-
-  const ImVec4 col = st.phase == net::Phase::Connected ? kGreen
-                     : st.phase == net::Phase::Error   ? kRed
-                     : st.phase == net::Phase::Idle    ? ImVec4{0.9f, 0.9f, 0.9f, 1.f}
-                                                       : kYellow;
-  ImGui::TextColored(col, "State: %s", net::PhaseName(st.phase));
-  if (!st.detail.empty()) ImGui::TextWrapped("%s", st.detail.c_str());
-  ImGui::Separator();
-
   ImGui::BeginDisabled(!idle);
   ImGui::SetNextItemWidth(220);
-  ImGui::InputText("Host IP or name", host_buf, sizeof(host_buf));
+  ImGui::InputText("Host IP or name", host_buf, sizeof(g_host_buf));
   ImGui::SameLine();
   ImGui::SetNextItemWidth(90);
   if (ImGui::InputInt("Port", &port, 0)) port = port < 1 ? 1 : (port > 65535 ? 65535 : port);
@@ -504,6 +526,23 @@ void DrawNetTab() {
   ImGui::BeginDisabled(st.phase == net::Phase::Idle);
   if (ImGui::Button("Disconnect")) net::Disconnect();
   ImGui::EndDisabled();
+}
+
+void DrawNetTab() {
+  EnsureNetSettings();
+  const net::Status st = net::GetStatus();
+
+  const ImVec4 col = st.phase == net::Phase::Connected ? kGreen
+                     : st.phase == net::Phase::Error   ? kRed
+                     : st.phase == net::Phase::Idle    ? ImVec4{0.9f, 0.9f, 0.9f, 1.f}
+                                                       : kYellow;
+  ImGui::TextColored(col, "State: %s", net::PhaseName(st.phase));
+  if (!st.detail.empty()) ImGui::TextWrapped("%s", st.detail.c_str());
+  ImGui::Separator();
+
+  DrawHostJoin(st);
+  ImGui::SameLine();
+  if (ImGui::Button("Open the lobby panel")) OpenLobbyByHand();
   ImGui::TextDisabled("Host listens on all interfaces (Windows may ask to allow the game "
                       "through the firewall once).");
   ImGui::Separator();
@@ -543,6 +582,151 @@ void DrawNetTab() {
   DrawAddresses();
 }
 
+// ---- the lobby panel (0.10.0) -----------------------------------------------------------------
+// The mod's own lobby, drawn like the overlay, which opens by itself at the game's main menu:
+// Host and Join with the remembered address, both players with their names, and Ready. While
+// it is open it has the mouse and the keyboard, exactly like the overlay (ui::IsVisible), so
+// the game's menu waits behind it until it is closed.
+std::atomic<bool> g_lobby{false};
+bool g_lobby_by_hand = false;  // render thread: the player opened it from the overlay; it stays until closed
+
+void SetLobbyOpen(bool open) {
+  if (g_lobby == open) return;
+  g_lobby = open;
+  ImGui::GetIO().MouseDrawCursor = g_visible || g_lobby;
+  LOG_INFO("Lobby panel %s", open ? "shown" : "hidden");
+}
+
+void OpenLobbyByHand() {  // from the overlay: the panel takes its place
+  g_visible = false;
+  SetLobbyOpen(true);
+  g_lobby_by_hand = true;
+}
+
+const char* PlaceText(net::proto::PlaceKind kind) {
+  switch (kind) {
+    case net::proto::PlaceKind::Menu: return "in the main menu";
+    case net::proto::PlaceKind::Hub: return "in the Clash in the Clouds hub";
+    case net::proto::PlaceKind::Arena: return "in an arena";
+    case net::proto::PlaceKind::Loading: return "loading";
+    default: return "";
+  }
+}
+
+// Opens the panel once per arrival at the main menu; closes it when the game leaves the menu.
+void UpdateLobbyPanel(const game::side::Status& st) {
+  static bool was_up = false;
+  if (!g_lobby) g_lobby_by_hand = false;
+  if (!st.menu_up) {
+    if (g_lobby && !g_lobby_by_hand) SetLobbyOpen(false);
+  } else if (!was_up && !g_visible && game::side::LobbyPanel()) {
+    SetLobbyOpen(true);  // once per arrival: after the player closed it, it stays closed
+  }
+  was_up = st.menu_up;
+}
+
+void DrawLobbyPanel(const game::side::Status& side) {
+  namespace gs = game::side;
+  EnsureNetSettings();
+  const net::Status st = net::GetStatus();
+  const bool connected = st.phase == net::Phase::Connected;
+  const ImGuiViewport* vp = ImGui::GetMainViewport();
+  ImGui::SetNextWindowPos({vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f},
+                          ImGuiCond_Appearing, {0.5f, 0.5f});
+  ImGui::SetNextWindowSize({640, 0}, ImGuiCond_Appearing);
+  bool open = true;
+  if (ImGui::Begin("InfiniteTogether - co-op lobby", &open,
+                   ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
+    // Our name (typed here; nothing is read from an account).
+    static char name_buf[32] = "";
+    static bool name_loaded = false;
+    if (!name_loaded) {
+      name_loaded = true;
+      std::snprintf(name_buf, sizeof(name_buf), "%s", gs::PlayerName().c_str());
+    }
+    ImGui::SetNextItemWidth(220);
+    ImGui::InputText("Your name (shown to the other player)", name_buf, sizeof(name_buf));
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+      gs::SetPlayerName(name_buf);
+      std::snprintf(name_buf, sizeof(name_buf), "%s", gs::PlayerName().c_str());
+    }
+    ImGui::Separator();
+
+    // Host or join.
+    const ImVec4 col = connected                         ? kGreen
+                       : st.phase == net::Phase::Error   ? kRed
+                       : st.phase == net::Phase::Idle    ? ImVec4{0.9f, 0.9f, 0.9f, 1.f}
+                                                         : kYellow;
+    ImGui::TextColored(col, "%s", st.phase == net::Phase::Idle ? "Not connected: one player hosts, the other joins"
+                                                               : net::PhaseName(st.phase));
+    if (!st.detail.empty()) ImGui::TextWrapped("%s", st.detail.c_str());
+    DrawHostJoin(st);
+    if (!connected) {
+      ImGui::TextDisabled("To host: press Host and give the other player one of the addresses below.");
+      ImGui::TextDisabled("To join: type the host's address (it is remembered) and press Join.");
+      DrawAddresses();
+    }
+    ImGui::Separator();
+
+    // The two players.
+    const bool we_host = st.hosting;
+    const std::string me = side.own_name.empty() ? std::string("(no name)") : side.own_name;
+    if (ImGui::BeginTable("##players", 4, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
+      ImGui::TableNextRow();
+      ImGui::TableNextColumn();
+      ImGui::TextUnformatted(!connected ? "You" : we_host ? "Host (you)" : "Joiner (you)");
+      ImGui::TableNextColumn();
+      ImGui::TextUnformatted(me.c_str());
+      ImGui::TableNextColumn();
+      ImGui::TextColored(side.own_ready ? kGreen : kYellow, "%s", side.own_ready ? "ready" : "not ready");
+      ImGui::TableNextColumn();
+      ImGui::TextUnformatted(PlaceText(side.own_kind));
+      ImGui::TableNextRow();
+      ImGui::TableNextColumn();
+      ImGui::TextUnformatted(!connected ? "Other player" : we_host ? "Joiner" : "Host");
+      ImGui::TableNextColumn();
+      if (!connected)
+        ImGui::TextDisabled("not connected");
+      else
+        ImGui::TextUnformatted(!side.other_player_known ? "..." : side.other_name.empty() ? "(no name)"
+                                                                                           : side.other_name.c_str());
+      ImGui::TableNextColumn();
+      if (connected)
+        ImGui::TextColored(side.other_ready ? kGreen : kYellow, "%s", side.other_ready ? "ready" : "not ready");
+      ImGui::TableNextColumn();
+      if (connected) ImGui::TextUnformatted(PlaceText(side.other_kind));
+      ImGui::EndTable();
+    }
+    ImGui::BeginDisabled(!connected);
+    if (ImGui::Button(side.own_ready ? "Not ready" : "Ready", {120, 0})) gs::SetReady(!side.own_ready);
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (!connected) {
+      ImGui::TextDisabled("Ready can be pressed once you are connected.");
+    } else if (side.own_ready && side.other_ready) {
+      ImGui::TextColored(kGreen, "Both players are ready.");
+      ImGui::TextWrapped(we_host ? "Close this panel and choose Downloadable Content > Clash in the Clouds. The other "
+                                   "player is told to do the same, and follows you into every arena you enter."
+                                 : "Close this panel. When the host has started Clash in the Clouds you are told in the "
+                                   "top left corner: choose Downloadable Content > Clash in the Clouds too. From the hub "
+                                   "on, you follow the host into every arena by yourself.");
+    } else {
+      ImGui::TextUnformatted(side.own_ready ? "Waiting for the other player to be ready." : "Press Ready when you are.");
+    }
+    if (!side.notice.empty()) ImGui::TextColored(kYellow, "%s", side.notice.c_str());
+    ImGui::Separator();
+
+    bool panel = gs::LobbyPanel();
+    if (ImGui::Checkbox("Show this lobby at the main menu", &panel)) gs::SetLobbyPanel(panel);
+    ImGui::SameLine();
+    if (ImGui::Button("Close and use the game's menu")) open = false;
+    ImGui::TextDisabled("Esc closes this too. F8 opens the mod's full overlay (everything else is there).");
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !ImGui::IsAnyItemActive()) open = false;
+  }
+  ImGui::End();
+  if (!open) SetLobbyOpen(false);
+}
+
 void DrawLogTab() {
   ImGui::Text("Log (%zu lines)", core::log::Count());
   ImGui::SameLine();
@@ -563,13 +747,26 @@ void DrawLogTab() {
 }  // namespace
 
 Status& GetStatus() { return g_status; }
-bool IsVisible() { return g_visible; }
-void Toggle() {
-  g_visible = !g_visible;
-  ImGui::GetIO().MouseDrawCursor = g_visible;
+bool IsVisible() { return g_visible || g_lobby; }
+void Toggle() {  // F8
+  if (g_lobby) {  // from the lobby panel: on to the full overlay
+    g_lobby = false;
+    g_visible = true;
+  } else {
+    g_visible = !g_visible;
+  }
+  ImGui::GetIO().MouseDrawCursor = g_visible || g_lobby;
 }
 
 void Draw() {
+  {
+    const game::side::Status side = game::side::GetStatus();
+    UpdateLobbyPanel(side);
+    if (!g_visible && g_lobby) {
+      DrawLobbyPanel(side);
+      return;
+    }
+  }
   if (!g_visible) {
     DrawBadge();
     return;
