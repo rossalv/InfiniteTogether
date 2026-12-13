@@ -30,6 +30,19 @@
 #              host's player in floating section 1 and then says 1 itself, which the host sees
 #   wavewait   join --wave-wait 5 --shoot 120 (0.9.3): its game counter says "wave 0 of 0, not
 #              active" for 5 s and it sends no hit in that time; then wave 1 of 15 and the hits
+#   actions    (protocol 8) host --weapon/--vigor --fire 8 with reload, melee and cast timers vs
+#              join --weapon --fire 2: each sees what the other holds, its shots and its actions
+#   money      host --earn 50 --earn-every 3 vs a plain join: the join adds each 50 after the
+#              grace time (shared income); the host adds nothing
+#   moneymatch the same host vs join --echo-income (both games pay the same event): both match
+#              it and neither adds anything
+#   moneysep   host --money-mode 0 vs a join that would share: the host's setting rules, nothing
+#              is told or added
+#   lobby      both in the main menu with names; both press Ready; the host goes on to the hub:
+#              each sees the other's name, Ready and place, and Ready ends when the host leaves
+#   going      host --place-then arena:zep --going <painting> vs join in the hub: the join gets
+#              the painting, follows after 3 s, and the host sees it in the arena
+#   ask        join --ask zep: the host is asked for the arena
 #   reject     join --hash 000...: the exe mismatch is rejected, the host keeps listening
 #
 # Environment: IT_PAIR_ARCH (i686 = the game's bitness, default; or x86_64), IT_PAIR_PORT
@@ -39,7 +52,8 @@
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
-SCENARIOS=(connect wave ownership restart death request hostrequest gait nogait section player wavewait reject)
+SCENARIOS=(connect wave ownership restart death request hostrequest gait nogait section player wavewait
+           actions money moneymatch moneysep lobby going ask reject)
 ARCH="${IT_PAIR_ARCH:-i686}"
 PORT="${IT_PAIR_PORT:-7777}"
 FP="${FAKEPEER:-$OUT/fakepeer/$ARCH/fakepeer.exe}"
@@ -333,6 +347,111 @@ sc_wavewait() {
   if [[ -n "$first_hit" && -n "$run_line" && "$first_hit" -gt "$run_line" ]]; then ok "join holds its hits until its wave runs"
   else bad "join holds its hits until its wave runs" "first hit at line ${first_hit:-none}, wave runs at line ${run_line:-none}"; fi
   expect_num "host: 5 killed by the client in the end" "$(cnt "$H" '^death  #[0-9]+ killed by the client$')" -eq 5
+}
+
+# ---- protocol 8: the players' own side ---------------------------------------------------------
+MG="PreCoalescedItemAssets.MachineGunFounder"
+PISTOL="PreCoalescedItemAssets.PistolFounder"
+KISS="PreCoalescedItemAssets.Plasmid_DevilsKiss"
+PAINTING='DLCA_HUB_Gallery_Game.TheWorld.PersistentLevel.XReactiveInterpActor_12|0|49790.0|-16721.0|5380.0|-300|32768'
+total() {  # file regex-with-one-group: the number in the "side   totals" line
+  grep -E '^side   totals: ' "$1" | tail -n 1 | sed -nE "s/.*$2.*/\1/p" | grep . || echo -1
+}
+
+sc_actions() {
+  run_pair 20 14 --weapon "$MG" --vigor "$KISS" --fire 8 --reload-every 3 --melee-every 4 --cast-every 5 -- \
+    --weapon "$PISTOL" --fire 2 || return 0
+  expect_rc 0 0
+  expect "$J" "^action the other player holds $MG \\(hand 0\\)\$" "join: the host holds the machine gun"
+  expect "$J" "^action the other player holds $KISS \\(hand 1\\)\$" "join: the host holds the vigor in the left hand"
+  expect "$H" "^action the other player holds $PISTOL \\(hand 0\\)\$" "host: the join holds the pistol"
+  expect "$H" '^action the other player holds \(nothing\) \(hand 1\)$' "host: the join's left hand is empty"
+  expect "$J" "^action the other player reloads $MG \\(hand 0\\)\$" "join sees the host reload"
+  expect "$J" '^action the other player swings \(nothing\) \(hand 2\)$' "join sees the host swing"
+  expect "$J" "^action the other player casts $KISS \\(hand 1\\)\$" "join sees the host cast"
+  # 8 shots a second from 3 s after connecting, for about 8 s (unreliable: most arrive on loopback).
+  expect_num "join: the host's shots seen" "$(total "$J" 'shots seen ([0-9]+)')" -ge 40
+  expect_num "host: the join's shots seen" "$(total "$H" 'shots seen ([0-9]+)')" -ge 8
+  expect_none "$J" '^(money  \+|lobby  )' "join: no money added and no lobby news in this scenario"
+}
+
+sc_money() {
+  run_pair 22 16 --wallet 500 --earn 50 --earn-every 3 -- --wallet 200 || return 0
+  expect_rc 0 0
+  expect "$J" '^money  the other player.s wallet 500 \(change \+0, their setting shared income\)$' "join is told the host's wallet"
+  expect "$H" '^money  the other player.s wallet 200 \(change \+0, their setting shared income\)$' "host is told the join's wallet"
+  expect "$J" '^money  the other player.s wallet 550 \(change \+50, ' "join is told the host's income"
+  expect "$J" '^money  \+50 from the other player.s income \(our wallet 250; ' "join adds it after the grace time"
+  expect_num "join: mirrored in the end" "$(total "$J" 'mirrored ([0-9]+)')" -ge 150
+  expect_num "join: nothing matched" "$(total "$J" 'income matched ([0-9]+)')" -eq 0
+  expect_num "host: nothing mirrored (the join earned nothing)" "$(total "$H" 'mirrored ([0-9]+)')" -eq 0
+  expect_none "$H" '^money  \+' "host adds nothing"
+  # The join's own additions are not income: the host is told the new wallet with change 0.
+  expect "$H" '^money  the other player.s wallet 250 \(change \+0, ' "host is told the join's new wallet, not as income"
+}
+
+sc_moneymatch() {
+  run_pair 22 16 --wallet 500 --earn 50 --earn-every 3 -- --wallet 200 --echo-income || return 0
+  expect_rc 0 0
+  expect "$J" '^money  --echo-income: our game paid the same 50 \(our wallet 250\)$' "join's own game pays the same"
+  expect "$H" '^money  the other player.s wallet 250 \(change \+50, ' "host is told the join's income"
+  expect_num "join: matched in the end" "$(total "$J" 'income matched ([0-9]+)')" -ge 150
+  expect_num "host: matched in the end" "$(total "$H" 'income matched ([0-9]+)')" -ge 150
+  expect_num "join: nothing mirrored" "$(total "$J" 'mirrored ([0-9]+)')" -eq 0
+  expect_num "host: nothing mirrored" "$(total "$H" 'mirrored ([0-9]+)')" -eq 0
+  expect_none "$H" '^money  \+' "host adds nothing"
+  expect_none "$J" '^money  \+' "join adds nothing"
+}
+
+sc_moneysep() {
+  run_pair 20 14 --money-mode 0 --wallet 500 --earn 50 --earn-every 3 -- --money-mode 1 --wallet 200 --earn 30 --earn-every 3 || return 0
+  expect_rc 0 0
+  expect "$J" '^money  the host.s setting rules: separate$' "join takes the host's setting"
+  expect "$H" '^money  --earn: our game paid 50 \(our wallet 550\); not shared$' "host's income is not shared"
+  expect "$J" '^money  --earn: our game paid 30 \(our wallet 230\); not shared$' "join's income is not shared either"
+  expect_none "$H" '^money  the other player.s wallet [0-9]+ \(change \+[1-9]' "host is told no income"
+  expect_none "$J" '^money  the other player.s wallet [0-9]+ \(change \+[1-9]' "join is told no income"
+  expect_num "host: nothing mirrored" "$(total "$H" 'mirrored ([0-9]+)')" -eq 0
+  expect_num "join: nothing mirrored" "$(total "$J" 'mirrored ([0-9]+)')" -eq 0
+}
+
+sc_lobby() {
+  run_pair 24 18 --place menu --name Booker --ready-after 2 --place-then 14:hub -- --place menu --name Liz --ready-after 3 || return 0
+  expect_rc 0 0
+  expect "$J" "^player the other player is called 'Booker' and is not ready\$" "join sees the host's name"
+  expect "$H" "^player the other player is called 'Liz' and is not ready\$" "host sees the join's name"
+  expect "$J" "^player the other player is called 'Booker' and is ready\$" "join sees the host press Ready"
+  expect "$H" "^player the other player is called 'Liz' and is ready\$" "host sees the join press Ready"
+  expect "$J" '^place  the other player is in the main menu$' "join: the host is in the main menu"
+  expect "$H" '^place  the other player is in the main menu$' "host: the join is in the main menu"
+  expect "$J" '\| remote XEntry_P pos ' "join: the host's State says the menu map"
+  expect "$J" '^place  the other player is in the hub$' "join is told when the host goes on to the hub"
+  # Ready is the lobby's: leaving the menu ends it, and the join is told.
+  local ready_line gone_line
+  ready_line=$(grep -nE "^player the other player is called 'Booker' and is ready" "$J" | head -1 | cut -d: -f1)
+  gone_line=$(grep -nE "^player the other player is called 'Booker' and is not ready" "$J" | tail -1 | cut -d: -f1)
+  if [[ -n "$ready_line" && -n "$gone_line" && "$gone_line" -gt "$ready_line" ]]; then ok "the host's Ready ends when it leaves the menu"
+  else bad "the host's Ready ends when it leaves the menu" "ready at line ${ready_line:-none}, not ready at line ${gone_line:-none}"; fi
+  expect_last "$J" '\| remote DLCA_Master_P pos ' "join: the host's State says the Clash in the Clouds map in the end"
+}
+
+sc_going() {
+  run_pair 24 18 --place hub --place-then 8:arena:zep --going "$PAINTING" -- --place hub --follow 3 || return 0
+  expect_rc 0 0
+  expect "$H" '^lobby  sent: we are going to arena ZEP through DLCA_HUB_Gallery_Game\.TheWorld\.PersistentLevel\.XReactiveInterpActor_12$' "host tells its painting"
+  expect "$J" '^lobby  the host is going to arena ZEP through DLCA_HUB_Gallery_Game\.TheWorld\.PersistentLevel\.XReactiveInterpActor_12 at section 0 \(49790, -16721, 5380\) pitch -300 yaw 32768$' "join gets the painting and the spot"
+  expect "$J" '^place  the other player is in arena ZEP$' "join: the host is in the arena"
+  expect "$J" '^place  we are in arena ZEP now \(followed the host\)$' "join follows"
+  expect "$H" '^place  the other player is in arena ZEP$' "host sees the join in the arena"
+  expect_none "$H" '^lobby  the (host|other player)' "host gets no lobby message"
+}
+
+sc_ask() {
+  run_pair 16 10 --place hub -- --place hub --ask zep --ask-after 3 || return 0
+  expect_rc 0 0
+  expect "$J" '^lobby  sent: we ask the host for arena ZEP$' "join asks"
+  expect "$H" '^lobby  the other player asks for arena ZEP$' "host is asked"
+  expect_none "$J" '^lobby  the ' "join gets no lobby message"
 }
 
 sc_reject() {

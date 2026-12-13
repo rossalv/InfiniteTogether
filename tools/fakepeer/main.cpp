@@ -73,7 +73,10 @@
 //            --follow <s>     join only: s seconds after the host's Going, our place becomes
 //                             that arena (a joiner that followed); 0 = never (default 4)
 //            --ask <XXX> --ask-after <s>   join only: ask the host for arena XXX after s seconds
-//   What the other PC says on that side is printed: "action", "money", "place", "lobby" lines.
+//            --name <text>    our player's name in the lobby (sent as Player when a session starts)
+//            --ready-after <s>  press Ready s seconds after connecting (default: never)
+//   What the other PC says on that side is printed: "action", "money", "place", "lobby" and
+//   "player" lines.
 //            --wave-wait <s>  either mode (0.9.3): for the first s seconds after connecting our
 //                             fake game's own wave counter says "wave 0 of 0, not active" (a
 //                             player still at the "Prepare for battle" box). A real host gives
@@ -129,7 +132,8 @@ void Usage() {
       "         --place <menu|hub|loading|arena:XXX> --place-then <s>:<place> (where our player is)\n"
       "         --going <target|section|x|y|z|pitch|yaw> (host: the painting we took)\n"
       "         --follow <s> (join: follow the host's Going after s seconds; 0 = never)\n"
-      "         --ask <XXX> --ask-after <s> (join: ask the host for an arena)");
+      "         --ask <XXX> --ask-after <s> (join: ask the host for an arena)\n"
+      "         --name <text> --ready-after <s> (the lobby panel: our name, and Ready)");
 }
 
 // ---- protocol 8: the players' own side --------------------------------------------------------
@@ -149,6 +153,8 @@ struct SideOpts {
   int follow_s = 4;
   std::string ask;
   int ask_after = 0;
+  std::string name;
+  int ready_after = -1;
 };
 
 bool ParsePlace(const std::string& text, it::game::lobby::Where& out) {
@@ -209,6 +215,8 @@ class SideSim {
       next_cast_ = o_.cast_every ? now + 3000 + static_cast<ULONGLONG>(o_.cast_every) * 1000 : 0;
       next_earn_ = o_.earn_every ? now + static_cast<ULONGLONG>(o_.earn_every) * 1000 : 0;
       asked_ = false;
+      ready_ = false;
+      SendPlayer();
       // What a real game says when a session starts: what it holds, where it is, its wallet.
       SendAction(p::ActionKind::Equip, p::kHandRight, o_.weapon, nullptr, 0, true);
       SendAction(p::ActionKind::Equip, p::kHandLeft, o_.vigor, nullptr, 0, true);
@@ -252,6 +260,11 @@ class SideSim {
         if (!p::Decode(m.data(), m.size(), pl)) continue;
         other_ = lobby::Where{pl.kind, pl.arena};
         std::printf("place  the other player is %s\n", lobby::Describe(other_, pl.wave).c_str());
+      } else if (type == p::Type::Player) {
+        p::Player pl;
+        if (!p::Decode(m.data(), m.size(), pl)) continue;
+        std::printf("player the other player is called '%s' and is %s\n", pl.name.c_str(),
+                    (pl.flags & p::kPlayerReady) ? "ready" : "not ready");
       } else if (type == p::Type::Lobby) {
         p::Lobby l;
         if (!p::Decode(m.data(), m.size(), l)) continue;
@@ -295,6 +308,11 @@ class SideSim {
       }
     }
     // Lobby.
+    if (!ready_ && o_.ready_after >= 0 && now - session_start_ >= static_cast<ULONGLONG>(o_.ready_after) * 1000 &&
+        own_.kind == p::PlaceKind::Menu) {
+      ready_ = true;
+      SendPlayer();
+    }
     if (!hosting_ && !asked_ && !o_.ask.empty() && now - session_start_ >= static_cast<ULONGLONG>(o_.ask_after) * 1000) {
       asked_ = true;
       p::Lobby l;
@@ -362,6 +380,13 @@ class SideSim {
     ledger_.Local(amount, now_ms);
     SendMoney(amount);
   }
+  void SendPlayer() {
+    it::net::proto::Player pl;
+    pl.name = o_.name;
+    pl.flags = ready_ ? it::net::proto::kPlayerReady : 0;
+    it::net::SendGame(it::net::proto::Encode(pl), true);
+    std::printf("player sent: we are '%s', %s\n", o_.name.c_str(), ready_ ? "ready" : "not ready");
+  }
   void SendPlace() {
     it::net::proto::Place pl;
     pl.kind = own_.kind;
@@ -393,7 +418,10 @@ class SideSim {
     if (next == own_) return;
     own_ = next;
     std::printf("place  we are %s now (%s)\n", it::game::lobby::Describe(own_).c_str(), why);
+    const bool was_ready = ready_;
+    if (own_.kind != it::net::proto::PlaceKind::Menu) ready_ = false;  // Ready is the lobby's
     if (!connected) return;
+    if (was_ready != ready_) SendPlayer();
     SendPlace();
     if (hosting_ && own_.kind == it::net::proto::PlaceKind::Arena) SendGoing();
   }
@@ -405,7 +433,7 @@ class SideSim {
   it::game::money::Ledger ledger_;
   bool host_mode_known_ = false;
   uint8_t host_mode_ = 0;
-  bool was_connected_ = false, moved_ = false, asked_ = false;
+  bool was_connected_ = false, moved_ = false, asked_ = false, ready_ = false;
   ULONGLONG session_start_ = 0, next_fire_ = 0, next_reload_ = 0, next_melee_ = 0, next_cast_ = 0, next_earn_ = 0;
   ULONGLONG follow_at_ = 0, next_report_ = 0;
   std::string follow_arena_;
@@ -500,6 +528,8 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--follow") && i + 1 < argc) side_opts.follow_s = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--ask") && i + 1 < argc) side_opts.ask = argv[++i];
     else if (!std::strcmp(argv[i], "--ask-after") && i + 1 < argc) side_opts.ask_after = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--name") && i + 1 < argc) side_opts.name = argv[++i];
+    else if (!std::strcmp(argv[i], "--ready-after") && i + 1 < argc) side_opts.ready_after = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--place") && i + 1 < argc) {
       it::game::lobby::Where w;
       side_opts.place = argv[++i];
