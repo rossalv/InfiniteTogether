@@ -1,11 +1,12 @@
 InfiniteTogether {VERSION} - 2-player co-op mod for BioShock Infinite (Steam, Legacy Edition)
 =========================================================================================
 Work in progress: it connects the two games and, in Clash in the Clouds, shows the other
-player as a walking, running character (a stand-in body). In the first arena (The O.P.S.
-Zeal) the two players fight the host's wave together: the host's game runs the enemies, the
-joiner sees copies that follow them, and the joiner's hits and kills count on the host.
-Enemies nearer the joiner are handed to the joiner: they shoot or hit the joiner instead of
-the host.
+player as a walking, running character (a stand-in body: no gun or shooting moves yet), in
+the hub and in the arena. In the first arena (The O.P.S. Zeal) the two players fight the
+host's wave together: the host's game runs the enemies, the joiner sees copies that follow
+them, and the joiner's hits and kills count on the host. Enemies nearer the joiner are handed
+to the joiner: they shoot or hit the joiner instead of the host.
+Connect in the hub, before entering an arena: the other player's body comes from the hub.
 If a wave goes wrong, overlay (F8) > "Restart the arena on both PCs" restarts the room from
 wave 1 on both. (Esc > Restart Checkpoint takes you back to the hub.)
 Not shared yet: vigors, money, loot and Elizabeth are separate.
@@ -60,7 +61,9 @@ TROUBLESHOOTING: joiner gets "host unreachable, closed or timed out"
        rights). It allows UDP 7777 for the game and disables Windows' own "block" rules for
        it. "Firewall.cmd -Remove" undoes exactly that.
   "different game exe": one PC has an older/newer game build. Let Steam update both.
-  Arena: both players enter the same arena and start each wave at about the same time
-  (the joiner's game spawns its own copies, which the mod then lines up with the host's).
+  Arena: both players enter the same arena. Each player starts a wave in their own game
+  ("Prepare for battle", later the armory door); the host should start first. A player who
+  has not started yet gets no enemies, and kills made meanwhile are counted once they start.
+  The other player is not visible in the arena: both go back to the hub once while connected.
   "protocol version": the two PCs run different mod versions. Install the same zip on both.
   Logs: <game>\Binaries\Win32\InfiniteTogether.log on each PC.

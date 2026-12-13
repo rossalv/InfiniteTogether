@@ -196,6 +196,20 @@ void DrawPlayerTab() {
       const ImVec4 col = differ ? ImVec4(1.f, 0.8f, 0.2f, 1.f) : ImGui::GetStyleColorVec4(ImGuiCol_Text);
       ImGui::TextColored(col, "  Game's wave here: %s | other PC: %s", here, there);
     }
+    // 0.9.3, the wave gate: what waits until this game's own wave runs.
+    if (cs.role != "off" && cs.game.known) {
+      const ImVec4 wait_col(1.f, 0.8f, 0.2f, 1.f);
+      if (cs.role == "host" && cs.waiting > 0)
+        ImGui::TextColored(wait_col, "  %d hits of the other player wait until your wave runs", cs.waiting);
+      if (cs.role == "client" && cs.waiting > 0)
+        ImGui::TextColored(wait_col, "  %d enemies the host killed fall here once your wave runs", cs.waiting);
+      if (cs.role == "host" && cs.handover_wait == 1)
+        ImGui::TextUnformatted("  Enemies stay with you until your wave runs (start it, or unpause)");
+      if (cs.role == "host" && cs.handover_wait == 2)
+        ImGui::TextUnformatted("  Enemies stay with you until the other player has started the wave");
+      if (cs.gate_valve)
+        ImGui::TextUnformatted("  The game's wave counter is not used here (it showed no wave during a fight)");
+    }
     if (cs.role != "off" && cs.dmg_hits > 0) {
       ImGui::Text("  Hits on you: %u (%u from enemies fighting you, %u melee)", cs.dmg_hits, cs.dmg_ours, cs.dmg_melee);
       if (cs.dmg_held > 0) {
@@ -244,7 +258,7 @@ void DrawPlayerTab() {
     static char head_buf[160] = "DLCA_Toasty.DLCA_MaleHead_Toasty";
     const auto ps = game::puppet::GetStatus();
     bool follow = game::puppet::FollowNet();
-    if (ImGui::Checkbox("Show the other player (CitC hub, while connected)", &follow)) {
+    if (ImGui::Checkbox("Show the other player (while connected)", &follow)) {
       game::puppet::SetFollowNet(follow);
       if (!WritePrivateProfileStringW(L"Puppet", L"ShowOtherPlayer", follow ? L"1" : L"0",
                                       (core::paths::SelfDir() + L"\\InfiniteTogether.ini").c_str()))
@@ -283,7 +297,7 @@ void DrawPlayerTab() {
     ImGui::SameLine();
     bool probe = game::puppet::FootProbe();
     if (ImGui::Checkbox("Foot probe (log)", &probe)) game::puppet::SetFootProbe(probe);
-    ImGui::TextWrapped("%s%s%s%s", ps.net ? "[other player] " : "",
+    ImGui::TextWrapped("%s%s%s%s%s", ps.net ? "[other player] " : "", ps.hidden ? "[hidden] " : "",
                        ps.alive ? ps.actor.c_str() : "(none)",
                        ps.anim.empty() ? "" : ("  |  " + ps.anim).c_str(),
                        ps.last.empty() ? "" : ("  |  " + ps.last).c_str());

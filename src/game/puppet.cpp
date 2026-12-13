@@ -8,14 +8,18 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
+#include <string>
 
 #include "core/log.h"
 #include "core/paths.h"
 #include "core/safe_read.h"
 #include "game/call.h"
+#include "game/gait.h"
 #include "game/game_thread.h"
 #include "game/interp.h"
+#include "game/sections.h"
 #include "net/net.h"
 #include "ue/layout.h"
 #include "ue/mem.h"
@@ -35,10 +39,13 @@ Req g_req = Req::None;
 SpawnSpec g_req_spec;
 Status g_status;
 
-// The puppet is only shown here for now: the one place where positions are verified to be
-// plain world coordinates on both PCs (floating section 0, PLAN.md Phase 4 step 2).
+// The overlay's test puppet is only spawned here (the body's meshes are part of the hub).
 constexpr const char* kHubMap = "DLCA_Master_P";
-constexpr uint32_t kStaleMs = 3000;  // no state from the other player for this long: remove
+constexpr uint32_t kStaleMs = 3000;  // no state from the other player for this long: hide
+// The hub and the arenas are parts of one map, tens of thousands of units apart. A player in
+// another part is not shown: there is nothing around the puppet there on this PC.
+constexpr float kMaxShowDist = 30000.f, kShowAgainDist = 28000.f;
+constexpr ULONGLONG kParkEveryMs = 1000;  // a hidden puppet is kept at our own player
 // The socket on a body mesh that the game's own head attachments use
 // (XActorAttachment.BoneOrSocketName of DLCA_Arc_XActorAttachments.DLCA_MaleHead_Toasty).
 constexpr const char* kHeadSocket = "HeadRIGsocket";
@@ -66,7 +73,15 @@ std::atomic<bool> g_foot_probe{false};
 constexpr const char* kFeet[2] = {"GenericHumanLFoot", "GenericHumanRFoot"};
 
 std::atomic<bool> g_follow{true};      // show the other player as a puppet (overlay checkbox)
-std::atomic<bool> g_local_hub{false};  // our own pawn is in the hub, section 0 (sampler)
+// Our own player, for the game thread (written by the sampler under g_mu).
+struct Local {
+  bool has_pawn = false;
+  float loc[3] = {};
+  int32_t yaw = 0;
+  int section = -1;
+};
+Local g_local;
+std::string g_local_map;
 
 // One actor of ours. A pointer alone is not an identity: the engine reuses the address of a
 // destroyed actor, also for a new actor of the same class (PLAN.md open question 8). The
@@ -117,10 +132,13 @@ struct Puppet {
   HeadFit fit;
   Anim anim;
   Vec feet{};
+  int section{};      // the floating section `feet` is in
   int32_t yaw{};
   float height{};
   uint32_t serial{};  // unique per spawn; 0 = none
   bool net{};         // follows the other player (else: the overlay's test puppet)
+  bool hidden{};      // Actor.SetHidden(true): kept, not shown (see DriveFromNet)
+  ULONGLONG parked_at{};
 };
 Puppet current;
 uint32_t g_serial = 0;    // game thread
@@ -129,9 +147,12 @@ Interp g_track;           // game thread
 uint32_t g_track_recv = 0;
 
 void SetLast(const std::string& s) {
+  {
+    std::lock_guard lock(g_mu);
+    if (g_status.last == s) return;  // a retry with the same outcome: said once
+    g_status.last = s;
+  }
   LOG_INFO("Puppet: %s", s.c_str());
-  std::lock_guard lock(g_mu);
-  g_status.last = s;
 }
 
 // Resolved once on the sampler thread (FindByPath scans every object).
@@ -168,6 +189,8 @@ struct Resolved {
   const call::Function* get_floating_rot = nullptr;
   Prop comp, loc, rot, lifespan;
   const call::Function* set_collision = nullptr;
+  const call::Function* set_hidden = nullptr;  // Actor.SetHidden (optional: without it the puppet
+                                               // is removed instead of hidden)
   const call::Function* set_trace = nullptr;
   uintptr_t primitive = 0;
   Prop components;
@@ -321,6 +344,10 @@ bool Resolve() {
   if (!ground) LOG_WARN("Puppet: Pawn.CylinderComponent/CollisionHeight not found; puppet will float");
   const uintptr_t actor_cls = obj::FindByPath("Engine.Actor", "Class");
   r.set_collision = call::Describe("Engine.Actor.SetCollisionType");
+  r.set_hidden = call::Describe("Engine.Actor.SetHidden");
+  if (!r.set_hidden || r.set_hidden->native_index != 0 || r.set_hidden->params.empty())
+    LOG_WARN("Puppet: Actor.SetHidden not callable; the other player is only shown where the body's "
+             "meshes are loaded (the hub)");
   r.set_trace = call::Describe("Engine.PrimitiveComponent.SetTraceBlocking");
   r.primitive = obj::FindByPath("Engine.PrimitiveComponent", "Class");
   r.no_collision = NoCollisionType();
@@ -429,6 +456,7 @@ void Publish() {
   std::lock_guard lock(g_mu);
   g_status.alive = alive;
   g_status.net = alive && current.net;
+  g_status.hidden = alive && current.hidden;
   g_status.actor = name;
   g_status.anim.clear();
   if (alive && current.anim.node && current.anim.gait >= 0) {
@@ -448,10 +476,20 @@ void Drop(const std::string& why) {
   SetLast(why);
 }
 
-bool Place(uintptr_t actor, Vec loc, Rot rot) {
+// `loc` is in floating section `section` (0 = the level itself: plain world coordinates). The
+// rotation goes in as before (section 0).
+bool Place(uintptr_t actor, Vec loc, Rot rot, int section = 0) {
   call::Params l(*r.set_loc), q(*r.set_rot);
-  return l.SetAt(0, loc) && q.SetAt(0, rot) && call::Invoke(actor, l) && call::Invoke(actor, q);
+  struct Floating {  // Engine.XFloatingMath.XFloatingPosition
+    float x, y, z;
+    int32_t section;
+  } fp{loc.x, loc.y, loc.z, section};
+  // A 12-byte parameter (not seen) can only mean the level itself.
+  if (!l.SetAt(0, fp) && (section != 0 || !l.SetAt(0, loc))) return false;
+  return q.SetAt(0, rot) && call::Invoke(actor, l) && call::Invoke(actor, q);
 }
+
+bool CanHide() { return r.set_hidden && r.set_hidden->native_index == 0 && !r.set_hidden->params.empty(); }
 
 constexpr double kUnitsToRad = 2.0 * 3.14159265358979323846 / 65536.0;
 
@@ -549,7 +587,9 @@ bool FitHead(Puppet& p) {
   Vec world{};
   Rot rot{};
   if (!SocketWorld(p, world, rot)) return false;
-  const Vec at = GetVia<Vec>(r.get_floating, body);
+  // The socket is in world space, so the body's origin is taken in world space too (its
+  // floating location is in its section's frame, which can be up to a deck's travel away).
+  const Vec at = GetVia<Vec>(r.get_world, body);
   const Rot facing = GetVia<Rot>(r.get_floating_rot, body);
   const float up = world.z - at.z;
   if (!(up > 60 && up < 400)) return false;  // no pose yet
@@ -562,19 +602,37 @@ bool FitHead(Puppet& p) {
   return true;
 }
 
-// Moves the whole puppet: `feet` is the body's origin, `yaw` where it faces.
-bool Move(Puppet& p, Vec feet, int32_t yaw) {
-  if (!Alive(p) || !Place(p.body.ptr, feet, {0, yaw & 0xFFFF, 0})) return false;
+// Moves the whole puppet: `feet` is the body's origin in floating section `section`, `yaw`
+// where it faces. The head goes where the body's head socket is in world space (section 0),
+// read after the body was placed, so it stays on the neck wherever the section is right now.
+bool Move(Puppet& p, Vec feet, int32_t yaw, int section = 0) {
+  if (!Alive(p) || !Place(p.body.ptr, feet, {0, yaw & 0xFFFF, 0}, section)) return false;
   p.feet = feet;
+  p.section = section;
   p.yaw = yaw & 0xFFFF;
   if (!p.head.ptr) return true;
-  if (!p.fit.ready) return Place(p.head.ptr, feet, {0, yaw & 0xFFFF, 0});
+  if (!p.fit.ready) return Place(p.head.ptr, feet, {0, yaw & 0xFFFF, 0}, section);
   Vec at{};
   Rot rot{};
   if (SocketWorld(p, at, rot)) return Place(p.head.ptr, at, rot);
   const Vec off = Turn(p.fit.offset, yaw);
   return Place(p.head.ptr, {feet.x + off.x, feet.y + off.y, feet.z + off.z},
-               {p.fit.rot.pitch, (p.fit.rot.yaw + yaw) & 0xFFFF, p.fit.rot.roll});
+               {p.fit.rot.pitch, (p.fit.rot.yaw + yaw) & 0xFFFF, p.fit.rot.roll}, section);
+}
+
+// Actor.SetHidden on both parts. A hidden puppet keeps its meshes and clips loaded: they are
+// part of the hub, and once nothing uses them the game unloads them when the hub streams out
+// for an arena ("mesh not loaded in this map", two-PC run 2026-12-12).
+bool SetHidden(Puppet& p, bool hidden) {
+  if (!CanHide()) return false;
+  bool ok = true;
+  for (const ActorRef* part : {&p.body, &p.head}) {
+    if (!part->ptr) continue;
+    call::Params h(*r.set_hidden);
+    ok = Same(*part) && h.SetAt(0, static_cast<uint32_t>(hidden ? 1 : 0)) && call::Invoke(part->ptr, h) && ok;
+  }
+  if (ok) p.hidden = hidden;
+  return ok;
 }
 
 // --- Body animation (game thread) ---
@@ -759,7 +817,7 @@ void Animate(Puppet& p, uint32_t now) {
 
 // Spawns one mesh actor: a plain SkeletalMeshActorSpawnable, or (with `tmpl`) a copy of an
 // archetype, whose class is then the archetype's class. Our mesh replaces the archetype's.
-bool SpawnPart(uintptr_t pc, uintptr_t mesh, uintptr_t tmpl, Vec at, Rot face, ActorRef& part) {
+bool SpawnPart(uintptr_t pc, uintptr_t mesh, uintptr_t tmpl, Vec at, Rot face, int section, ActorRef& part) {
   const uintptr_t cls = tmpl ? r.anim_cls : r.cls;
   const Prop& comp_prop = tmpl ? r.anim_comp : r.comp;
   if (!obj::IsValid(mesh) || obj::NameOf(obj::ClassOf(mesh)) != "SkeletalMesh" ||
@@ -769,7 +827,7 @@ bool SpawnPart(uintptr_t pc, uintptr_t mesh, uintptr_t tmpl, Vec at, Rot face, A
   uintptr_t actor{};
   if (!p.Set("SpawnClass", cls) || !p.Set("SpawnLocation", at) ||
       !p.Set("SpawnRotation", face) || !p.Set("bNoCollisionFail", 1u) ||
-      !p.Set("FloatingSectionIndex", 0) || (tmpl && !p.Set("ActorTemplate", tmpl)) ||
+      !p.Set("FloatingSectionIndex", section) || (tmpl && !p.Set("ActorTemplate", tmpl)) ||
       !call::Invoke(pc, p) || !p.Get("ReturnValue", actor)) return false;
   part = Capture(actor, cls);
   if (!part.ptr) return false;
@@ -783,12 +841,20 @@ bool SpawnPart(uintptr_t pc, uintptr_t mesh, uintptr_t tmpl, Vec at, Rot face, A
 // A controllerless XHuman has no initialized Kynapse bot, and any shot fired near one
 // dereferences that missing bot (PLAN.md open question 7). So the puppet is two plain mesh
 // actors (body + head), which are in no pawn list. `centre` is where a pawn's location would
-// be (the middle of its collision cylinder); the meshes go one half-height lower.
-void PostSpawn(const PlayerSnapshot& s, const SpawnSpec& spec, bool net_owned, Vec centre,
-               int32_t yaw) {
+// be (the middle of its collision cylinder), in floating section `section`; the meshes go one
+// half-height lower. `hidden`: it starts hidden (the other player's puppet, until DriveFromNet
+// has put it where that player is). False if nothing was started (the meshes are not loaded
+// here).
+bool PostSpawn(const PlayerSnapshot& s, const SpawnSpec& spec, bool net_owned, Vec centre, int32_t yaw,
+               int section = 0, bool hidden = false) {
   const auto body = obj::FindByPath(spec.body_mesh.c_str(), "SkeletalMesh");
   const auto head = spec.head_mesh.empty() ? 0 : obj::FindByPath(spec.head_mesh.c_str(), "SkeletalMesh");
-  if (!body || (!head && !spec.head_mesh.empty())) return SetLast("mesh not loaded in this map");
+  if (!body || (!head && !spec.head_mesh.empty())) {
+    SetLast(net_owned ? "the other player's body is not loaded here (it is part of the hub): both go to the "
+                        "hub once while connected"
+                      : "mesh not loaded in this map");
+    return false;
+  }
   // The animated body's archetype and clips live in packages that come and go with the map:
   // looked up again for every spawn (here, on the sampler thread), never cached.
   uintptr_t tmpl = 0, loco = 0;
@@ -819,7 +885,7 @@ void PostSpawn(const PlayerSnapshot& s, const SpawnSpec& spec, bool net_owned, V
     centre.z -= next.height;
     bool animated = false;
     if (tmpl) {
-      if (SpawnPart(pc, body, tmpl, centre, face, next.body) && InitAnim(next, loco)) {
+      if (SpawnPart(pc, body, tmpl, centre, face, section, next.body) && InitAnim(next, loco)) {
         animated = true;
       } else {
         LOG_WARN("Puppet: animated body failed; falling back to the inert body");
@@ -828,28 +894,36 @@ void PostSpawn(const PlayerSnapshot& s, const SpawnSpec& spec, bool net_owned, V
         next.anim = {};
       }
     }
-    if ((!animated && !SpawnPart(pc, body, 0, centre, face, next.body)) ||
-        (head && !SpawnPart(pc, head, 0, centre, face, next.head))) {
+    if ((!animated && !SpawnPart(pc, body, 0, centre, face, section, next.body)) ||
+        (head && !SpawnPart(pc, head, 0, centre, face, section, next.head))) {
       Expire(next);
       return SetLast("mesh spawn or collision setup failed");
     }
     next.feet = centre;
+    next.section = section;
     next.yaw = face.yaw;
+    if (hidden && !SetHidden(next, true)) {
+      Expire(next);
+      return SetLast("the puppet could not be hidden: not spawned");
+    }
     // A head mesh on its own would stay at the body's origin, on the floor (seen 2026-12-11).
-    if (next.head.ptr && FitHead(next)) Move(next, centre, face.yaw);
+    if (next.head.ptr && FitHead(next)) Move(next, centre, face.yaw, section);
     next.serial = ++g_serial;
     next.net = net_owned;
     current = next;
     ++g_walk_gen;
     g_track.Clear();
+    g_track_recv = 0;
     Publish();
     char buf[256];
-    std::snprintf(buf, sizeof(buf), "spawned %s #%u: %s (GObjects %d)%s%s",
+    std::snprintf(buf, sizeof(buf), "spawned %s #%u: %s (GObjects %d)%s%s%s",
                   net_owned ? "the other player's puppet" : "test puppet", next.serial,
                   obj::NameOf(next.body.ptr).c_str(), next.body.index,
-                  next.head.ptr ? " + head" : "", next.anim.node ? ", animated" : ", not animated");
+                  next.head.ptr ? " + head" : "", next.anim.node ? ", animated" : ", not animated",
+                  next.hidden ? ", hidden until the other player is here" : "");
     SetLast(buf);
   });
+  return true;
 }
 
 void DoSpawn(const PlayerSnapshot& s, const SpawnSpec& spec) {
@@ -935,30 +1009,88 @@ void DoRemove() {
   });
 }
 
+// Why the other player cannot be shown right now (nullptr: it can). `to`: the floating section
+// its newest state is in, as this game may use it. Game thread or sampler thread.
+const char* WhyNotShown(const net::Status& st, uint32_t now, bool was_hidden, int& to) {
+  to = -1;
+  const auto& rs = st.remote;
+  if (!g_follow) return "\"Show the other player\" is off";
+  if (st.phase != net::Phase::Connected || !st.has_remote || now - st.remote_recv_ms >= kStaleMs)
+    return "no link to the other player";
+  if (!rs.has_pawn) return "the other player has no body right now (loading, or dead)";
+  Local me;
+  bool same_map = false;
+  {
+    std::lock_guard lock(g_mu);
+    me = g_local;
+    same_map = g_local_map == rs.map;
+  }
+  if (!me.has_pawn) return "we have no body right now (loading, or dead)";
+  if (!same_map) return "the other player is on another map";
+  // The same rule as for enemy copies (game/sections.h): only into a section this game has
+  // shown. In an arena that is the deck as soon as we stand on it ourselves.
+  to = gait::MoveSection(rs.section, -1, sections::Seen(rs.section));
+  if (to < 0) return "the other player is on a floating part of the map this game has not shown yet";
+  float d2 = 0;
+  for (int i = 0; i < 3; ++i) d2 += (rs.loc[i] - me.loc[i]) * (rs.loc[i] - me.loc[i]);
+  const float limit = was_hidden ? kShowAgainDist : kMaxShowDist;
+  if (!(d2 <= limit * limit)) return "the other player is in another part of the map (hub or arena)";
+  return nullptr;
+}
+
 // Game thread, every frame while a net puppet exists: place it where the other player was
-// Interp::kDelayMs ago, between the two states around that moment.
+// Interp::kDelayMs ago, between the two states around that moment. While that player cannot
+// be shown the puppet is hidden, not removed (see SetHidden), and kept at our own player, so it
+// is always in a part of the map that is loaded.
 void DriveFromNet() {
   const net::Status st = net::GetStatus();
   const uint32_t now = net::NowMs();
   const auto& rs = st.remote;
-  const bool show = g_follow && g_local_hub && st.phase == net::Phase::Connected &&
-                    st.has_remote && rs.has_pawn && rs.map == kHubMap && rs.section == 0 &&
-                    now - st.remote_recv_ms < kStaleMs;
-  if (!show) {
-    core::crash::last = "puppet.net_remove";
-    Expire(current);
-    return Drop("other player's puppet removed (they or you left the hub, or the link dropped)");
-  }
-  if (st.remote_recv_ms != g_track_recv) {
-    g_track_recv = st.remote_recv_ms;
-    g_track.Push(rs.time_ms, st.remote_recv_ms, Pose{{rs.loc[0], rs.loc[1], rs.loc[2]}, rs.rot[1] & 0xFFFF});
-  }
+  int to = -1;
+  const char* why = WhyNotShown(st, now, current.hidden, to);
   Pose p;
-  if (!g_track.Sample(now, p)) return;
+  if (!why) {
+    if (st.remote_recv_ms != g_track_recv) {
+      g_track_recv = st.remote_recv_ms;
+      Pose in{{rs.loc[0], rs.loc[1], rs.loc[2]}, rs.rot[1] & 0xFFFF};
+      in.section = to;
+      g_track.Push(rs.time_ms, st.remote_recv_ms, in);
+    }
+    if (!g_track.Sample(now, p)) return;
+    // The pose is a little older than `to`: its own section decides.
+    if (p.section != 0 && !sections::Seen(p.section)) why = "the other player just changed floating section";
+  }
+  if (why) {
+    if (!current.hidden) {
+      core::crash::last = "puppet.net_hide";
+      if (!SetHidden(current, true)) {  // no SetHidden in this build: the old way
+        Expire(current);
+        return Drop(std::string("other player's puppet removed: ") + why);
+      }
+      g_track.Clear();
+      g_track_recv = 0;
+      current.parked_at = 0;
+      Publish();
+      SetLast(std::string("other player's puppet hidden: ") + why);
+    }
+    const ULONGLONG tick = GetTickCount64();
+    if (tick - current.parked_at >= kParkEveryMs) {
+      current.parked_at = tick;
+      Local me;
+      {
+        std::lock_guard lock(g_mu);
+        me = g_local;
+      }
+      core::crash::last = "puppet.net_park";
+      if (me.has_pawn && me.section >= 0)
+        Move(current, {me.loc[0], me.loc[1], me.loc[2] - current.height}, me.yaw, me.section);
+    }
+    return;
+  }
   // While it moves, an animated body faces where it goes (it only has forward clips); when it
   // stands, where the other player looks. It turns smoothly either way.
   int32_t yaw = p.yaw;
-  if (current.anim.node) {
+  if (current.anim.node && !current.hidden) {
     const float vx = current.anim.vel[0], vy = current.anim.vel[1];
     int32_t target = p.yaw & 0xFFFF;
     if (std::hypot(vx, vy) > 60.f)
@@ -968,9 +1100,22 @@ void DriveFromNet() {
     yaw = (current.yaw + std::clamp(diff, -max_turn, max_turn)) & 0xFFFF;
   }
   core::crash::last = "puppet.net_move";
-  if (!Move(current, {p.loc[0], p.loc[1], p.loc[2] - current.height}, yaw)) {
+  if (!Move(current, {p.loc[0], p.loc[1], p.loc[2] - current.height}, yaw, p.section)) {
     Expire(current);
-    Drop("other player's puppet: move failed, removed");
+    return Drop("other player's puppet: move failed, removed");
+  }
+  if (current.hidden) {  // in place first, then visible: it never shows where it was parked
+    core::crash::last = "puppet.net_show";
+    if (!SetHidden(current, false)) {
+      Expire(current);
+      return Drop("other player's puppet: could not be shown again, removed");
+    }
+    current.anim.prev_ms = 0;  // the jump from where it was parked is not a walk
+    current.anim.vel[0] = current.anim.vel[1] = 0;
+    Publish();
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "other player's puppet shown (floating section %d)", p.section);
+    SetLast(buf);
   }
 }
 
@@ -981,11 +1126,14 @@ void Frame() {
     Expire(current);  // whichever part is left
     return Drop("actor gone (map change or destroyed)");
   }
-  // The skeleton may need a frame before its bones have a pose: retry the head for a while.
+  if (current.net) DriveFromNet();
+  if (!current.serial || current.hidden) return;
+  // The skeleton may need a frame before its bones have a pose: retry the head for a while
+  // (only while the puppet is shown: a hidden mesh need not have a pose).
   if (current.head.ptr && !current.fit.ready && current.fit.tries < 120) {
     core::crash::last = "puppet.fit_head";
     if (FitHead(current)) {
-      Move(current, current.feet, current.yaw);
+      Move(current, current.feet, current.yaw, current.section);
     } else if (++current.fit.tries == 120) {
       LOG_WARN("Puppet: no head socket pose on the body mesh; removing the head");
       Puppet head_only;
@@ -994,26 +1142,37 @@ void Frame() {
       current.head = {};
     }
   }
-  if (current.net) DriveFromNet();
-  if (current.serial) Animate(current, net::NowMs());
+  Animate(current, net::NowMs());
 }
 
-// Sampler thread: spawn the other player's puppet when both players stand in the hub.
+// Sampler thread: spawn the other player's puppet. With Actor.SetHidden it is spawned as soon
+// as we host or join and stand where its meshes are loaded (the hub), hidden at our own
+// player, and kept from then on: DriveFromNet shows it wherever the other player can be shown,
+// also in an arena, where the meshes would otherwise be unloaded. Without SetHidden: only
+// while that player can be shown, as before.
 void MaybeSpawnNetPuppet(const PlayerSnapshot& s) {
   static ULONGLONG next_try = 0;
   const ULONGLONG now = GetTickCount64();
-  if (!g_follow || !g_local_hub || now < next_try || GetStatus().alive) return;
+  if (!g_follow || !s.has_pawn || now < next_try || GetStatus().alive) return;
   const net::Status st = net::GetStatus();
-  const auto& rs = st.remote;
-  if (st.phase != net::Phase::Connected || !st.has_remote || !rs.has_pawn || rs.map != kHubMap ||
-      rs.section != 0 || net::NowMs() - st.remote_recv_ms >= kStaleMs)
-    return;
+  if (st.phase == net::Phase::Idle || st.phase == net::Phase::Error) return;
   next_try = now + 1000;
   if (!Resolve()) {
     next_try = now + 5000;  // Resolve scans every object: don't retry at 20 Hz
     return;
   }
-  PostSpawn(s, SpawnSpec{}, true, Vec{rs.loc[0], rs.loc[1], rs.loc[2]}, rs.rot[1]);
+  bool started = false;
+  if (CanHide()) {
+    if (s.floating_section < 0) return;
+    started = PostSpawn(s, SpawnSpec{}, true, Vec{s.location[0], s.location[1], s.location[2]}, s.rotation[1],
+                        s.floating_section, true);
+  } else {
+    int to = -1;
+    if (WhyNotShown(st, net::NowMs(), true, to)) return;
+    const auto& rs = st.remote;
+    started = PostSpawn(s, SpawnSpec{}, true, Vec{rs.loc[0], rs.loc[1], rs.loc[2]}, rs.rot[1], to, false);
+  }
+  if (!started) next_try = now + 5000;  // FindByPath scans every object too
 }
 
 }  // namespace
@@ -1054,7 +1213,14 @@ void Tick(const PlayerSnapshot& s) {
     g_follow = GetPrivateProfileIntW(L"Puppet", L"ShowOtherPlayer", 1,
                                      (core::paths::SelfDir() + L"\\InfiniteTogether.ini").c_str()) != 0;
   }
-  g_local_hub = s.has_pawn && s.map == kHubMap && s.floating_section == 0;
+  {
+    std::lock_guard lock(g_mu);
+    g_local.has_pawn = s.has_pawn;
+    std::memcpy(g_local.loc, s.location, sizeof(g_local.loc));
+    g_local.yaw = s.rotation[1];
+    g_local.section = s.floating_section;
+    if (g_local_map != s.map) g_local_map = s.map;
+  }
   Req req;
   SpawnSpec spec;
   {

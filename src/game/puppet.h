@@ -4,10 +4,14 @@
 #include "game/player.h"
 
 // Phase 4: a visible stand-in ("puppet") for the other player: two mesh actors, body and
-// head, in the CitC hub. The body is a copy of the game's animated crowd-figure archetype and
-// plays idle/walk/run/sprint clips matched to its speed (falls back to a static pose). Not an NPC pawn: see PLAN.md open question 7 before revisiting
-// that. While connected and both players are in the hub it follows the other player's
-// network state (game/interp.h). The overlay can also spawn it as a test puppet.
+// head. The body is a copy of the game's animated crowd-figure archetype and plays
+// idle/walk/run/sprint clips matched to its speed (falls back to a static pose). Not an NPC
+// pawn: see PLAN.md open question 7 before revisiting that. While connected it follows the
+// other player's network state (game/interp.h) wherever both players are in the same part of
+// the map, the hub or an arena (0.9.3), in the floating section that player is in. Its meshes
+// are part of the hub: it is spawned there once we host or join, and hidden (not removed)
+// while the other player cannot be shown, which keeps the meshes loaded in the arena. The
+// overlay can also spawn it as a test puppet (hub only).
 // Objects are resolved on the sampler thread; spawning, moving and removing run on the game
 // thread. Every actor is re-identified (pointer + GObjects index + name) before each use.
 namespace it::game::puppet {
@@ -42,6 +46,7 @@ void Tick(const PlayerSnapshot& s);  // sampler thread
 struct Status {
   bool alive = false;
   bool net = false;   // it is the other player's puppet, not the test puppet
+  bool hidden = false;  // kept but not shown (the other player is not where we are); `last` says why
   std::string actor;  // full name
   std::string anim;   // e.g. "walk x1.05 at 180 u/s" (empty: not animated)
   std::string last;   // result of the last request

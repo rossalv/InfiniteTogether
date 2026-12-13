@@ -42,6 +42,14 @@ struct Status {
   int wave_phase = 0;           // 0 none, 1 fighting, 2 cleared
   // The game's own wave counter (game/arena.h), here and on the other PC (protocol 7).
   arena::GameWave game, other_game;
+  // 0.9.3, the wave gate (game/gate.h): what the other player did to an enemy is applied here
+  // only while this game's own wave runs, unpaused. `waiting`: host = the client's hits held
+  // back, client = enemies the host killed whose copies here are not killed yet.
+  // `handover_wait` (host): enemies stay with the host because 1 = our wave does not run (or we
+  // are paused), 2 = the client has not started its wave.
+  bool gate_open = true, gate_valve = false;
+  int waiting = 0;
+  int handover_wait = 0;
   // Host: how enemy deaths showed (PLAN.md open question on gibbed enemies): the pawn still
   // there (health 0 or unpossessed), gone after a kill we saw, gone with no kill seen.
   uint32_t deaths_seen_dead = 0, deaths_gone_killed = 0, deaths_gone = 0;

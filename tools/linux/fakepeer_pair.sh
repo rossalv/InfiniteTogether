@@ -26,6 +26,10 @@
 #   nogait     host --stop-go --no-gait: no gait is sent, the join reports none
 #   section    host --section 1 --target-client 2: spawns and gaits say section 1, and the join
 #              reports the enemies it owns in section 1 too (not 0)
+#   player     host --player-section 1 vs join --player-section same (0.9.3): the join sees the
+#              host's player in floating section 1 and then says 1 itself, which the host sees
+#   wavewait   join --wave-wait 5 --shoot 120 (0.9.3): its game counter says "wave 0 of 0, not
+#              active" for 5 s and it sends no hit in that time; then wave 1 of 15 and the hits
 #   reject     join --hash 000...: the exe mismatch is rejected, the host keeps listening
 #
 # Environment: IT_PAIR_ARCH (i686 = the game's bitness, default; or x86_64), IT_PAIR_PORT
@@ -35,7 +39,7 @@
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
-SCENARIOS=(connect wave ownership restart death request hostrequest gait nogait section reject)
+SCENARIOS=(connect wave ownership restart death request hostrequest gait nogait section player wavewait reject)
 ARCH="${IT_PAIR_ARCH:-i686}"
 PORT="${IT_PAIR_PORT:-7777}"
 FP="${FAKEPEER:-$OUT/fakepeer/$ARCH/fakepeer.exe}"
@@ -305,6 +309,30 @@ sc_section() {
   expect "$H" '^gait   #1 \(client-driven\) walking \(flags 0x01, section 1\)$' "host: the join reports #1 in section 1"
   expect "$H" '^gait   #2 \(client-driven\) walking \(flags 0x01, section 1\)$' "host: the join reports #2 in section 1"
   expect_none "$H" '^gait   #[0-9]+ \(client-driven\) .*section 0' "host: no owned enemy is reported in section 0"
+}
+
+sc_player() {
+  run_pair 16 10 --player-section 1 -- --player-section same || return 0
+  expect_rc 0 0
+  expect "$J" '\| remote DLCA_Master_P pos \([^)]*\) section 1 ' "join sees the host's player in section 1"
+  expect "$J" '^player our player is in floating section 1 now' "join moves its player to that section"
+  expect_last "$H" '\| remote DLCA_Master_P pos \([^)]*\) section 1 ' "host sees the join's player in section 1"
+}
+
+sc_wavewait() {
+  run_pair 24 18 --enemies "$WAVE" --hp 300 -- --shoot 120 --every 300 --wave-wait 5 || return 0
+  expect_rc 0 0
+  expect "$J" '^wave   sent our game wave 0 of 0, not active \(--wave-wait\)$' "join says its wave has not started"
+  expect "$H" '^wave   DLCA_Master_P 0 phase 0 left 0 \| game wave 0 of 0 not active left 0$' "host gets the join's counter: not started"
+  expect "$J" '^wave   sent our game wave 1 of 15, left 5$' "join says its wave runs after the wait"
+  expect "$H" '^wave   DLCA_Master_P 0 phase 0 left 0 \| game wave 1 of 15 active left 5$' "host gets the join's counter: running"
+  # No hit before the counter said "running": the first hit line comes after that line.
+  local first_hit run_line
+  first_hit=$(grep -nE '^hit    #1 on ' "$J" | head -1 | cut -d: -f1)
+  run_line=$(grep -nE '^wave   sent our game wave 1 of 15' "$J" | head -1 | cut -d: -f1)
+  if [[ -n "$first_hit" && -n "$run_line" && "$first_hit" -gt "$run_line" ]]; then ok "join holds its hits until its wave runs"
+  else bad "join holds its hits until its wave runs" "first hit at line ${first_hit:-none}, wave runs at line ${run_line:-none}"; fi
+  expect_num "host: 5 killed by the client in the end" "$(cnt "$H" '^death  #[0-9]+ killed by the client$')" -eq 5
 }
 
 sc_reject() {

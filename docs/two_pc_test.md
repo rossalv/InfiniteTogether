@@ -1,11 +1,17 @@
-# Two-PC test (Phase 4 puppet retest + Phase 5/6 co-op wave) — about 15 minutes
+# Two-PC test (Phase 4 puppet retest + Phase 5/6 co-op wave): about 15 minutes
 
 Two players: the **Host** (the PC that hosts) and the **Client** (the PC that joins). Both run
-the same package, `InfiniteTogether-0.9.2.zip` (the overlay title shows the version; 0.9.0 and
-0.9.1 freeze the other PC's enemies on the arena's deck and must not be used; 0.8.1 and older
-do not connect to 0.9.x). The one-PC checks in docs/verify_0.9.0.md passed on
-2026-12-12, with 0.9.2 also against a test peer that says what a real host says (PLAN.md has
-the results).
+the same package, `InfiniteTogether-0.9.3.zip` (the overlay title shows the version; 0.8.1 and
+older do not connect to 0.9.x).
+
+The first run of this sheet was on 2026-12-12 with 0.9.2 (PLAN.md, "First two-PC run"). It
+found three things, and 0.9.3 is the answer to them:
+- the other player was only drawn in the hub: 0.9.3 draws them in the arena too (step 12b);
+- a wave got stuck when one player pressed Enter on "Prepare for battle" before the other:
+  0.9.3 holds kills back until both waves run (steps 12 and 18 can now be done apart);
+- the other player only stands, walks and runs (no gun, no shooting or jumping moves): still
+  so in 0.9.3, see "Known limits".
+
 Read a step out loud, both do it, then go on. Write down anything marked **Note:**.
 
 ## Part 1. Setup (3 min)
@@ -15,6 +21,9 @@ Read a step out loud, both do it, then go on. Write down anything marked **Note:
 4. Host: press **Host**. Read out the address (LAN: white 192.168…, internet: green 100.…).
 5. Client: type the address, press **Join**. Both: the Net tab says **Connected** with a ping.
    **Note:** the ping.
+   Connect here, **in the hub, before any arena**: the other player's body is part of the hub
+   and each game keeps it from there on. A player who connects (or reconnects) inside an arena
+   stays invisible until both have been back to the hub once.
 6. Both: close the overlay (F8).
 
 ## Part 2. Seeing each other, Phase 4 (3 min)
@@ -30,7 +39,12 @@ Read a step out loud, both do it, then go on. Write down anything marked **Note:
     and the free vigor at the stand ("Pick up Possession") in the hub.
 11. Both: at the red Zeppelin painting (next to the CLOSED gate) press **F**: "Go to the OPS Zeal".
     Both arenas load. Click away the tutorial boxes with Enter.
-12. Both: press **Enter** on "Prepare for battle" at about the same moment (count down 3-2-1).
+12. Both: press **Enter** on "Prepare for battle". Since 0.9.3 this need not be at the same
+    moment: a player still at the box gets no enemies, and what the other player kills
+    meanwhile is counted when the box is closed. **Note:** who pressed first, and by how long.
+12b. Both: look for the other player on the deck. **Note:** yes/no on each PC; feet on the
+    boards or floating/sunk; does the head sit on the body; does he ride up and down with the
+    deck like you do?
 13. Client: open the overlay (F8) for a second. The **Combat (client)** line should show
     "host enemies 5 alive, 5 paired" within a few seconds (fewer paired is fine while the
     Client's own enemies are still spawning). Close the overlay. **Note:** the numbers.
@@ -56,7 +70,10 @@ Read a step out loud, both do it, then go on. Write down anything marked **Note:
     overlay line "Game's wave here: ... | other PC: ..." shows each game's own wave counter.
     **Note:** are the two the same (wave number and enemies left) during the fight and after it?
 18. If there is time: both walk to the armory door, the Host presses **F** ("Start next
-    wave"), then the Client. Repeat 13–17 for wave 2.
+    wave"), then the Client. Repeat 13–17 for wave 2. **Note:** does wave 2 end on both PCs?
+    (Host first is the safer order. If the Client starts a wave first and kills an enemy
+    before the Host has started, 0.9.3 kills that enemy on the Host's side when the Host's
+    wave begins: the Host sees one enemy drop at once. **Note** it if you see that.)
 
 ## Part 4. Wrap-up (1 min)
 19. Both: Esc > Exit to Desktop.
@@ -94,6 +111,15 @@ and a restart from the death screen being noticed.
   looks wrong. The log records which one is on.
 
 ## Known limits in this build (not bugs to report)
+- The other player is a stand-in body that stands, walks and runs. He holds no gun and has no
+  shooting, jumping, vigor or skyline moves yet, and he is not shown while the two of you are
+  in different places (one in the hub, one in an arena).
+- Connect in the hub (step 5). After a dropped link inside an arena the fight goes on, but the
+  other player is invisible until both have been to the hub, and the two games can be one
+  enemy apart: use the restart button.
+- While one player has the pause menu or a game box open, that game takes nothing from the
+  other player: the kills are applied when it resumes. If the Host pauses, the enemies stop
+  going to the Client until the Host is back.
 - If the Client dies, the Client's game shows its own death screen; use the restart button
   if things get out of step. Pressing the button while a death screen is open is untested.
 - Esc > Restart Checkpoint takes that player back to the hub, not to wave 1.

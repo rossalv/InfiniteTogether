@@ -117,6 +117,12 @@ target_compile_options(killers_test PRIVATE /W4 /permissive- /utf-8)
 add_test(NAME killers COMMAND killers_test)
 set_tests_properties(killers PROPERTIES TIMEOUT 10)
 
+add_executable(gate_test tests/gate_test.cpp)
+target_include_directories(gate_test PRIVATE src)
+target_compile_options(gate_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME gate COMMAND gate_test)
+set_tests_properties(gate PROPERTIES TIMEOUT 10)
+
 add_executable(protocol_test tests/protocol_test.cpp src/net/protocol.cpp)
 target_include_directories(protocol_test PRIVATE src)
 target_compile_options(protocol_test PRIVATE /W4 /permissive- /utf-8)

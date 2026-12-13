@@ -6,6 +6,7 @@
 #include "ui/d3d11_hook.h"
 #include "ui/overlay.h"
 #include "game/puppet.h"
+#include "game/sections.h"
 #include "game/devcmd.h"
 #include "game/combat.h"
 
@@ -342,6 +343,8 @@ DWORD WINAPI SamplerThread(LPVOID) {
       HandleDump(last_dump);
       Sample(s);
       FeedNet(s);
+      // Which floating sections exist here (game/sections.h): before anything places an actor.
+      sections::NotePlayer(s.map, s.has_pawn, s.floating_section);
       puppet::Tick(s);
       combat::Tick(s);
       devcmd::Tick(s);

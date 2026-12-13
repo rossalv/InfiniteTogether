@@ -23,10 +23,12 @@
 #include "game/devcmd.h"
 #include "game/gait.h"
 #include "game/game_thread.h"
+#include "game/gate.h"
 #include "game/ident.h"
 #include "game/interp.h"
 #include "game/killers.h"
 #include "game/kismet.h"
+#include "game/sections.h"
 #include "game/steer.h"
 #include "net/net.h"
 #include "ue/layout.h"
@@ -252,6 +254,24 @@ arena::GameWave GameWaveOf(const proto::WaveState& w) {
   g.left = w.game_left;
   return g;
 }
+// 0.9.3, both roles, sampler thread: this game's wave gate (game/gate.h). What the other player
+// did to an enemy waits while it is closed: the host keeps the client's hits in g_deferred (in
+// order), the client keeps the host's kills on its copies (Copy::dead, see ClientFrame).
+gate::Gate g_gate;
+struct Deferred {
+  Ref ref;
+  uint16_t id = 0;
+  uint32_t seq = 0;
+  float hd = 0, sd = 0;
+  bool claims_kill = false;
+};
+std::vector<Deferred> g_deferred;  // host
+constexpr size_t kMaxDeferred = 2048;
+bool g_other_running = true;  // host: the client's wave ran at the last look (see SendStates)
+// Client: our lethal hits, by enemy (the Hit's seq). Written by the game thread, read by the
+// sampler (Pair): until the host has answered that hit, the enemy gets no other pawn of ours.
+// Guarded by g_mu.
+std::unordered_map<uint16_t, uint32_t> g_kill_sent;
 // Both roles: our own player's life, for PlayerEvent Died/Respawned.
 int g_life = -1;  // -1 unknown, 0 dead, 1 alive
 ULONGLONG g_dead_since = 0;
@@ -286,28 +306,6 @@ std::atomic<bool> g_restart_button{false};  // overlay: "Restart the arena on bo
 // A restart the other PC asked for, waiting to be run here (sampler thread; see RunRestart).
 bool g_restart_pending = false;
 std::string g_pending_restart_why;
-// The floating sections this game has shown on the current map: bit n = section n. A section is
-// "seen" when the player's own pawn or an enemy of this game was in it, which proves it exists
-// here, so a copy may be moved into it (gait.h MoveSection). Set from the sampler thread and the
-// game thread, cleared by the sampler on a map change.
-std::atomic<uint32_t> g_seen_sections[proto::kMaxSection / 32 + 1] = {};
-void SeeSection(int s) {
-  if (s >= 0 && s <= proto::kMaxSection)
-    g_seen_sections[s / 32].fetch_or(1u << (s % 32), std::memory_order_relaxed);
-}
-bool SectionSeen(int s) {
-  return s >= 0 && s <= proto::kMaxSection &&
-         ((g_seen_sections[s / 32].load(std::memory_order_relaxed) >> (s % 32)) & 1u) != 0;
-}
-// Sampler thread, every sample: a new map forgets the old map's sections; the player's counts.
-void NoteSections(const PlayerSnapshot& s) {
-  static std::string map;
-  if (s.map != map) {
-    map = s.map;
-    for (auto& w : g_seen_sections) w.store(0, std::memory_order_relaxed);
-  }
-  if (s.has_pawn) SeeSection(s.floating_section);
-}
 float Dist2(const float a[3], const float b[3]) {
   float d = 0;
   for (int i = 0; i < 3; ++i) d += (a[i] - b[i]) * (a[i] - b[i]);
@@ -374,6 +372,32 @@ void CheckWaves(ULONGLONG now) {
   if (told || now - since < 8000) return;
   told = true;
   SetNotice("the two games are on different waves: wave %d here, wave %d on the other PC", a.wave, b.wave);
+}
+
+// Sampler thread, both roles, every tick: this game's wave gate. `pc`: our controller (0 =
+// none: no counter, nothing to wait for). `enemies`: any enemy alive here.
+void UpdateGate(uintptr_t pc, bool enemies, ULONGLONG now) {
+  const arena::GameWave game = arena::ReadGameWave(pc);
+  const bool paused = pc && kismet::GamePaused(pc);
+  const bool was_valve = g_gate.valve, was_open = g_gate.open;
+  gate::Update(g_gate, paused, gate::Running(game.known, game.active, game.left), enemies, now);
+  if (g_gate.valve && !was_valve)
+    LOG_WARN("[combat] enemies are alive and the game is not paused, but its wave counter says no wave runs "
+             "(wave %d of %d, %s, %d left) for %llu s: going by the enemies until it does",
+             game.wave, game.waves, game.active ? "active" : "not active", game.left,
+             static_cast<unsigned long long>(gate::kValveMs / 1000));
+  // Every change of the gate or of its reason, while there is anything to wait for (enemies).
+  static int told = -1;
+  const int state = (g_gate.open ? 1 : 0) | (paused ? 2 : 0) | (g_gate.wave_on ? 4 : 0);
+  if (state != told && game.known && (enemies || g_gate.open != was_open)) {
+    told = state;
+    LOG_INFO("[combat] wave gate %s here (%s; wave %d of %d, %s, %d left%s)", g_gate.open ? "open" : "closed",
+             paused ? "the game is paused" : g_gate.wave_on ? "the wave runs" : "no wave runs", game.wave,
+             game.waves, game.active ? "active" : "not active", game.left, g_gate.valve ? "; by the enemies" : "");
+  }
+  std::lock_guard lock(g_mu);
+  g_status.gate_open = g_gate.open;
+  g_status.gate_valve = g_gate.valve;
 }
 
 // ---- options ([Combat] in InfiniteTogether.ini; the overlay changes and saves them) ----------
@@ -467,9 +491,12 @@ void Reset(const char* why, bool tell = false) {
   g_order.clear();
   g_next_scan = 0;  // look for enemies again at once
   SetHostBlock({});
+  if (!g_deferred.empty()) LOG_INFO("[combat] %zu waiting client hits dropped (%s)", g_deferred.size(), why);
+  g_deferred.clear();
   std::lock_guard lock(g_mu);
   g_killers.Clear();
   g_hits.clear();
+  g_status.waiting = 0;
 }
 
 // Game thread, inside ProcessEvent, before XGameInfo.Killed runs: remember who killed whom.
@@ -573,6 +600,10 @@ void HostRestartDetected(const PlayerSnapshot& s, int vanished) {
       }
   }
   std::erase_if(g_enemies, [](const Enemy& e) { return e.vanished_at != 0; });
+  // Client hits still waiting for the old wave's enemies (the wave gate) go with them.
+  std::erase_if(g_deferred, [](const Deferred& d) {
+    return std::none_of(g_enemies.begin(), g_enemies.end(), [&](const Enemy& e) { return e.id == d.id; });
+  });
   // Enemies of the restarted wave that a scan already announced (before the message above, which
   // makes the client drop every copy): number them again from 0, like the client's game does for
   // its own new wave, and announce them again after the message.
@@ -589,9 +620,42 @@ void HostRestartDetected(const PlayerSnapshot& s, int vanished) {
 void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
   const uintptr_t host_pc = s.pc;
   const ULONGLONG now = GetTickCount64();
+  // 0.9.3, the wave gate: enemies stay with the host until our wave runs unpaused and the
+  // client's game says its wave runs too (a client at "Prepare for battle" cannot fight them,
+  // and at our own box nothing here moves). Our valve open: the counters are not trusted here.
+  arena::GameWave other;
+  {
+    std::lock_guard lock(g_mu);
+    other = g_status.other_game;
+  }
+  const bool other_running = g_gate.valve || gate::Running(other.known, other.active, other.left);
+  const bool waves_on = g_gate.open && other_running;
+  // The client's wave just started: hand-overs that failed while it waited are tried at once.
+  if (other_running && !g_other_running)
+    for (Enemy& e : g_enemies) {
+      e.handover_fails = 0;
+      if (e.target_since > now) e.target_since = now;
+    }
+  g_other_running = other_running;
   // The client can be given enemies only while we know where it is, in our map, alive.
-  const bool client_ok = ns.has_remote && ns.remote.has_pawn && ns.remote.map == s.map &&
-                         ns.remote_age_ms < 2000 && ns.remote.health > 0.f;
+  const bool client_there = ns.has_remote && ns.remote.has_pawn && ns.remote.map == s.map &&
+                            ns.remote_age_ms < 2000 && ns.remote.health > 0.f;
+  const bool client_ok = client_there && waves_on;
+  {
+    static int told = -1;  // 0 no wait, 1 our wave, 2 the client's
+    const bool any = std::any_of(g_enemies.begin(), g_enemies.end(), [](const Enemy& e) { return e.alive; });
+    const int wait = !any || !client_there || waves_on ? 0 : !g_gate.open ? 1 : 2;
+    if (wait != told && any) {
+      told = wait;
+      if (wait)
+        SetLast("enemies stay with the host: %s", wait == 1 ? "the wave does not run here yet (or the game is paused)"
+                                                             : "the client has not started its wave yet");
+      else if (client_there)
+        SetLast("both waves run: enemies can go to the client");
+    }
+    std::lock_guard lock(g_mu);
+    g_status.handover_wait = wait;
+  }
   std::vector<uintptr_t> block;
   std::vector<Enemy*> live;
   std::vector<proto::EnemyEntry> entries;
@@ -685,14 +749,16 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
     const steer::Walk walk = steer::Read(e.ref.ptr, !led_by_client);
     en.gait = walk.gait;
     en.section = gait::WireSection(walk.section);
-    if (!led_by_client) SeeSection(walk.section);
+    if (!led_by_client) sections::See(walk.section);
     // An enemy the client leads: its position and section as the client sends them, not where
     // our held pawn is. The held pawn is taken out of a moving section by every move (gait.h),
-    // so its own numbers are in section 0 and up to 151 units off the client's.
+    // so its own numbers are in section 0 and up to 151 units off the client's; and while our
+    // game is paused our pawn may not have followed at all (0.9.3: in every section, so the
+    // client never sees its own copy as "far from the host's").
     Pose op;
-    if (led_by_client && e.owned_section > 0 && e.owned.Sample(net::NowMs(), op)) {
+    if (led_by_client && e.owned.Sample(net::NowMs(), op)) {
       for (int i = 0; i < 3; ++i) en.loc[i] = std::isfinite(op.loc[i]) ? op.loc[i] : 0.f;
-      en.section = gait::WireSection(e.owned_section);
+      en.section = gait::WireSection(op.section);
     }
     if (walk.crouched) en.flags |= proto::kEnemyCrouched;
     // A health drop the client's hits do not explain is the host's (or the world's) doing.
@@ -1006,6 +1072,15 @@ void HandleClientMessages(uintptr_t pc, const std::string& map) {
   const ULONGLONG now = GetTickCount64();
   tokens = std::min(30.0, tokens + static_cast<double>(now - last) * 0.03);
   last = now;
+  // 0.9.3: the client's hits that waited for our wave (the wave gate), in the order they came.
+  if (!g_deferred.empty() && g_gate.open && pc) {
+    LOG_INFO("[combat] the wave runs here: %zu waiting client hits applied now", g_deferred.size());
+    for (const Deferred& d : g_deferred) {
+      const Deferred h = d;
+      gt::Post([=] { ApplyHit(h.ref, h.id, h.seq, h.hd, h.sd, pc, h.claims_kill); });
+    }
+    g_deferred.clear();
+  }
   for (const auto& m : net::TakeGame()) {
     {
       std::lock_guard lock(g_mu);
@@ -1027,6 +1102,7 @@ void HandleClientMessages(uintptr_t pc, const std::string& map) {
         std::memcpy(pose.loc, o.loc, sizeof(o.loc));
         pose.yaw = o.yaw;
         pose.crouch = (o.flags & proto::kEnemyCrouched) ? 1.f : 0.f;  // in step with the location
+        pose.section = o.section;  // a change of section is a jump, never a blend (interp.h)
         e->owned.Push(os.time_ms, m.recv_ms, pose);
         std::memcpy(e->owned_vel, o.vel, sizeof(o.vel));
         e->owned_gait = o.gait;
@@ -1074,8 +1150,27 @@ void HandleClientMessages(uintptr_t pc, const std::string& map) {
     const uint16_t id = h.id;
     const uint32_t seq = h.seq;
     const bool claims_kill = (h.flags & 1) != 0;
+    // 0.9.3, the wave gate: while our wave does not run (the "Prepare for battle" box, a pause)
+    // the hit waits. Applied at the box, a kill is not counted by the arena: the wave then starts
+    // with one enemy too few and never ends (seen in the two-PC run, 2026-12-12).
+    if ((!g_gate.open || !g_deferred.empty()) && g_deferred.size() < kMaxDeferred) {
+      if (g_deferred.empty())
+        SetLast("the client's hits wait until the wave runs here (first: hit #%u on enemy #%u%s)", seq, id,
+                claims_kill ? ", a kill" : "");
+      Deferred d;
+      d.ref = ref;
+      d.id = id;
+      d.seq = seq;
+      d.hd = hd;
+      d.sd = sd;
+      d.claims_kill = claims_kill;
+      g_deferred.push_back(d);
+      continue;
+    }
     gt::Post([=] { ApplyHit(ref, id, seq, hd, sd, pc, claims_kill); });
   }
+  std::lock_guard lock(g_mu);
+  g_status.waiting = static_cast<int>(g_deferred.size());
 }
 
 // =============================================================================================
@@ -1107,6 +1202,11 @@ struct Copy {  // sampler thread
   int samples = 0;
   bool dead = false;
   bool targets_client = false;  // host: this enemy is given to us, so our copy may fire at us
+  // 0.9.3: given to us AND our own wave runs (the wave gate is open): only then does our copy
+  // fight and lead. At our "Prepare for battle" box or in a pause it stays a held copy and we
+  // send no reports, so the host's own pawn goes on fighting the host.
+  bool ours = false;
+  uint32_t kill_seq = 0;  // our lethal hit on it (Hit seq; 0 = none), see g_kill_sent
   bool ever_paired = false;
   ULONGLONG dead_at = 0, paired_at = 0;
   Ref local;  // paired local pawn (ptr 0 = none yet)
@@ -1117,7 +1217,21 @@ struct LocalEnemy {  // sampler thread: a local enemy pawn
   std::string archetype;
   uint16_t order = 0;
   bool paired = false;
+  bool death_noted = false;  // NotePreKills has looked at its death
 };
+
+// 0.9.3: a local enemy that died here while no host enemy was paired with it: our player
+// started a wave before the host did and killed it (each player starts a wave in their own
+// game; seen in the two-PC run of 2026-12-12: three of wave 2's six died on the client that
+// way, and the host never knew). When the host's game announces the enemy of the same
+// archetype and spawn order, it is killed there too (see ClientTick), so both waves end up
+// with the same number of kills.
+struct PreKill {
+  std::string archetype;
+  uint16_t order = 0;
+};
+std::vector<PreKill> g_prekills;  // sampler thread
+constexpr size_t kMaxPreKills = 64;
 
 // What the game thread drives each frame (published by the sampler at ~20 Hz).
 struct Drive {
@@ -1149,6 +1263,7 @@ bool g_client_on = false;    // client role active (fire block, frame callback)
 uintptr_t g_drive_pc = 0;    // the client's own controller (kill instigator)
 bool g_drive_hits_ok = false;  // our player is alive: a copy's death here may be reported
 bool g_drive_paused = false;   // the game is paused (a game box is open): no AI runs
+bool g_drive_gate_open = true; // 0.9.3: our wave runs: the host's kills may be applied to our copies
 
 // Game thread only.
 struct GtCopy {
@@ -1166,7 +1281,7 @@ struct FirstSeen {
   ULONGLONG t = 0;
 };
 std::unordered_map<uintptr_t, FirstSeen> g_first_seen;  // game thread: local enemy -> first frame seen
-uint32_t g_hit_seq = 0;
+std::atomic<uint32_t> g_hit_seq{0};  // game thread (our hits) and sampler thread (pre-kills)
 ULONGLONG g_next_freeze = 0;
 
 void Freeze(uintptr_t pawn, bool on) {
@@ -1349,8 +1464,8 @@ void SteerFrame() { steer::EndFrame(GetTickCount64()); }  // game thread, once p
 int MoveCopy(uintptr_t pawn, uint16_t id, const float loc[3], int section, float crouch, const int32_t* yaw) {
   if (!r.set_loc) return -1;
   const int here = steer::SectionOf(pawn);
-  SeeSection(here);
-  const int to = gait::MoveSection(section, here, SectionSeen(section));
+  sections::See(here);
+  const int to = gait::MoveSection(section, here, sections::Seen(section));
   if (to < 0) {
     static std::unordered_map<uint16_t, int> told;  // enemy -> the section we last logged
     if (told.size() > 256) told.clear();
@@ -1405,7 +1520,7 @@ void ClientFrame() {
   std::vector<Drive> drive;
   std::vector<Ref> frozen;
   uintptr_t pc = 0;
-  bool hits_ok = false, paused = false;
+  bool hits_ok = false, paused = false, gate_open = true;
   {
     std::lock_guard lock(g_drive_mu);
     // Once, on the first frame after the client role ended (this callback stays installed; a
@@ -1432,6 +1547,7 @@ void ClientFrame() {
     pc = g_drive_pc;
     hits_ok = g_drive_hits_ok;
     paused = g_drive_paused;
+    gate_open = g_drive_gate_open;
   }
   core::crash::last = "combat.client_frame";
   const ULONGLONG now = GetTickCount64();
@@ -1509,6 +1625,9 @@ void ClientFrame() {
     if (!std::isfinite(sh) || sh < 0.f) sh = 0.f;
     const bool alive = h > 0.f && Field<uintptr_t>(p, r.controller) != 0;
     if (d.dead) {  // the host says it died: kill our copy through the game
+      // 0.9.3, the wave gate: only while our own wave runs. Killed at our "Prepare for battle"
+      // box, the arena would not count it and our wave would start with one enemy too few.
+      if (!gate_open) continue;
       if (alive && !g.killed && r.killed_by && obj::IsValid(pc)) {
         g.killed = true;
         Hold(p, false);
@@ -1540,6 +1659,7 @@ void ClientFrame() {
                  hit.health_damage);
         std::lock_guard lock(g_mu);
         ++g_status.hits_applied;
+        g_kill_sent[d.id] = hit.seq;  // until the host answers it, this enemy gets no other pawn (Pair)
       }
       continue;
     }
@@ -1578,11 +1698,13 @@ void ClientFrame() {
       float loc[3];
       int32_t yaw = d.b.yaw;
       float crouch = d.crouched ? 1.f : 0.f;  // with the position below: both from one pose
+      int section = d.section;                // and the floating section `loc` is in
       Pose pose;
       if (d.track.Sample(net::NowMs(), pose)) {
         std::memcpy(loc, pose.loc, sizeof(loc));
         yaw = pose.yaw;
         crouch = pose.crouch;
+        section = pose.section;
       } else {
         std::memcpy(loc, d.b.loc, sizeof(loc));
       }
@@ -1592,14 +1714,25 @@ void ClientFrame() {
         // it, so the host's position is our own echoed back. Teleporting it every frame kept it
         // falling and it never shot (seen 2026-12-12). Only a real desync (far apart for a
         // while) is corrected, at most every 3 s.
+        // 0.9.3: the host now sends our own reports back for an enemy we lead, in every section
+        // (before: only on the deck), so this only compares with the host's own pawn in the
+        // first moments of a hand-over. Never across two floating sections (their numbers are
+        // not comparable), and never while the game is paused (nothing moves then: in the
+        // two-PC run of 2026-12-12 this fired every 3 s for as long as the host sat at its
+        // "Prepare for battle" box). The numbers are logged to find out why if it shows again.
         float cur[3] = {};
         core::SafeCopy(cur, reinterpret_cast<const void*>(p + static_cast<uintptr_t>(r.loc.offset)), 12);
-        if (Dist2(cur, loc) < kDesyncSnap * kDesyncSnap || now - g.last_snap < 3000) continue;
+        const int here = steer::SectionOf(p);
+        if (paused || std::max(here, 0) != std::max(section, 0)) continue;
+        const float d2 = Dist2(cur, loc);
+        if (d2 < kDesyncSnap * kDesyncSnap || now - g.last_snap < 3000) continue;
         g.last_snap = now;
-        LOG_WARN("[combat] client: our copy of enemy #%u is far from the host's: moved back", d.id);
+        LOG_WARN("[combat] client: our copy of enemy #%u is %.0f units from the host's: moved back (ours %.0f "
+                 "%.0f %.0f, the host's %.0f %.0f %.0f, floating section %d)",
+                 d.id, std::sqrt(d2), cur[0], cur[1], cur[2], loc[0], loc[1], loc[2], here);
       }
       // A copy that fights us turns to aim at us itself; only the held ones copy the yaw.
-      const int moved_to = MoveCopy(p, d.id, loc, d.section, crouch, d.targets_client ? nullptr : &yaw);
+      const int moved_to = MoveCopy(p, d.id, loc, section, crouch, d.targets_client ? nullptr : &yaw);
       if (d.targets_client) continue;
       if (moved_to >= 0) {
         WriteVelocity(p, d.vel);                              // CopyMode 1
@@ -1617,9 +1750,37 @@ void ClientReset(const char* why) {
   g_copies.clear();
   g_locals.clear();
   g_lorder.clear();
+  g_prekills.clear();
   g_next_local_scan = 0;  // find (and freeze) the local enemies again at once
+  {
+    std::lock_guard lock(g_mu);
+    g_kill_sent.clear();
+    g_status.waiting = 0;
+  }
   std::lock_guard lock(g_drive_mu);
   g_drive.clear();
+}
+
+// Sampler thread, every tick: a local enemy the game saw killed (XGameInfo.Killed) while no host
+// enemy was paired with it is remembered as a pre-kill (see PreKill). A pawn that only vanished
+// or was torn down (a restart, a load) is not a kill.
+void NotePreKills() {
+  for (LocalEnemy& l : g_locals) {
+    if (l.death_noted) continue;
+    const bool gone = !Same(l.ref);
+    if (!gone && Field<float>(l.ref.ptr, r.health) > 0.f && Field<uintptr_t>(l.ref.ptr, r.controller)) continue;
+    {
+      std::lock_guard lock(g_mu);
+      if (!g_killers.Has(l.ref.ptr)) continue;  // not (or not yet) a kill the game saw
+    }
+    l.death_noted = true;
+    if (std::any_of(g_copies.begin(), g_copies.end(), [&](const auto& kv) { return SameRef(kv.second.local, l.ref); }))
+      continue;  // paired: its death goes the normal way (our Hit, or the host killed it)
+    if (g_prekills.size() >= kMaxPreKills) g_prekills.erase(g_prekills.begin());
+    g_prekills.push_back({l.archetype, l.order});
+    SetLast("client: %s #%u died here before the host's game had it: it will be killed there when it appears",
+            l.archetype.c_str(), l.order);
+  }
 }
 
 // Sampler thread: local enemy pawns (same test as the host's Scan). Returns how many live local
@@ -1698,6 +1859,14 @@ void Pair(ULONGLONG now) {
   for (int pass = 0; pass < 2; ++pass) {
     for (auto& [id, c] : g_copies) {
       if (c.local.ptr || (c.dead && c.ever_paired)) continue;
+      // 0.9.3: we killed our copy of it and the host has not answered that hit yet (it waits
+      // there until the host's wave runs, see the wave gate). Its pawn here is gone for good:
+      // it must not take another one (a later enemy's), which the host's answer would then kill.
+      if (!c.dead && c.kill_seq && c.acked < c.kill_seq) continue;
+      // 0.9.3: a host enemy that is dead already only takes its own counterpart (same spawn
+      // order). It can wait a long time now (until our wave runs), and must never take an
+      // enemy of a later wave.
+      if (c.dead && pass == 1) continue;
       for (LocalEnemy& l : g_locals) {
         if (l.paired || l.archetype != c.archetype || (pass == 0 && l.order != c.order)) continue;
         // Never a pawn that is already dead (killed this second, not yet pruned by ScanLocal).
@@ -1771,6 +1940,7 @@ void HandleHostMessages(const std::string& map) {
           std::memcpy(pose.loc, e.loc, sizeof(pose.loc));
           pose.yaw = e.yaw;
           pose.crouch = c.crouched ? 1.f : 0.f;  // in step with the location
+          pose.section = e.section;  // a change of section is a jump, never a blend (interp.h)
           c.track.Push(b.time_ms, recv_ms, pose);
           const bool tc = (e.flags & proto::kEnemyTargetsClient) != 0;
           if (tc != c.targets_client) {
@@ -1829,7 +1999,7 @@ void SendOwned() {
     os.enemies.clear();
   };
   for (const auto& [id, c] : g_copies) {
-    if (c.dead || !c.targets_client || !c.local.ptr || !Same(c.local)) continue;
+    if (c.dead || !c.ours || !c.local.ptr || !Same(c.local)) continue;
     const uintptr_t p = c.local.ptr;
     if (!(Field<float>(p, r.health) > 0.f)) continue;
     proto::OwnedEntry o;
@@ -1843,7 +2013,7 @@ void SendOwned() {
     const steer::Walk walk = steer::Read(p, true);
     o.gait = walk.gait;
     o.section = gait::WireSection(walk.section);
-    SeeSection(walk.section);
+    sections::See(walk.section);
     if (walk.crouched) o.flags |= proto::kEnemyCrouched;
     os.enemies.push_back(o);
     if (os.enemies.size() == proto::kMaxEnemiesPerPacket) flush();
@@ -1881,6 +2051,7 @@ void ClientTick(const PlayerSnapshot& s, bool has_pawn, uint32_t session) {
     std::lock_guard lock(g_mu);
     g_status.game = game;
   }
+  if (has_pawn) NotePreKills();
   if (has_pawn && now >= g_next_local_scan) {
     g_next_local_scan = now + 1000;
     const LocalScan ls = ScanLocal(s.map);
@@ -1898,6 +2069,46 @@ void ClientTick(const PlayerSnapshot& s, bool has_pawn, uint32_t session) {
         SetNotice("the arena restarted here (%d enemies reset): the host is told to restart too", ls.vanished);
       }
     }
+  }
+  // 0.9.3: our wave gate, our lethal hits the host has not answered yet, and which of the
+  // enemies given to us we lead right now.
+  UpdateGate(s.has_pc ? s.pc : 0, !g_locals.empty(), now);
+  {
+    std::lock_guard lock(g_mu);
+    std::erase_if(g_kill_sent, [](const auto& kv) { return !g_copies.count(kv.first); });
+    for (auto& [id, c] : g_copies) {
+      const auto k = g_kill_sent.find(id);
+      c.kill_seq = k == g_kill_sent.end() ? 0 : k->second;
+    }
+  }
+  for (auto& [id, c] : g_copies) c.ours = c.targets_client && g_gate.open;
+  // Pre-kills: the host's game has the enemy now. It dies there too (the host applies the hit
+  // once its own wave runs), and its entry here never takes one of our pawns.
+  for (auto pk = g_prekills.begin(); pk != g_prekills.end();) {
+    const auto hit_it = std::find_if(g_copies.begin(), g_copies.end(), [&](const auto& kv) {
+      const Copy& c = kv.second;
+      return !c.dead && !c.local.ptr && !c.ever_paired && !c.kill_seq && c.archetype == pk->archetype &&
+             c.order == pk->order;
+    });
+    if (hit_it == g_copies.end()) {
+      ++pk;
+      continue;
+    }
+    proto::Hit hit;
+    hit.seq = ++g_hit_seq;
+    hit.id = hit_it->first;
+    hit.health_damage = std::max(hit_it->second.health_max, 1.f);
+    hit.flags = 1;
+    net::SendGame(proto::Encode(hit), true);
+    hit_it->second.kill_seq = hit.seq;
+    {
+      std::lock_guard lock(g_mu);
+      g_kill_sent[hit.id] = hit.seq;
+      ++g_status.hits_applied;
+    }
+    LOG_INFO("[combat] client: host enemy #%u is the %s #%u we killed here before the host had it: killed there "
+             "too (hit #%u)", hit.id, pk->archetype.c_str(), pk->order, hit.seq);
+    pk = g_prekills.erase(pk);
   }
   if (has_pawn) {
     Pair(now);
@@ -1919,7 +2130,7 @@ void ClientTick(const PlayerSnapshot& s, bool has_pawn, uint32_t session) {
     d.shield = c.shield;
     d.acked = c.acked;
     d.dead = c.dead;
-    d.targets_client = c.targets_client;
+    d.targets_client = c.ours;
     std::memcpy(d.vel, c.vel, sizeof(d.vel));
     d.gait = c.gait;
     d.crouched = c.crouched;
@@ -1929,8 +2140,22 @@ void ClientTick(const PlayerSnapshot& s, bool has_pawn, uint32_t session) {
   }
   // Dead host enemies stay a few seconds (so the game thread sees `dead` and kills the copy);
   // one that never had a copy waits up to 2 minutes for our game to spawn it.
+  int waiting = 0;
   for (auto it = g_copies.begin(); it != g_copies.end();) {
-    const Copy& c = it->second;
+    Copy& c = it->second;
+    // 0.9.3, the wave gate: the host's kill is applied to our copy only while our wave runs
+    // (ClientFrame), so until then the entry stays, with its pawn reserved, and its clock
+    // starts when the gate opens.
+    // Only while the kill is still owed here: its pawn lives, or it never had one (its
+    // counterpart has not spawned here yet). One already dead here goes by the clock below.
+    if (c.dead && !g_gate.open &&
+        (!c.ever_paired || (c.local.ptr && Same(c.local) && Field<float>(c.local.ptr, r.health) > 0.f &&
+                            Field<uintptr_t>(c.local.ptr, r.controller)))) {
+      c.dead_at = now;
+      ++waiting;
+      ++it;
+      continue;
+    }
     // Paired: 3 s after the later of death and pairing (a copy claimed late must keep its
     // pawn reserved until the game thread has killed it). Never paired: up to 2 minutes.
     const ULONGLONG since = c.ever_paired ? std::max(c.dead_at, c.paired_at) : c.dead_at;
@@ -1948,8 +2173,16 @@ void ClientTick(const PlayerSnapshot& s, bool has_pawn, uint32_t session) {
     g_drive_pc = s.pc;
     g_drive_hits_ok = has_pawn && s.has_health && s.health > 0.f;
     g_drive_paused = kismet::GamePaused(s.pc);
+    g_drive_gate_open = g_gate.open;
+  }
+  {
+    static int told = 0;
+    if (waiting != told && (waiting == 0 || told == 0))
+      SetLast(waiting ? "the host's kills wait until the wave runs here" : "the wave runs here: the host's kills are applied");
+    told = waiting;
   }
   std::lock_guard lock(g_mu);
+  g_status.waiting = waiting;
   g_status.tracked = static_cast<int>(g_locals.size());
   g_status.alive = alive;
   g_status.spawns_sent = static_cast<uint32_t>(paired);  // client: paired copies
@@ -1991,7 +2224,7 @@ void HostFrame() {
       }
       Pose pose;
       if (!r.set_loc || !r.set_rot || !d.track.Sample(net::NowMs(), pose)) continue;
-      const int moved_to = MoveCopy(p, d.id, pose.loc, d.section, pose.crouch, &pose.yaw);
+      const int moved_to = MoveCopy(p, d.id, pose.loc, pose.section, pose.crouch, &pose.yaw);
       if (moved_to < 0) {
         Stand(p, now);  // not moved (a floating section not seen here): it must not walk on the spot
         continue;
@@ -2280,9 +2513,18 @@ void Tick(const PlayerSnapshot& s) {
   {
     std::lock_guard lock(g_mu);
     if (g_status.role != role) g_status.role = role;
-    if (!connected) g_status.other_game = {};
+    if (!connected) {
+      g_status.other_game = {};
+      g_status.gate_open = true;
+      g_status.gate_valve = false;
+      g_status.handover_wait = 0;
+      g_status.waiting = 0;
+    }
   }
-  NoteSections(s);
+  if (!connected) {
+    g_gate = {};
+    g_other_running = true;
+  }
   // The copy-steering fields (and, while copies walk, the turn actions) are found on this thread.
   if (connected) steer::Tick();
   // A restart window stays open while we have no pawn (the restart's load) and 10 s after:
@@ -2350,6 +2592,7 @@ void Tick(const PlayerSnapshot& s) {
     if (!g_no_pawn_since) g_no_pawn_since = now;
     HostOff();
     SetHostBlock({});
+    UpdateGate(s.has_pc ? s.pc : 0, !g_enemies.empty(), now);
     if (r.ok) HandleClientMessages(s.has_pc ? s.pc : 0, s.map);
     else net::TakeGame();
     return;
@@ -2381,12 +2624,14 @@ void Tick(const PlayerSnapshot& s) {
       std::lock_guard lock(g_mu);
       g_hits.clear();  // a new client numbers its hits from 1 again
     }
+    g_deferred.clear();  // the old client's waiting hits
     Announce("a new client");
   }
   if (now >= g_next_scan) {
     g_next_scan = now + 1000;
     Scan(s.map);
   }
+  UpdateGate(s.pc, !g_enemies.empty(), now);
   HandleClientMessages(s.pc, s.map);
   SendStates(s, ns);
   TrackDamage(s, true);

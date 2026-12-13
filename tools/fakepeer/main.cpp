@@ -48,6 +48,16 @@
 //                             ride section 1, so "--section 1" is what a real host sends there.
 //                             In join mode an owned enemy is reported in the section the host
 //                             gave for it.
+//            --player-section <n|same>  either mode (0.9.3): the floating section our fake PLAYER
+//                             says it stands in (default 0). A real player on the Zeal's deck
+//                             says 1. "same": whatever section the other player reports, so with
+//                             --tour (or --at) the fake player stands on the same floor as the
+//                             real one and its stand-in must be drawn there.
+//            --wave-wait <s>  either mode (0.9.3): for the first s seconds after connecting our
+//                             fake game's own wave counter says "wave 0 of 0, not active" (a
+//                             player still at the "Prepare for battle" box). A real host gives
+//                             such a client no enemies; join mode also holds its --shoot hits
+//                             back that long.
 //
 // Protocol 7 behaviour:
 //   every enemy entry carries a Gait: kGaitAccel, plus kGaitBraking while the fake enemy is not
@@ -87,7 +97,9 @@ void Usage() {
       "         --die-after <s> (join: die, respawn 5 s later)  --request-restart-after <s> (either)\n"
       "         --enemies <Arch:n,...> --hp <n> --kill-every <s> --target-client <n> --restart-after <s>\n"
       "         (host: run a fake wave)  --stop-go --crouch (host: walk/brake/stand, crouching)\n"
-      "         --no-gait (either: send no gait)  --section <n> (host: the enemies' floating section)");
+      "         --no-gait (either: send no gait)  --section <n> (host: the enemies' floating section)\n"
+      "         --player-section <n|same> (either: our player's floating section)\n"
+      "         --wave-wait <s> (either: our game's wave counter says \"not started\" this long)");
 }
 
 }  // namespace
@@ -118,6 +130,9 @@ int main(int argc, char** argv) {
   int request_restart_after = 0;  // either: seconds after start (protocol 6 RestartRequest)
   bool stop_go = false, crouch = false, no_gait = false;  // protocol 7
   int section = 0;  // --section: the floating section our fake enemies say they are in
+  int player_section = 0;        // --player-section: our fake player's own floating section
+  bool player_section_same = false;  // --player-section same: the other player's
+  int wave_wait = 0;             // --wave-wait: seconds our fake game's wave counter says "not started"
 
   int i = 2;
   if (mode == "join") {
@@ -153,6 +168,11 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--crouch")) crouch = true;
     else if (!std::strcmp(argv[i], "--no-gait")) no_gait = true;
     else if (!std::strcmp(argv[i], "--section") && i + 1 < argc) section = std::clamp(std::atoi(argv[++i]), 0, 127);
+    else if (!std::strcmp(argv[i], "--player-section") && i + 1 < argc) {
+      ++i;
+      if (!std::strcmp(argv[i], "same")) player_section_same = true;
+      else player_section = std::clamp(std::atoi(argv[i]), 0, 127);
+    } else if (!std::strcmp(argv[i], "--wave-wait") && i + 1 < argc) wave_wait = std::atoi(argv[++i]);
     else {
       Usage();
       return 2;
@@ -237,6 +257,10 @@ int main(int argc, char** argv) {
   int32_t sent_left = -1;
   uint32_t sent_session = 0;
   uint32_t owned_ignored = 0;
+  // --wave-wait: our fake game's wave counter says "not started" until this long after connecting.
+  ULONGLONG connected_since = 0;
+  uint32_t connected_session = 0;
+  int sent_waiting = -1;
   if (!enemy_spec.empty()) {
     std::map<std::string, uint16_t> order;
     size_t pos = 0;
@@ -262,6 +286,17 @@ int main(int argc, char** argv) {
   }
   for (;;) {
     const ULONGLONG now = GetTickCount64();
+    {
+      const net::Status stw = net::GetStatus();
+      if (stw.phase != net::Phase::Connected) {
+        connected_since = 0;
+      } else if (!connected_since || stw.session != connected_session) {
+        connected_since = now;
+        connected_session = stw.session;
+      }
+    }
+    const bool wave_waiting = wave_wait > 0 && connected_since &&
+                              now - connected_since < static_cast<ULONGLONG>(wave_wait) * 1000;
     for (const auto& m : net::TakeGame()) {
       namespace p = net::proto;
       const auto type = p::PeekType(m.data(), m.size());
@@ -587,11 +622,13 @@ int main(int argc, char** argv) {
         int32_t left = 0;
         for (const Fake& f : wave) left += f.alive ? 1 : 0;
         const uint8_t phase = left > 0 ? 1 : 2;
-        if (!wave_state_sent || phase != sent_phase || left != sent_left || st.session != sent_session) {
+        if (!wave_state_sent || phase != sent_phase || left != sent_left || st.session != sent_session ||
+            sent_waiting != (wave_waiting ? 1 : 0)) {
           wave_state_sent = true;
           sent_phase = phase;
           sent_left = left;
           sent_session = st.session;
+          sent_waiting = wave_waiting ? 1 : 0;
           p::WaveState ws;
           ws.arena = "DLCA_BW";
           ws.wave = kWaveNumber;
@@ -599,12 +636,13 @@ int main(int argc, char** argv) {
           ws.enemies_left = left;
           // Protocol 7: a fake "game's own" counter, as a real host in an arena sends it.
           ws.game_known = true;
-          ws.game_active = left > 0;
-          ws.game_wave = kWaveNumber;
-          ws.game_waves = 15;
-          ws.game_left = left;
+          ws.game_active = left > 0 && !wave_waiting;
+          ws.game_wave = wave_waiting ? 0 : kWaveNumber;
+          ws.game_waves = wave_waiting ? 0 : 15;
+          ws.game_left = wave_waiting ? 0 : left;
           net::SendGame(p::Encode(ws), true);
-          std::printf("wave   sent wave %d phase %u left %d\n", ws.wave, ws.phase, ws.enemies_left);
+          std::printf("wave   sent wave %d phase %u left %d%s\n", ws.wave, ws.phase, ws.enemies_left,
+                      wave_waiting ? " (our game's counter: not started, --wave-wait)" : "");
         }
       }
     }
@@ -660,18 +698,20 @@ int main(int argc, char** argv) {
       int32_t left = 0;
       for (const auto& [id, x] : enemies) left += x.alive ? 1 : 0;
       const uint32_t session = net::GetStatus().session;
-      if (left != game_left_sent || session != game_session_sent) {
+      if (left != game_left_sent || session != game_session_sent || sent_waiting != (wave_waiting ? 1 : 0)) {
         game_left_sent = left;
         game_session_sent = session;
+        sent_waiting = wave_waiting ? 1 : 0;
         p::WaveState ws;
         ws.arena = "DLCA_Master_P";
         ws.game_known = true;
-        ws.game_active = left > 0;
-        ws.game_wave = 1;
-        ws.game_waves = 15;
-        ws.game_left = left;
+        ws.game_active = left > 0 && !wave_waiting;
+        ws.game_wave = wave_waiting ? 0 : 1;
+        ws.game_waves = wave_waiting ? 0 : 15;
+        ws.game_left = wave_waiting ? 0 : left;
         net::SendGame(p::Encode(ws), true);
-        std::printf("wave   sent our game wave 1 of 15, left %d\n", left);
+        if (wave_waiting) std::printf("wave   sent our game wave 0 of 0, not active (--wave-wait)\n");
+        else std::printf("wave   sent our game wave 1 of 15, left %d\n", left);
       }
     }
     if (mode == "join" && request_restart_after > 0 && !restart_requested &&
@@ -698,7 +738,7 @@ int main(int argc, char** argv) {
         std::printf("event  sent Respawned (wave %d)\n", last_wave);
       }
     }
-    if (shoot > 0 && now >= next_hit) {
+    if (shoot > 0 && now >= next_hit && !wave_waiting) {
       next_hit = now + static_cast<ULONGLONG>(every_ms > 50 ? every_ms : 50);
       for (auto& [id, x] : enemies) {
         if (!x.alive) continue;
@@ -717,7 +757,16 @@ int main(int argc, char** argv) {
     net::proto::State s;
     s.has_pawn = true;
     s.map = "DLCA_Master_P";
-    s.section = 0;
+    s.section = static_cast<int8_t>(player_section);
+    if (player_section_same) {
+      const net::Status st1 = net::GetStatus();
+      if (st1.has_remote && st1.remote.has_pawn && st1.remote.section >= 0) {
+        if (st1.remote.section != player_section)
+          std::printf("player our player is in floating section %d now (the other player's)\n", st1.remote.section);
+        player_section = st1.remote.section;
+        s.section = st1.remote.section;
+      }
+    }
     s.time_ms = net::NowMs();
     s.loc[0] = cx + r * std::cos(t);
     s.loc[1] = cy + r * std::sin(t);
@@ -773,10 +822,10 @@ int main(int argc, char** argv) {
                   static_cast<double>(now - start) / 1000.0, net::PhaseName(st.phase),
                   st.detail.c_str(), st.ping_ms, st.sent, st.received);
       if (st.has_remote)
-        std::printf(" | remote %s pos (%.0f, %.0f, %.0f) yaw %.0f hp %.0f/%.0f age %u ms",
+        std::printf(" | remote %s pos (%.0f, %.0f, %.0f) section %d yaw %.0f hp %.0f/%.0f age %u ms",
                     st.remote.map.c_str(), st.remote.loc[0], st.remote.loc[1], st.remote.loc[2],
-                    (st.remote.rot[1] & 0xFFFF) * 360.0 / 65536.0, st.remote.health,
-                    st.remote.health_max, st.remote_age_ms);
+                    static_cast<int>(st.remote.section), (st.remote.rot[1] & 0xFFFF) * 360.0 / 65536.0,
+                    st.remote.health, st.remote.health_max, st.remote_age_ms);
       if (shoot > 0 || !enemies.empty()) {
         size_t owned = 0;
         for (const auto& [id, x] : enemies) owned += x.owned ? 1 : 0;

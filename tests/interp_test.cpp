@@ -122,6 +122,38 @@ int main() {
     fall.Push(50, 50 + kSkew, at(990, 0));
     CHECK(fall.Sample(90 + kSkew + Interp::kDelayMs, p) && Near(p.loc[2], 982, 0.01f));
   }
+  {
+    // The other player steps from the level (section 0) onto a floating deck (section 1): the
+    // same spot reads 150 units lower in the deck's frame. No blend across the change (a blend
+    // would put the puppet between two frames), no extrapolation across it, and the section
+    // travels with the pose.
+    Interp in;
+    Pose p;
+    const auto at = [](float x, float z, int section) {
+      Pose q;
+      q.loc[0] = x;
+      q.loc[2] = z;
+      q.section = section;
+      return q;
+    };
+    in.Push(0, kSkew, at(0, 1000, 0));
+    in.Push(50, 50 + kSkew, at(10, 1000, 0));
+    in.Push(100, 100 + kSkew, at(20, 850, 1));
+    in.Push(150, 150 + kSkew, at(30, 850, 1));
+    CHECK(in.Sample(25 + kSkew + Interp::kDelayMs, p) && p.section == 0 && Near(p.loc[0], 5, 0.01f) &&
+          Near(p.loc[2], 1000, 0.01f));
+    // Between the last sample in section 0 and the first in section 1: the newer one, whole.
+    CHECK(in.Sample(75 + kSkew + Interp::kDelayMs, p) && p.section == 1 && Near(p.loc[0], 20, 0.01f) &&
+          Near(p.loc[2], 850, 0.01f));
+    CHECK(in.Sample(125 + kSkew + Interp::kDelayMs, p) && p.section == 1 && Near(p.loc[0], 25, 0.01f) &&
+          Near(p.loc[2], 850, 0.01f));
+    // Past the newest sample right after the change: held, not carried on at "150 units in 50 ms".
+    Interp step;
+    step.Push(0, kSkew, at(0, 1000, 0));
+    step.Push(50, 50 + kSkew, at(10, 850, 1));
+    CHECK(step.Sample(90 + kSkew + Interp::kDelayMs, p) && p.section == 1 && Near(p.loc[0], 10, 0.01f) &&
+          Near(p.loc[2], 850, 0.01f));
+  }
   if (g_failed) return 1;
   std::puts("interp: all checks passed");
   return 0;

@@ -19,6 +19,11 @@ struct Pose {
   // like the location: whoever corrects the height for it (game/steer.h CrouchLift) then stays
   // in step with the position instead of running kDelayMs ahead of it.
   float crouch = 0;
+  // The floating section `loc` is in (0.9.3; 0 for users that do not set it). Positions in two
+  // sections are numbers in two frames that can move against each other, so a change of
+  // section between two samples is treated like a teleport: no blend and no extrapolation
+  // across it, the newer sample applies at once.
+  int section = 0;
 };
 
 class Interp {
@@ -76,7 +81,7 @@ class Interp {
       if (ahead == 0 || n_ < 2) return true;
       const S& prev = buf_[n_ - 2];
       const float span = static_cast<float>(newest.t - prev.t);
-      if (span <= 0 || span > 250 || Teleport(prev, newest)) return true;
+      if (span <= 0 || span > 250 || Jump(prev, newest)) return true;
       const float e = static_cast<float>(ahead > static_cast<int32_t>(kMaxExtrapMs)
                                              ? kMaxExtrapMs : static_cast<uint32_t>(ahead));
       // A crouch change between the last two samples is a one-off drop or rise of the
@@ -90,10 +95,11 @@ class Interp {
       const int32_t into = static_cast<int32_t>(target - a.t);
       if (into < 0) continue;
       const S& b = buf_[i + 1];
-      if (Teleport(a, b)) {
+      if (Jump(a, b)) {
         out = b.p;
         return true;
       }
+      out.section = b.p.section;
       const float f = static_cast<float>(into) / static_cast<float>(b.t - a.t);
       for (int k = 0; k < 3; ++k) out.loc[k] = a.p.loc[k] + (b.p.loc[k] - a.p.loc[k]) * f;
       out.crouch = a.p.crouch + (b.p.crouch - a.p.crouch) * f;
@@ -111,6 +117,7 @@ class Interp {
     uint32_t t = 0;  // sender clock
     Pose p;
   };
+  static bool Jump(const S& a, const S& b) { return a.p.section != b.p.section || Teleport(a, b); }
   static bool Teleport(const S& a, const S& b) {
     const float dx = b.p.loc[0] - a.p.loc[0], dy = b.p.loc[1] - a.p.loc[1],
                 dz = b.p.loc[2] - a.p.loc[2];

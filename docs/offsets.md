@@ -81,9 +81,11 @@ The offsets are documentation only. "In game" says whether the running game has 
 | XAnimationTrackerBase.TrackTargetEntries | +0x14C | TArray of XAnimationTrackerTargetEntry {Handle, TurnToThresholdOverride, TrackTarget.TrackTargetActor, ...} | trackers | yes (0.9.0): a face target was cleared |
 | XAction_TurnTo.MoveDirectionTurnTresholdDeg | +0xE8 | float | turn block | yes (0.9.0): one shared object, `Gen_ActionGraph.Gen_Human_LowerBody.XAction_TurnTo_0`, own value 30 |
 | XPlayerControllerSPChallenge.CurrentScore / NumberOfEnemiesLeft / CurrentWaveNumber / MaxWaveNumber / bWaveIsActive | +0x1C04 / +0x1C0C / +0x1C10 / +0x1C14 / +0x1C54 | int / int / int / int / bool | the game's wave counter (game/arena.cpp) | yes (0.9.0): matches the HUD; the wave is already "active" at "Prepare for battle" with 0 left |
+| Engine.Actor.SetHidden (function, `bNewHidden`) | by name | script function in the hub's object dump (2026-12-12) | hides the other player's stand-in while it cannot be shown (0.9.3, game/puppet.cpp) | not yet: callable (native index 0) and hiding both meshes is check A of docs/verify_0.9.3.md |
+| WorldInfo.Pauser (via Actor.WorldInfo) | by name | object | the wave gate (0.9.3, game/gate.h) and the restart button: set while a game box or the pause menu is open | yes (0.8.1): set at "Prepare for battle" and when the window loses focus |
 
 Player classes in CitC: controller `XPlayerControllerSPChallenge`, pawn `XHuman > XHumanoid > XPawn > Pawn > Actor`.
-Maps: main menu `XEntry_P`, Clash in the Clouds `DLCA_Master_P`.
+Maps: main menu `XEntry_P`, Clash in the Clouds `DLCA_Master_P` (the hub AND every arena: arenas stream in as `DLCA_ZEP_*` levels under the same persistent map, seen in the two-PC run of 2026-12-12; leaving an arena is a full reload through `XEntry_P`).
 
 ### CL 29795 firing failure (diagnostic only)
 The 2026-12-11 off-target AV (+0x771517, caller +0x77BDD3) led to the
