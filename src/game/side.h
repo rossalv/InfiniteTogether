@@ -23,6 +23,7 @@ uint32_t ShownVersion();      // changes whenever GetShown() would return someth
 actions::Shown GetShown();    // what the other player holds and last did
 bool ShowActions();           // [Puppet] ShowActions (default 1): gun in hand, flash, moves
 void SetShowActions(bool on);
+bool MuzzleFlash();           // [Puppet] MuzzleFlash (default 1; ini only): a flash at the gun per shot
 
 // How to show a weapon the other player holds: read from the game's own third-person model of
 // it (XWeapon.ThirdPersonModelDefinitionArchetype, an XWeaponModelThirdPerson). Resolved on
@@ -36,9 +37,11 @@ struct Gear {
   int32_t socket[2] = {};  // FName of the socket on the holder's body it goes into
   int32_t muzzle[2] = {};  // FName of the muzzle socket on `mesh` ({0,0} = none)
   uintptr_t flash = 0;     // ParticleSystem of its muzzle flash (0 = none found)
-  // Body clips for whoever holds it (FName indices, -1 = none found), and the sets they are in.
+  // Body clips for whoever holds it (FName indices, -1 = none found) and the set each is in.
+  // Only sets made for the same rig as the stand-in's body are listed (see SameRig in side.cpp).
   std::vector<uintptr_t> owner_sets;
-  int32_t clip_fire = -1, clip_reload = -1;
+  int32_t clip_fire = -1, clip_reload = -1, clip_cast = -1;
+  uintptr_t set_fire = 0, set_reload = 0, set_cast = 0;
 };
 // False while it is not resolved yet (the next Tick does it).
 bool GetGear(const std::string& weapon, Gear& out);

@@ -60,6 +60,8 @@ struct Res {
   uintptr_t model_cls = 0, model_tp_cls = 0;  // XCore.XWeaponModel / XWeaponModelThirdPerson
   uintptr_t effect_cls = 0, particle_cls = 0, psys_cls = 0;  // Engine.XEffect, XCore.XEffectParticle, Engine.ParticleSystem
   uintptr_t animset_cls = 0;   // Engine.AnimSet
+  uintptr_t morph_set_cls = 0; // Engine.MorphemeAnimSet
+  Prop set_rig, set_bones;     // MorphemeAnimSet.RigID, AnimSet.TrackBoneNames
   Prop tp_arch;                // XWeapon.ThirdPersonModelDefinitionArchetype
   Prop model_mesh, model_socket, model_muzzle, model_flash, model_sets;  // XWeaponModel.Mesh / AttachmentSocket /
                                // MuzzleSocketName / MuzzleFlashPrimary / OwnerAnimSets
@@ -161,6 +163,9 @@ bool Resolve() {
   }
   need(r.particle_cls, "ParticleSystem", r.particle_system);
   need(r.animset_cls, "Sequences", r.set_seqs);
+  r.morph_set_cls = obj::FindByPath("Engine.MorphemeAnimSet", "Class");
+  need(r.morph_set_cls, "RigID", r.set_rig);
+  need(r.animset_cls, "TrackBoneNames", r.set_bones);
   const uintptr_t seq_cls = obj::FindByPath("Engine.AnimSequence", "Class");
   need(seq_cls, "SequenceName", r.seq_name);
   need_bool(seq_cls, "bIsAdditive", r.seq_additive, r.additive_mask);
@@ -217,7 +222,7 @@ MeleeClip g_melee_clip;
 Status g_status;
 std::string g_last, g_notice, g_follow_text;
 
-std::atomic<bool> g_show_actions{true}, g_follow{true}, g_lock{true};
+std::atomic<bool> g_show_actions{true}, g_flash{true}, g_follow{true}, g_lock{true};
 std::atomic<uint8_t> g_money_mode{proto::kMoneySharedIncome};
 std::atomic<uintptr_t> g_pc{0}, g_pawn{0};  // our own, as the sampler last saw them
 std::atomic<bool> g_connected{false}, g_we_host{false};
@@ -334,23 +339,54 @@ bool Contains(const std::string& hay, const char* needle) {
 }
 
 // The first clip of `sets` that is not additive and whose name has one of `words` (in order
-// of preference). -1 if none.
-int32_t PickClip(const std::vector<uintptr_t>& sets, std::initializer_list<const char*> words) {
+// of preference). -1 if none. `in`: the set it was found in.
+int32_t PickClip(const std::vector<uintptr_t>& sets, std::initializer_list<const char*> words,
+                 uintptr_t* in = nullptr) {
   for (const char* word : words) {
     int32_t found = -1;
-    for (uintptr_t set : sets)
+    for (uintptr_t set : sets) {
       ForEachClip(set, [&](int32_t name, bool additive) {
         if (found < 0 && !additive && name > 0 && Contains(ue::names::Get(name), word)) found = name;
       });
-    if (found >= 0) return found;
+      if (found >= 0) {
+        if (in) *in = set;
+        return found;
+      }
+    }
   }
   return -1;
 }
-bool HasClip(const std::vector<uintptr_t>& sets, int32_t name) {
-  bool found = false;
-  for (uintptr_t set : sets)
+// The set of `sets` that has the clip `name` (not additive). 0 if none.
+uintptr_t SetWithClip(const std::vector<uintptr_t>& sets, int32_t name) {
+  for (uintptr_t set : sets) {
+    bool found = false;
     ForEachClip(set, [&](int32_t n, bool additive) { found = found || (n == name && !additive); });
-  return found;
+    if (found) return set;
+  }
+  return 0;
+}
+
+// The stand-in's body plays Morpheme clips, and those are compiled for one rig: a clip made for
+// another skeleton is not safe to run on it. A set is only used for the body if it is of the
+// same rig as the set the body already walks with (the same RigID and the same list of bones).
+constexpr const char* kBodySet = "GenMale_Unarmed_Animations.GenMale_UA_Locomotion_AnimSet";
+bool SameRig(uintptr_t set, uintptr_t ref) {
+  if (!r.morph_set_cls || r.set_rig.offset <= 0 || r.set_bones.offset <= 0 || !obj::IsValid(set) ||
+      !obj::IsValid(ref) || !rf::IsA(obj::ClassOf(set), r.morph_set_cls) ||
+      !rf::IsA(obj::ClassOf(ref), r.morph_set_cls))
+    return false;
+  if (set == ref) return true;
+  int32_t rig_a = 0, rig_b = 0;
+  ue::TArrayRaw a{}, b{};
+  if (!core::SafeRead(set + static_cast<uintptr_t>(r.set_rig.offset), rig_a) ||
+      !core::SafeRead(ref + static_cast<uintptr_t>(r.set_rig.offset), rig_b) || rig_a != rig_b ||
+      !core::SafeRead(set + static_cast<uintptr_t>(r.set_bones.offset), a) ||
+      !core::SafeRead(ref + static_cast<uintptr_t>(r.set_bones.offset), b) || !a.data || !b.data || !a.num ||
+      a.num != b.num || a.num > 512 || a.max < a.num || b.max < b.num)
+    return false;
+  std::vector<uint8_t> x(a.num * 8u), y(a.num * 8u);  // FName = 8 bytes
+  return core::SafeCopy(x.data(), reinterpret_cast<const void*>(a.data), x.size()) &&
+         core::SafeCopy(y.data(), reinterpret_cast<const void*>(b.data), y.size()) && x == y;
 }
 std::string ClipList(const std::vector<uintptr_t>& sets, size_t max_names) {
   std::string out;
@@ -426,29 +462,41 @@ Gear ResolveGear(const std::string& weapon) {
   if (r.model_flash.offset > 0 && r.flash_visual >= 0 && r.effect_cls && r.particle_system.offset > 0)
     g.flash = FindParticle(
         ue::RPtr(model + static_cast<uintptr_t>(r.model_flash.offset) + static_cast<uintptr_t>(r.flash_visual)), 0);
-  // The holder's own clips for this weapon.
+  // The holder's own clips for this weapon: only from sets made for the body's rig.
+  const uintptr_t body_set = obj::FindByPath(kBodySet);
   if (r.model_sets.offset > 0 && r.animset_cls) {
     ue::TArrayRaw sets{};
     if (core::SafeRead(model + static_cast<uintptr_t>(r.model_sets.offset), sets) && sets.data && sets.num <= 16 &&
         sets.max >= sets.num)
       for (uint32_t i = 0; i < sets.num; ++i) {
         const uintptr_t set = ue::RPtr(sets.data + i * 4);
-        if (obj::IsValid(set) && rf::IsA(obj::ClassOf(set), r.animset_cls)) g.owner_sets.push_back(set);
+        if (!obj::IsValid(set) || !rf::IsA(obj::ClassOf(set), r.animset_cls)) continue;
+        if (SameRig(set, body_set)) {
+          g.owner_sets.push_back(set);
+        } else {
+          LOG_INFO("[side] %s: holder's clip set %s is not for the stand-in's rig, not used",
+                   actions::ShortName(weapon).c_str(), obj::PathOf(set).c_str());
+        }
       }
   }
-  const auto named = [&](const int offsets[3]) -> int32_t {
+  const auto named = [&](const int offsets[3], uintptr_t& in) -> int32_t {
     for (int i = 0; i < 3; ++i) {
       if (offsets[i] < 0) continue;
       const int32_t name = ue::RI32(model + static_cast<uintptr_t>(offsets[i]));
-      if (name > 0 && ue::names::Get(name) != "None" && HasClip(g.owner_sets, name)) return name;
+      if (name <= 0 || ue::names::Get(name) == "None") continue;
+      if (const uintptr_t set = SetWithClip(g.owner_sets, name)) {
+        in = set;
+        return name;
+      }
     }
     return -1;
   };
   if (!g.owner_sets.empty()) {
-    g.clip_fire = named(r.clip_fire);
-    if (g.clip_fire < 0) g.clip_fire = PickClip(g.owner_sets, {"Fire", "Shoot", "Throw", "Cast", "Attack"});
-    g.clip_reload = named(r.clip_reload);
-    if (g.clip_reload < 0) g.clip_reload = PickClip(g.owner_sets, {"Reload"});
+    g.clip_fire = named(r.clip_fire, g.set_fire);
+    if (g.clip_fire < 0) g.clip_fire = PickClip(g.owner_sets, {"Fire", "Shoot", "Attack"}, &g.set_fire);
+    g.clip_reload = named(r.clip_reload, g.set_reload);
+    if (g.clip_reload < 0) g.clip_reload = PickClip(g.owner_sets, {"Reload"}, &g.set_reload);
+    g.clip_cast = PickClip(g.owner_sets, {"Vigor", "Plasmid", "Cast", "Throw", "Grenade"}, &g.set_cast);
   }
   g.ok = true;
   return g;
@@ -466,12 +514,13 @@ void ResolveWantedGear() {
       std::string sets;
       for (uintptr_t set : g.owner_sets) sets += (sets.empty() ? "" : ", ") + obj::PathOf(set);
       LOG_INFO("[side] how to show %s: model %s, mesh %s, held by socket '%s', muzzle '%s', flash %s, holder's clip "
-               "sets [%s], fire clip '%s', reload clip '%s'",
+               "sets [%s], fire clip '%s', reload clip '%s', cast clip '%s'",
                weapon.c_str(), obj::PathOf(g.model).c_str(), obj::PathOf(g.mesh).c_str(),
                ue::names::Get(g.socket[0]).c_str(), g.muzzle[0] > 0 ? ue::names::Get(g.muzzle[0]).c_str() : "",
                g.flash ? obj::PathOf(g.flash).c_str() : "(none found)", sets.c_str(),
                g.clip_fire >= 0 ? ue::names::Get(g.clip_fire).c_str() : "",
-               g.clip_reload >= 0 ? ue::names::Get(g.clip_reload).c_str() : "");
+               g.clip_reload >= 0 ? ue::names::Get(g.clip_reload).c_str() : "",
+               g.clip_cast >= 0 ? ue::names::Get(g.clip_cast).c_str() : "");
       if (!g.owner_sets.empty())
         LOG_INFO("[side] clips a holder of %s has: %s", actions::ShortName(weapon).c_str(),
                  ClipList(g.owner_sets, 60).c_str());
@@ -499,12 +548,16 @@ void ResolveMeleeClip(ULONGLONG now) {
   MeleeClip m;
   const uintptr_t set = obj::FindByPath(kMeleeSet);
   if (obj::IsValid(set) && rf::IsA(obj::ClassOf(set), r.animset_cls)) {
-    m.set = set;
-    m.clip = PickClip({set}, {"Attack", "Swing", "Melee", "Strike", "Hit", ""});
-    m.resolved = m.clip >= 0;
-    if (m.resolved)
-      LOG_INFO("[side] melee swings are shown with clip '%s' of %s (it has: %s)", ue::names::Get(m.clip).c_str(),
-               kMeleeSet, ClipList({set}, 40).c_str());
+    if (!SameRig(set, obj::FindByPath(kBodySet))) {
+      if (tries == 1) LOG_INFO("[side] %s is not for the stand-in's rig (or the body's set is not loaded): no swing clip", kMeleeSet);
+    } else {
+      m.set = set;
+      m.clip = PickClip({set}, {"Attack", "Swing", "Melee", "Strike", "Hit", ""});
+      m.resolved = m.clip >= 0;
+      if (m.resolved)
+        LOG_INFO("[side] melee swings are shown with clip '%s' of %s (it has: %s)", ue::names::Get(m.clip).c_str(),
+                 kMeleeSet, ClipList({set}, 40).c_str());
+    }
   }
   std::lock_guard lock(g_mu);
   g_melee_clip = m;
@@ -968,14 +1021,15 @@ void InstallUseHooks() {  // sampler thread, once
 void LoadOptions() {
   const std::wstring ini = IniPath();
   g_show_actions = GetPrivateProfileIntW(L"Puppet", L"ShowActions", 1, ini.c_str()) != 0;
+  g_flash = GetPrivateProfileIntW(L"Puppet", L"MuzzleFlash", 1, ini.c_str()) != 0;
   const UINT share = GetPrivateProfileIntW(L"Money", L"Share", proto::kMoneySharedIncome, ini.c_str());
   g_money_mode = share <= proto::kLastMoneyMode ? static_cast<uint8_t>(share) : proto::kMoneySeparate;
   g_follow = GetPrivateProfileIntW(L"Lobby", L"Follow", 1, ini.c_str()) != 0;
   g_lock = GetPrivateProfileIntW(L"Lobby", L"LockPaintings", 1, ini.c_str()) != 0;
   LoadPaintings();
-  LOG_INFO("[side] options: show the other player's actions %d, money %s, follow the host %d, joiner's paintings "
-           "locked %d",
-           g_show_actions.load(), money::ModeName(g_money_mode), g_follow.load(), g_lock.load());
+  LOG_INFO("[side] options: show the other player's actions %d (muzzle flash %d), money %s, follow the host %d, "
+           "joiner's paintings locked %d",
+           g_show_actions.load(), g_flash.load(), money::ModeName(g_money_mode), g_follow.load(), g_lock.load());
 }
 void Save(const wchar_t* section, const wchar_t* key, int value) {
   if (!WritePrivateProfileStringW(section, key, std::to_wstring(value).c_str(), IniPath().c_str()))
@@ -1165,6 +1219,7 @@ actions::Shown GetShown() {
   return g_shown;
 }
 bool ShowActions() { return g_show_actions; }
+bool MuzzleFlash() { return g_flash; }
 void SetShowActions(bool on) {
   g_show_actions = on;
   Save(L"Puppet", L"ShowActions", on);

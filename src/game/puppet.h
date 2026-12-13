@@ -49,6 +49,7 @@ struct Status {
   bool hidden = false;  // kept but not shown (the other player is not where we are); `last` says why
   std::string actor;  // full name
   std::string anim;   // e.g. "walk x1.05 at 180 u/s" (empty: not animated)
+  std::string gear;   // e.g. "Machine Gun in the hand", or why it is not shown (empty: nothing held)
   std::string last;   // result of the last request
 };
 Status GetStatus();

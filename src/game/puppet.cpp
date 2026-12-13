@@ -20,6 +20,7 @@
 #include "game/game_thread.h"
 #include "game/interp.h"
 #include "game/sections.h"
+#include "game/side.h"
 #include "net/net.h"
 #include "ue/layout.h"
 #include "ue/mem.h"
@@ -71,6 +72,13 @@ std::atomic<float> g_walk_test_speed{150.f};
 // Tuning aid (overlay checkbox): measures each clip's real ground speed from the planted foot.
 std::atomic<bool> g_foot_probe{false};
 constexpr const char* kFeet[2] = {"GenericHumanLFoot", "GenericHumanRFoot"};
+// What the other player holds (0.10.0). The body's right hand bone: where the gun goes if the
+// body mesh has no socket for it (same naming as the feet above; not seen in game yet).
+constexpr const char* kHandBone = "GenericHumanRHand";
+constexpr uint32_t kFlashGapMs = 90;      // at most ~11 muzzle flashes a second
+constexpr float kFlashLifeS = 1.5f;       // a flash that does not end by itself is removed
+constexpr ULONGLONG kGunRetryMs = 2000;   // after a gun actor was lost or could not be made
+constexpr int kGearSlots = 3;             // AnimSets slots of the body we may fill with action clips
 
 std::atomic<bool> g_follow{true};      // show the other player as a puppet (overlay checkbox)
 // Our own player, for the game thread (written by the sampler under g_mu).
@@ -127,10 +135,44 @@ struct Anim {
   uint32_t est_log_ms{};
 };
 
+// What the other player holds and does, shown on its puppet (game thread). The gun is the
+// weapon's own third-person mesh as one more mesh actor, put into the body's hand every frame
+// the way the head is put on the neck. A shot is a flash at the gun; a swing, a reload and a
+// cast are one-shot clips on the body, where the game has one that fits the body's rig.
+struct GearState {
+  ActorRef gun;
+  std::string want;      // what that player holds in the right hand, as last told
+  std::string weapon;    // what `gun` shows, or what was tried last ("" = nothing)
+  bool known{};          // `info` is that of `weapon`
+  bool tried{};          // a gun for `weapon` was made or could not be: not again until it changes
+  side::Gear info;
+  HeadFit hand;          // where on the body it goes
+  HeadFit muzzle;        // the gun's own muzzle socket (ready = it has one)
+  Vec at{};              // where the gun was put last (world)
+  Rot rot{};
+  bool placed{};
+  ULONGLONG next_try{};
+  ULONGLONG next_ask{};
+  uint32_t seen{};       // side::ShownVersion() handled last
+  bool synced{};         // the counters below are those of the other player's current session
+  uint32_t fires{}, reloads{}, melees{}, vigors{};
+  uint32_t flash_ms{};
+  int flash_fails{};
+  // A one-shot clip on the body, in place of its gait clip.
+  int clip{};            // 0 = none, else an actions::Doing
+  uint32_t clip_start{}, clip_ms{};
+  bool melee_bad{};      // the swing clip did not play: not tried again on this puppet
+  int slot[kGearSlots] = {-1, -1, -1};  // the body's AnimSets slots we filled, and with what
+  uintptr_t slot_set[kGearSlots]{};
+  int slot_next{};
+  std::string note;      // for the overlay: what is shown, or why not
+};
+
 struct Puppet {
   ActorRef body, head;
   HeadFit fit;
   Anim anim;
+  GearState gear;
   Vec feet{};
   int section{};      // the floating section `feet` is in
   int32_t yaw{};
@@ -198,6 +240,12 @@ struct Resolved {
   Prop pawn_cyl, cyl_height;  // Pawn.CylinderComponent, CylinderComponent.CollisionHeight
   Prop delete_me;      // Actor.bDeleteMe (optional): set once the engine has destroyed it
   uint32_t delete_mask = 0;
+  // What the other player holds (all optional).
+  Prop comp_mesh;      // SkeletalMeshComponent.SkeletalMesh
+  Prop mesh_sockets;   // SkeletalMesh.Sockets
+  Prop sock_name;      // SkeletalMeshSocket.SocketName
+  uintptr_t emitter_cls = 0;                     // Engine.EmitterSpawnable (the muzzle flash)
+  const call::Function* set_template = nullptr;  // Engine.EmitterSpawnable.SetTemplate
 } r;
 
 // A UBoolProperty's bit mask (docs/offsets.md). False unless it is a single bit of a DWORD.
@@ -269,7 +317,9 @@ int32_t g_clip_name[kGaits] = {-1, -1, -1, -1};
 int32_t g_node_name = -1;
 int32_t g_foot_name[2] = {-1, -1};
 int32_t g_pelvis_name = -1;
+std::atomic<int32_t> g_hand_name{-1};
 bool ResolveAnimNames() {
+  if (g_hand_name < 0) g_hand_name = ue::names::IndexOf(kHandBone);
   for (int i = 0; i < 2; ++i)
     if (g_foot_name[i] < 0) g_foot_name[i] = ue::names::IndexOf(kFeet[i]);
   if (g_pelvis_name < 0) g_pelvis_name = ue::names::IndexOf("GenericHumanPelvis");
@@ -322,7 +372,14 @@ bool Resolve() {
     ue::reflection::FindProp(sock, "BoneName", r.sock_bone);
     ue::reflection::FindProp(sock, "RelativeLocation", r.sock_loc);
     ue::reflection::FindProp(sock, "RelativeRotation", r.sock_rot);
+    ue::reflection::FindProp(sock, "SocketName", r.sock_name);
   }
+  if (const uintptr_t comp_cls = obj::FindByPath("Engine.SkeletalMeshComponent", "Class"))
+    ue::reflection::FindProp(comp_cls, "SkeletalMesh", r.comp_mesh);
+  if (const uintptr_t mesh_cls = obj::FindByPath("Engine.SkeletalMesh", "Class"))
+    ue::reflection::FindProp(mesh_cls, "Sockets", r.mesh_sockets);
+  r.emitter_cls = obj::FindByPath("Engine.EmitterSpawnable", "Class");
+  r.set_template = call::Describe("Engine.EmitterSpawnable.SetTemplate");
   // Infinite renamed SetLocation/SetRotation to XSetLocal*AndMoveActor but kept them numbered
   // natives (267/299), which ProcessEvent cannot call. The XSetFloating* pair is unnumbered.
   r.set_loc = call::Describe("Engine.Actor.XSetFloatingLocationAndMoveActor");
@@ -440,7 +497,7 @@ std::string Spaces(const char* who, uintptr_t actor, uintptr_t loc_off) {
 }
 
 void Expire(const Puppet& p) {
-  for (const ActorRef* part : {&p.head, &p.body}) {
+  for (const ActorRef* part : {&p.gear.gun, &p.head, &p.body}) {
     // Actor.Destroy is a numbered native (not callable): a tiny LifeSpan makes the engine
     // destroy the actor itself on its next tick.
     if (Same(*part) &&
@@ -465,6 +522,7 @@ void Publish() {
                   current.anim.rate, std::hypot(current.anim.vel[0], current.anim.vel[1]));
     g_status.anim = buf;
   }
+  g_status.gear = alive ? current.gear.note : std::string();
 }
 
 // Game thread: forget the puppet (after expiring it, or when the engine destroyed it).
@@ -538,26 +596,64 @@ uintptr_t BodyComp(const Puppet& p) {
   return obj::IsValid(comp) && obj::OuterOf(comp) == p.body.ptr ? comp : 0;
 }
 
-// Where the head socket is now, in world space: the socket's bone in its current (animated)
+// Where a socket of `comp` is now, in world space: the socket's bone in its current (animated)
 // pose, then the socket's relative transform. Called right after the body was placed, so the
 // bone reflects the new placement (and the pose of the last animation update).
-bool SocketWorld(const Puppet& p, Vec& out, Rot& out_rot) {
-  const uintptr_t comp = BodyComp(p);
-  if (!comp) return false;
+bool SocketWorldOn(uintptr_t comp, const HeadFit& fit, Vec& out, Rot& out_rot) {
+  if (!comp || !obj::IsValid(comp)) return false;
   Vec bone_at{};
   float quat[4] = {};
   call::Params bl(*r.bone_loc), bq(*r.bone_quat);  // Space 0 (the default) = world
-  if (!bl.SetAt(0, p.fit.bone) || !call::Invoke(comp, bl) || !bl.Get("ReturnValue", bone_at) ||
-      !bq.SetAt(0, p.fit.bone) || !call::Invoke(comp, bq) || !bq.Get("ReturnValue", quat))
+  if (!bl.SetAt(0, fit.bone) || !call::Invoke(comp, bl) || !bl.Get("ReturnValue", bone_at) ||
+      !bq.SetAt(0, fit.bone) || !call::Invoke(comp, bq) || !bq.Get("ReturnValue", quat))
     return false;
   const double norm = quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3];
   if (!(norm > 0.98 && norm < 1.02)) return false;
   const M3 b = FromQuat(quat);
-  const Vec& l = p.fit.rel_loc;
+  const Vec& l = fit.rel_loc;
   out = {static_cast<float>(bone_at.x + l.x * b.m[0][0] + l.y * b.m[1][0] + l.z * b.m[2][0]),
          static_cast<float>(bone_at.y + l.x * b.m[0][1] + l.y * b.m[1][1] + l.z * b.m[2][1]),
          static_cast<float>(bone_at.z + l.x * b.m[0][2] + l.y * b.m[1][2] + l.z * b.m[2][2])};
-  out_rot = ToRot(Mul(FromRot(p.fit.rel_rot), b));
+  out_rot = ToRot(Mul(FromRot(fit.rel_rot), b));
+  return true;
+}
+
+bool SocketsUsable() {
+  return r.get_socket && r.bone_loc && r.bone_quat && r.sock_bone.offset >= 0 && r.sock_loc.offset >= 0 &&
+         r.sock_rot.offset >= 0 && r.get_socket->native_index == 0 && r.bone_loc->native_index == 0 &&
+         r.bone_quat->native_index == 0;
+}
+
+// Reads a socket of `comp`'s mesh by name: its bone and relative transform.
+bool ReadSocket(uintptr_t comp, const int32_t name[2], HeadFit& fit) {
+  if (!SocketsUsable() || !comp || name[0] <= 0) return false;
+  const int32_t socket_name[2] = {name[0], name[1]};
+  uintptr_t socket = 0;
+  call::Params gs(*r.get_socket);
+  return gs.SetAt(0, socket_name) && call::Invoke(comp, gs) && gs.Get("ReturnValue", socket) &&
+         obj::IsValid(socket) &&
+         core::SafeRead(socket + static_cast<uintptr_t>(r.sock_bone.offset), fit.bone) &&
+         core::SafeRead(socket + static_cast<uintptr_t>(r.sock_loc.offset), fit.rel_loc) &&
+         core::SafeRead(socket + static_cast<uintptr_t>(r.sock_rot.offset), fit.rel_rot);
+}
+
+// After `fit`'s bone and relative transform were read: checks that the skeleton has a pose
+// there (between `lo` and `hi` units above the body's origin) and stores the socket in the
+// body's own frame as the fallback. False while there is no usable pose yet.
+bool FinishFit(const Puppet& p, HeadFit& fit, float lo, float hi, float& up) {
+  Vec world{};
+  Rot rot{};
+  if (!SocketWorldOn(BodyComp(p), fit, world, rot)) return false;
+  // The socket is in world space, so the body's origin is taken in world space too (its
+  // floating location is in its section's frame, which can be up to a deck's travel away).
+  const Vec at = GetVia<Vec>(r.get_world, p.body.ptr);
+  const Rot facing = GetVia<Rot>(r.get_floating_rot, p.body.ptr);
+  up = world.z - at.z;
+  if (!(up > lo && up < hi) || !(std::hypot(world.x - at.x, world.y - at.y) < 300.f)) return false;  // no pose yet
+  fit.offset = Turn({world.x - at.x, world.y - at.y, world.z - at.z}, -facing.yaw);
+  rot.yaw = (rot.yaw - facing.yaw) & 0xFFFF;
+  fit.rot = rot;
+  fit.ready = true;
   return true;
 }
 
@@ -567,60 +663,66 @@ bool SocketWorld(const Puppet& p, Vec& out, Rot& out_rot) {
 // every time, from the bone's current pose. All through script functions and reflected
 // fields. False while the skeleton has no usable pose yet.
 bool FitHead(Puppet& p) {
-  if (!r.get_socket || !r.bone_loc || !r.bone_quat || r.head_socket < 0 || r.sock_bone.offset < 0 ||
-      r.sock_loc.offset < 0 || r.sock_rot.offset < 0 || r.get_socket->native_index != 0 ||
-      r.bone_loc->native_index != 0 || r.bone_quat->native_index != 0)
-    return false;
-  const uintptr_t body = p.body.ptr;
-  const uintptr_t comp = BodyComp(p);
-  if (!comp) return false;
+  if (!SocketsUsable() || r.head_socket < 0) return false;
   const int32_t socket_name[2] = {r.head_socket, 0};
-  uintptr_t socket = 0;
-  call::Params gs(*r.get_socket);
-  if (!gs.SetAt(0, socket_name) || !call::Invoke(comp, gs) || !gs.Get("ReturnValue", socket) ||
-      !obj::IsValid(socket))
-    return false;
-  if (!core::SafeRead(socket + static_cast<uintptr_t>(r.sock_bone.offset), p.fit.bone) ||
-      !core::SafeRead(socket + static_cast<uintptr_t>(r.sock_loc.offset), p.fit.rel_loc) ||
-      !core::SafeRead(socket + static_cast<uintptr_t>(r.sock_rot.offset), p.fit.rel_rot))
-    return false;
-  Vec world{};
-  Rot rot{};
-  if (!SocketWorld(p, world, rot)) return false;
-  // The socket is in world space, so the body's origin is taken in world space too (its
-  // floating location is in its section's frame, which can be up to a deck's travel away).
-  const Vec at = GetVia<Vec>(r.get_world, body);
-  const Rot facing = GetVia<Rot>(r.get_floating_rot, body);
-  const float up = world.z - at.z;
-  if (!(up > 60 && up < 400)) return false;  // no pose yet
-  p.fit.offset = Turn({world.x - at.x, world.y - at.y, world.z - at.z}, -facing.yaw);
-  rot.yaw = (rot.yaw - facing.yaw) & 0xFFFF;
-  p.fit.rot = rot;
-  p.fit.ready = true;
+  float up = 0;
+  if (!ReadSocket(BodyComp(p), socket_name, p.fit) || !FinishFit(p, p.fit, 60.f, 400.f, up)) return false;
   LOG_INFO("Puppet: head socket %s is %.1f units up (offset %.1f %.1f %.1f, rotation %d %d %d)",
-           kHeadSocket, up, p.fit.offset.x, p.fit.offset.y, p.fit.offset.z, rot.pitch, rot.yaw, rot.roll);
+           kHeadSocket, up, p.fit.offset.x, p.fit.offset.y, p.fit.offset.z, p.fit.rot.pitch, p.fit.rot.yaw,
+           p.fit.rot.roll);
   return true;
 }
 
+// Puts one attached part (the head, the gun) where its socket on the body is now, in world
+// space (section 0), read after the body was placed, so it stays on the body wherever the
+// section is right now. Before the socket is known the part sits at the body's origin.
+// `where`/`facing`: set if the part was put at the socket's own place (else left alone). A
+// hidden body need not have a fresh pose, so its parts go by the stored offset.
+bool PlacePart(const Puppet& p, const ActorRef& part, const HeadFit& fit, Vec feet, int32_t yaw, int section,
+               Vec* where = nullptr, Rot* facing = nullptr) {
+  if (!fit.ready) return Place(part.ptr, feet, {0, yaw & 0xFFFF, 0}, section);
+  Vec at{};
+  Rot rot{};
+  if (!p.hidden && SocketWorldOn(BodyComp(p), fit, at, rot)) {
+    if (!Place(part.ptr, at, rot)) return false;
+    if (where) *where = at;
+    if (facing) *facing = rot;
+    return true;
+  }
+  const Vec off = Turn(fit.offset, yaw);
+  return Place(part.ptr, {feet.x + off.x, feet.y + off.y, feet.z + off.z},
+               {fit.rot.pitch, (fit.rot.yaw + yaw) & 0xFFFF, fit.rot.roll}, section);
+}
+
 // Moves the whole puppet: `feet` is the body's origin in floating section `section`, `yaw`
-// where it faces. The head goes where the body's head socket is in world space (section 0),
-// read after the body was placed, so it stays on the neck wherever the section is right now.
+// where it faces. The head and the gun follow their sockets on the body.
 bool Move(Puppet& p, Vec feet, int32_t yaw, int section = 0) {
   if (!Alive(p) || !Place(p.body.ptr, feet, {0, yaw & 0xFFFF, 0}, section)) return false;
   p.feet = feet;
   p.section = section;
   p.yaw = yaw & 0xFFFF;
-  if (!p.head.ptr) return true;
-  if (!p.fit.ready) return Place(p.head.ptr, feet, {0, yaw & 0xFFFF, 0}, section);
-  Vec at{};
-  Rot rot{};
-  if (SocketWorld(p, at, rot)) return Place(p.head.ptr, at, rot);
-  const Vec off = Turn(p.fit.offset, yaw);
-  return Place(p.head.ptr, {feet.x + off.x, feet.y + off.y, feet.z + off.z},
-               {p.fit.rot.pitch, (p.fit.rot.yaw + yaw) & 0xFFFF, p.fit.rot.roll}, section);
+  const bool ok = !p.head.ptr || PlacePart(p, p.head, p.fit, feet, yaw, section);
+  // The gun is an extra: if it cannot be placed, the puppet still moved.
+  GearState& g = p.gear;
+  if (g.gun.ptr && Same(g.gun)) {
+    g.placed = false;
+    Vec at{NAN, 0, 0};
+    Rot rot{};
+    if (PlacePart(p, g.gun, g.hand, feet, yaw, section, &at, &rot) && !std::isnan(at.x)) {
+      g.at = at;
+      g.rot = rot;
+      g.placed = true;
+    }
+  }
+  return ok;
 }
 
-// Actor.SetHidden on both parts. A hidden puppet keeps its meshes and clips loaded: they are
+bool HidePart(const ActorRef& part, bool hidden) {
+  call::Params h(*r.set_hidden);
+  return Same(part) && h.SetAt(0, static_cast<uint32_t>(hidden ? 1 : 0)) && call::Invoke(part.ptr, h);
+}
+
+// Actor.SetHidden on every part. A hidden puppet keeps its meshes and clips loaded: they are
 // part of the hub, and once nothing uses them the game unloads them when the hub streams out
 // for an arena ("mesh not loaded in this map", two-PC run 2026-12-12).
 bool SetHidden(Puppet& p, bool hidden) {
@@ -628,9 +730,11 @@ bool SetHidden(Puppet& p, bool hidden) {
   bool ok = true;
   for (const ActorRef* part : {&p.body, &p.head}) {
     if (!part->ptr) continue;
-    call::Params h(*r.set_hidden);
-    ok = Same(*part) && h.SetAt(0, static_cast<uint32_t>(hidden ? 1 : 0)) && call::Invoke(part->ptr, h) && ok;
+    ok = HidePart(*part, hidden) && ok;
   }
+  // The gun stays hidden until it is in the hand; a failure here is its own (ShowGear drops a
+  // gun that is gone).
+  if (p.gear.gun.ptr && (hidden || p.gear.hand.ready)) HidePart(p.gear.gun, hidden);
   if (ok) p.hidden = hidden;
   return ok;
 }
@@ -801,6 +905,13 @@ void Animate(Puppet& p, uint32_t now) {
   }
   const float rate =
       gait == kIdle ? 1.f : std::clamp(speed / std::max(g_clip_speed[gait].load(), 1.f), 0.5f, 1.8f);
+  // A one-shot action clip plays to its end; only a swing keeps playing while the body moves.
+  if (GearState& g = p.gear; g.clip) {
+    const bool soft = g.clip != static_cast<int>(actions::Doing::Melee);
+    if (now - g.clip_start < g.clip_ms && !(soft && gait != kIdle)) return;
+    g.clip = 0;
+    a.gait = -1;  // back to the gait clip, below
+  }
   if (gait != a.gait) {
     core::crash::last = "puppet.anim";
     if (!SetGait(a, gait, rate)) {
@@ -836,6 +947,327 @@ bool SpawnPart(uintptr_t pc, uintptr_t mesh, uintptr_t tmpl, Vec at, Rot face, i
   return obj::IsValid(comp) && obj::OuterOf(comp) == actor &&
          m.Set("NewMesh", mesh) && call::Invoke(comp, m) &&
          DisableCollision(actor) && IgnoreProjectiles(actor, cls);
+}
+
+// --- What the other player holds and does (game thread) ---
+
+void SetGearNote(Puppet& p, const std::string& note) {
+  if (p.gear.note == note) return;
+  p.gear.note = note;
+  LOG_INFO("Puppet: gear: %s", note.c_str());
+  Publish();
+}
+
+void DropGun(Puppet& p) {
+  GearState& g = p.gear;
+  if (Same(g.gun) && !core::SafeWrite(g.gun.ptr + static_cast<uintptr_t>(r.lifespan.offset), 0.001f))
+    LOG_ERROR("Puppet: LifeSpan write failed (gun)");
+  g.gun = {};
+  g.hand = {};
+  g.muzzle = {};
+  g.placed = false;
+}
+
+// The sockets of the body's mesh, logged once per run of the game: what a gun could be held by.
+void LogBodySockets(uintptr_t comp) {
+  static bool logged = false;
+  if (logged || r.comp_mesh.offset < 0 || r.mesh_sockets.offset < 0 || r.sock_name.offset < 0) return;
+  logged = true;
+  const uintptr_t mesh = ue::RPtr(comp + static_cast<uintptr_t>(r.comp_mesh.offset));
+  ue::TArrayRaw list{};
+  if (!obj::IsValid(mesh) || !core::SafeRead(mesh + static_cast<uintptr_t>(r.mesh_sockets.offset), list) ||
+      !list.data || list.num > 256 || list.max < list.num)
+    return;
+  std::string all;
+  for (uint32_t i = 0; i < list.num; ++i) {
+    const uintptr_t socket = ue::RPtr(list.data + i * 4);
+    if (!obj::IsValid(socket)) continue;
+    all += (all.empty() ? "" : ", ") +
+           ue::names::Get(ue::RI32(socket + static_cast<uintptr_t>(r.sock_name.offset))) + "@" +
+           ue::names::Get(ue::RI32(socket + static_cast<uintptr_t>(r.sock_bone.offset)));
+  }
+  LOG_INFO("Puppet: the body mesh %s has %u sockets (name@bone): %s", obj::PathOf(mesh).c_str(), list.num,
+           all.c_str());
+}
+
+// Where the gun goes on the body: the socket the game's own third-person model of the weapon
+// names; else a socket of the body's mesh on the right hand bone; else that bone itself.
+// False while the skeleton has no pose yet (retried), or for good after 120 tries.
+bool FitHand(Puppet& p) {
+  GearState& g = p.gear;
+  const uintptr_t comp = BodyComp(p);
+  if (!SocketsUsable() || !comp) return false;
+  LogBodySockets(comp);
+  const int32_t hand_bone = g_hand_name;
+  const char* how = "the weapon's own socket";
+  HeadFit fit;
+  if (!ReadSocket(comp, g.info.socket, fit)) {
+    bool found = false;
+    const uintptr_t mesh = r.comp_mesh.offset >= 0 ? ue::RPtr(comp + static_cast<uintptr_t>(r.comp_mesh.offset)) : 0;
+    ue::TArrayRaw list{};
+    if (hand_bone > 0 && r.mesh_sockets.offset >= 0 && obj::IsValid(mesh) &&
+        core::SafeRead(mesh + static_cast<uintptr_t>(r.mesh_sockets.offset), list) && list.data && list.num <= 256 &&
+        list.max >= list.num) {
+      for (uint32_t i = 0; i < list.num && !found; ++i) {
+        const uintptr_t socket = ue::RPtr(list.data + i * 4);
+        if (!obj::IsValid(socket) || ue::RI32(socket + static_cast<uintptr_t>(r.sock_bone.offset)) != hand_bone) continue;
+        found = core::SafeRead(socket + static_cast<uintptr_t>(r.sock_bone.offset), fit.bone) &&
+                core::SafeRead(socket + static_cast<uintptr_t>(r.sock_loc.offset), fit.rel_loc) &&
+                core::SafeRead(socket + static_cast<uintptr_t>(r.sock_rot.offset), fit.rel_rot);
+      }
+    }
+    how = "a socket on the right hand bone";
+    if (!found) {
+      if (hand_bone <= 0) return false;
+      fit = {};
+      fit.bone[0] = hand_bone;  // the bone itself
+      how = "the right hand bone";
+    }
+  }
+  float up = 0;
+  if (!FinishFit(p, fit, 10.f, 400.f, up)) return false;
+  fit.tries = g.hand.tries;
+  g.hand = fit;
+  LOG_INFO("Puppet: gun held by %s (%s, bone %s), %.1f units up (offset %.1f %.1f %.1f)", how,
+           ue::names::Get(g.info.socket[0]).c_str(), ue::names::Get(fit.bone[0]).c_str(), up, fit.offset.x,
+           fit.offset.y, fit.offset.z);
+  return true;
+}
+
+bool SpawnGun(Puppet& p) {
+  GearState& g = p.gear;
+  core::crash::last = "puppet.gun";
+  ActorRef gun;
+  if (!SpawnPart(p.body.ptr, g.info.mesh, 0, p.feet, {0, p.yaw, 0}, p.section, gun)) {
+    if (Same(gun)) core::SafeWrite(gun.ptr + static_cast<uintptr_t>(r.lifespan.offset), 0.001f);
+    return false;
+  }
+  // Out of sight until it is in the hand (a part without its socket sits at the body's feet).
+  if (!HidePart(gun, true)) {
+    core::SafeWrite(gun.ptr + static_cast<uintptr_t>(r.lifespan.offset), 0.001f);
+    return false;
+  }
+  g.gun = gun;
+  g.hand = {};
+  g.muzzle = {};
+  g.placed = false;
+  // Its own muzzle socket, for the flash (read now, used with a distance check).
+  const uintptr_t comp = ue::RPtr(gun.ptr + static_cast<uintptr_t>(r.comp.offset));
+  if (g.info.muzzle[0] > 0 && obj::IsValid(comp) && obj::OuterOf(comp) == gun.ptr)
+    g.muzzle.ready = ReadSocket(comp, g.info.muzzle, g.muzzle);
+  return true;
+}
+
+// Puts a clip set into the anim body's own AnimSets, unless it is there already: into an empty
+// slot, or over the set we put in longest ago. Only our instance's array is written, and only
+// slots that are empty or hold what we wrote ourselves.
+bool EnsureSet(Puppet& p, uintptr_t set) {
+  Anim& a = p.anim;
+  GearState& g = p.gear;
+  ue::TArrayRaw sets{};
+  uintptr_t items[16] = {};
+  if (!a.comp || !obj::IsValid(a.comp) || !obj::IsValid(set) || r.anim_sets.offset < 0) return false;
+  if (!core::SafeRead(a.comp + static_cast<uintptr_t>(r.anim_sets.offset), sets) || !sets.data || !sets.num ||
+      sets.num > 16 || sets.max < sets.num ||
+      !core::SafeCopy(items, reinterpret_cast<const void*>(sets.data), sets.num * sizeof(uintptr_t)))
+    return false;
+  int slot = -1;
+  for (uint32_t i = 0; i < sets.num; ++i) {
+    if (items[i] == set) return true;
+    if (!items[i] && slot < 0) slot = static_cast<int>(i);
+  }
+  const int mine = g.slot_next % kGearSlots;
+  if (slot < 0) {
+    // Full. The node plays a gait clip now (see PlayClip), which is in none of our slots.
+    slot = g.slot[mine];
+    if (g.clip || slot < 0 || slot >= static_cast<int>(sets.num) || items[slot] != g.slot_set[mine]) return false;
+  }
+  if (!core::SafeWrite(sets.data + static_cast<uint32_t>(slot) * 4, set)) return false;
+  g.slot[mine] = slot;
+  g.slot_set[mine] = set;
+  g.slot_next = mine + 1;
+  LOG_INFO("Puppet: clip set %s in AnimSets slot %d of %u", obj::PathOf(set).c_str(), slot, sets.num);
+  return true;
+}
+
+enum class Played { Yes, NotNow, BadClip };
+
+// Plays `clip` of `set` once on the body, from its start; Animate() returns to the gait clip
+// when it has ended (at most `max_s` seconds).
+Played PlayClip(Puppet& p, actions::Doing what, uintptr_t set, int32_t clip, uint32_t now, float max_s) {
+  Anim& a = p.anim;
+  GearState& g = p.gear;
+  if (!a.node || !obj::IsValid(a.node) || clip <= 0 || !obj::IsValid(set)) return Played::NotNow;
+  core::crash::last = "puppet.clip";
+  if (!EnsureSet(p, set)) return Played::NotNow;
+  const int32_t name[2] = {clip, 0};
+  call::Params sa(*r.set_anim);
+  if (!sa.Set("Sequence", name) || !call::Invoke(a.node, sa)) return Played::NotNow;
+  a.gait = -1;  // whatever happens next, the node no longer plays its gait clip
+  g.clip = 0;
+  const float len = SeqLength(a.node);
+  call::Params pa(*r.play_anim);
+  if (len <= 0 || !pa.Set("bLoop", 0u) || !pa.Set("InRate", 1.f) || !pa.Set("StartTime", 0.f) ||
+      !call::Invoke(a.node, pa))
+    return Played::BadClip;  // Animate() puts the gait clip back in this same frame
+  g.clip = static_cast<int>(what);
+  g.clip_start = now;
+  g.clip_ms = static_cast<uint32_t>(std::min(len, max_s) * 1000.f);
+  return Played::Yes;
+}
+
+// One flash at the gun: a stock emitter actor with the weapon's own muzzle flash particles,
+// which ends by itself or after kFlashLifeS.
+void Flash(Puppet& p, uint32_t now) {
+  GearState& g = p.gear;
+  if (!side::MuzzleFlash() || g.flash_fails >= 3 || !g.placed || !g.info.flash || !Same(g.gun) ||
+      now - g.flash_ms < kFlashGapMs || !obj::IsValid(r.emitter_cls) || !r.set_template ||
+      r.set_template->native_index != 0)
+    return;
+  g.flash_ms = now;
+  if (!obj::IsValid(g.info.flash) || obj::NameOf(obj::ClassOf(g.info.flash)) != "ParticleSystem") {
+    g.info.flash = 0;  // unloaded since it was found
+    return;
+  }
+  core::crash::last = "puppet.flash";
+  Vec at = g.at;
+  Rot rot = g.rot;
+  if (g.muzzle.ready) {
+    Vec m{};
+    Rot mr{};
+    const uintptr_t comp = ue::RPtr(g.gun.ptr + static_cast<uintptr_t>(r.comp.offset));
+    if (obj::IsValid(comp) && obj::OuterOf(comp) == g.gun.ptr && SocketWorldOn(comp, g.muzzle, m, mr) &&
+        std::hypot(m.x - at.x, m.y - at.y, m.z - at.z) < 300.f) {
+      at = m;
+      rot = mr;
+    }
+  }
+  call::Params sp(*r.spawn);
+  uintptr_t emitter = 0;
+  if (!sp.Set("SpawnClass", r.emitter_cls) || !sp.Set("SpawnLocation", at) || !sp.Set("SpawnRotation", rot) ||
+      !sp.Set("bNoCollisionFail", 1u) || !sp.Set("FloatingSectionIndex", 0) || !call::Invoke(p.body.ptr, sp) ||
+      !sp.Get("ReturnValue", emitter) || !obj::IsValid(emitter) || obj::ClassOf(emitter) != r.emitter_cls) {
+    if (++g.flash_fails == 3) LOG_WARN("Puppet: muzzle flash emitter could not be spawned; no more flashes for this gun");
+    return;
+  }
+  // Its end first: whatever the particle system does, the actor goes away.
+  const bool timed = core::SafeWrite(emitter + static_cast<uintptr_t>(r.lifespan.offset), kFlashLifeS);
+  call::Params st(*r.set_template);
+  if (!timed || !(st.Set("NewTemplate", g.info.flash) || st.SetAt(0, g.info.flash)) ||
+      !(st.Set("bDestroyOnFinish", 1u) || st.SetAt(1, 1u)) || !call::Invoke(emitter, st)) {
+    core::SafeWrite(emitter + static_cast<uintptr_t>(r.lifespan.offset), 0.001f);
+    if (++g.flash_fails == 3) LOG_WARN("Puppet: muzzle flash template could not be set; no more flashes for this gun");
+    return;
+  }
+  static bool said = false;
+  if (!said) {
+    said = true;
+    LOG_INFO("Puppet: first muzzle flash: %s at %.0f %.0f %.0f (%s)", obj::PathOf(g.info.flash).c_str(), at.x, at.y,
+             at.z, g.muzzle.ready ? "the gun's muzzle socket" : "the gun itself");
+  }
+}
+
+// Once per frame while the other player's puppet is shown: the gun it holds, and what it did
+// since the last frame.
+void ShowGear(Puppet& p, uint32_t now) {
+  GearState& g = p.gear;
+  if (!side::ShowActions() || !CanHide()) {
+    if (g.gun.ptr || !g.weapon.empty()) {
+      DropGun(p);
+      g.weapon.clear();
+      g.known = g.tried = false;
+      SetGearNote(p, "");
+    }
+    g.synced = false;
+    return;
+  }
+  const ULONGLONG tick = GetTickCount64();
+  if (g.gun.ptr && !Same(g.gun)) {  // the engine destroyed it (its mesh went with a map part)
+    DropGun(p);
+    g.tried = false;
+    g.next_try = tick + kGunRetryMs;
+    SetGearNote(p, actions::ShortName(g.weapon) + ": the gun in the hand was removed by the game, trying again");
+  }
+  // What is new since the last frame.
+  uint32_t fires = 0, reloads = 0, melees = 0, vigors = 0;
+  if (const uint32_t version = side::ShownVersion(); version != g.seen || !g.synced) {
+    g.seen = version;
+    const actions::Shown s = side::GetShown();
+    g.want = s.weapon[net::proto::kHandRight];
+    if (g.synced && s.fires >= g.fires && s.reloads >= g.reloads && s.melees >= g.melees && s.vigors >= g.vigors) {
+      fires = s.fires - g.fires;
+      reloads = s.reloads - g.reloads;
+      melees = s.melees - g.melees;
+      vigors = s.vigors - g.vigors;
+    }
+    g.fires = s.fires;
+    g.reloads = s.reloads;
+    g.melees = s.melees;
+    g.vigors = s.vigors;
+    g.synced = true;
+  }
+  // The gun.
+  if (g.want != g.weapon) {
+    DropGun(p);
+    g.weapon = g.want;
+    g.known = g.tried = false;
+    g.info = {};
+    g.flash_fails = 0;
+    g.next_try = std::max(g.next_try, tick + 150);  // a quick weapon wheel does not spawn every gun on the way
+    g.next_ask = 0;
+    if (g.weapon.empty()) SetGearNote(p, "");
+  }
+  if (!g.weapon.empty() && !g.known && tick >= g.next_ask) {
+    g.next_ask = tick + 100;
+    g.known = side::GetGear(g.weapon, g.info);  // resolved on the sampler thread
+    if (g.known && !g.info.ok) SetGearNote(p, actions::ShortName(g.weapon) + " is not shown in the hand: " + g.info.why);
+  }
+  if (g.known && g.info.ok && !g.gun.ptr && !g.tried && tick >= g.next_try) {
+    g.tried = true;
+    if (!SpawnGun(p)) {
+      g.tried = false;
+      g.next_try = tick + kGunRetryMs * 5;
+      SetGearNote(p, actions::ShortName(g.weapon) + " is not shown in the hand: its mesh could not be spawned");
+    }
+  }
+  if (g.gun.ptr && !g.hand.ready) {
+    core::crash::last = "puppet.fit_hand";
+    if (FitHand(p)) {
+      Move(p, p.feet, p.yaw, p.section);
+      if (g.placed && HidePart(g.gun, false)) {
+        SetGearNote(p, actions::ShortName(g.weapon) + " in the hand");
+      } else {
+        DropGun(p);
+        SetGearNote(p, actions::ShortName(g.weapon) + " is not shown in the hand: it could not be placed there");
+      }
+    } else if (++g.hand.tries >= 120) {
+      DropGun(p);
+      SetGearNote(p, actions::ShortName(g.weapon) + " is not shown in the hand: the body has no socket or hand bone for it");
+    }
+  }
+  // What it did. A swing shows always; the others only on a standing body (it has one
+  // full-body clip at a time, and a moving body needs its steps).
+  if (!(fires || reloads || melees || vigors)) return;
+  const bool standing = std::hypot(p.anim.vel[0], p.anim.vel[1]) < 40.f;
+  if (melees && !g.melee_bad) {
+    const side::MeleeClip m = side::GetMeleeClip();
+    if (m.resolved && PlayClip(p, actions::Doing::Melee, m.set, m.clip, now, 1.5f) == Played::BadClip) {
+      g.melee_bad = true;
+      LOG_WARN("Puppet: the swing clip did not play on the body; swings are not shown");
+    }
+  } else if (reloads && standing && g.known && g.info.clip_reload > 0) {
+    if (PlayClip(p, actions::Doing::Reloading, g.info.set_reload, g.info.clip_reload, now, 3.5f) == Played::BadClip)
+      g.info.clip_reload = -1;
+  } else if (vigors && standing && g.known && g.info.clip_cast > 0) {
+    if (PlayClip(p, actions::Doing::Casting, g.info.set_cast, g.info.clip_cast, now, 1.5f) == Played::BadClip)
+      g.info.clip_cast = -1;
+  } else if (fires && standing && g.known && g.info.clip_fire > 0 &&
+             !(g.clip == static_cast<int>(actions::Doing::Firing) && now - g.clip_start < 150) &&
+             (g.clip == 0 || g.clip == static_cast<int>(actions::Doing::Firing))) {
+    if (PlayClip(p, actions::Doing::Firing, g.info.set_fire, g.info.clip_fire, now, 0.8f) == Played::BadClip)
+      g.info.clip_fire = -1;
+  }
+  if (fires) Flash(p, now);
 }
 
 // A controllerless XHuman has no initialized Kynapse bot, and any shot fired near one
@@ -1112,6 +1544,7 @@ void DriveFromNet() {
     }
     current.anim.prev_ms = 0;  // the jump from where it was parked is not a walk
     current.anim.vel[0] = current.anim.vel[1] = 0;
+    current.gear.synced = false;  // what the other player did meanwhile is not replayed
     Publish();
     char buf[96];
     std::snprintf(buf, sizeof(buf), "other player's puppet shown (floating section %d)", p.section);
@@ -1142,7 +1575,9 @@ void Frame() {
       current.head = {};
     }
   }
-  Animate(current, net::NowMs());
+  const uint32_t now = net::NowMs();
+  if (current.net) ShowGear(current, now);
+  if (current.serial) Animate(current, now);
 }
 
 // Sampler thread: spawn the other player's puppet. With Actor.SetHidden it is spawned as soon
