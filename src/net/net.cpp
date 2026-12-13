@@ -52,6 +52,7 @@ struct OutMsg {
 };
 std::deque<OutMsg> g_out;                    // combat messages to send
 std::deque<GameMsg> g_in;                    // combat messages received (with arrival time)
+std::deque<GameMsg> g_side;                  // player messages received (proto::kFirstSideType and later)
 constexpr size_t kMaxQueued = 4096;
 
 HANDLE g_thread = nullptr;
@@ -114,6 +115,7 @@ void CloseHost() {
   std::lock_guard lock(g_mutex);
   g_out.clear();
   g_in.clear();
+  g_side.clear();
   g_status.peer.clear();
   g_status.peer_mod_version.clear();
   g_status.has_remote = false;
@@ -260,11 +262,12 @@ void OnReceive(ENetPeer* peer, const uint8_t* data, size_t size) {
     default: {  // every combat type (EnemySpawn and later): queued for the game side
       if (*type < proto::Type::EnemySpawn || !t_peer_ok) return;
       std::lock_guard lock(g_mutex);
-      if (g_in.size() >= kMaxQueued) {
-        g_in.pop_front();
+      auto& q = *type >= proto::kFirstSideType ? g_side : g_in;
+      if (q.size() >= kMaxQueued) {
+        q.pop_front();
         ++g_status.game_dropped;
       }
-      g_in.push_back(GameMsg{std::vector<uint8_t>(data, data + size), NowMs()});
+      q.push_back(GameMsg{std::vector<uint8_t>(data, data + size), NowMs()});
       ++g_status.game_received;
       return;
     }
@@ -283,6 +286,7 @@ void OnDisconnect(ENetPeer* peer) {
     g_status.ping_ms = 0;
     g_out.clear();
     g_in.clear();
+    g_side.clear();
   }
   if (t_hosting) {
     // Keep listening: the other player may reconnect (an open socket is never "Error").
@@ -478,6 +482,13 @@ std::vector<GameMsg> TakeGame() {
   std::lock_guard lock(g_mutex);
   std::vector<GameMsg> out(std::make_move_iterator(g_in.begin()), std::make_move_iterator(g_in.end()));
   g_in.clear();
+  return out;
+}
+
+std::vector<GameMsg> TakeSide() {
+  std::lock_guard lock(g_mutex);
+  std::vector<GameMsg> out(std::make_move_iterator(g_side.begin()), std::make_move_iterator(g_side.end()));
+  g_side.clear();
   return out;
 }
 

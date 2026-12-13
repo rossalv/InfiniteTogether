@@ -59,6 +59,10 @@ struct GameMsg {
 // Combat messages received from the peer since the last call, in arrival order. Capped: the
 // oldest are dropped if nobody takes them.
 std::vector<GameMsg> TakeGame();
+// The messages about the players themselves (proto::kFirstSideType and later: Action, Money,
+// Place), kept apart from the combat messages so each has one reader (game/actions.cpp).
+// Send them with SendGame. Capped like TakeGame.
+std::vector<GameMsg> TakeSide();
 
 struct Status {
   Phase phase = Phase::Idle;

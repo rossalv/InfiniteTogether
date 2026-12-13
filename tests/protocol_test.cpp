@@ -282,9 +282,139 @@ int main() {
       CHECK(Decode(bk.data(), bk.size(), c) && c.kind == k && c.wave == 2);
     }
   }
+  {  // Protocol 8: what the players do.
+    Action a;
+    a.kind = ActionKind::Fire;
+    a.hand = kHandRight;
+    a.flags = kActionHasEnd;
+    a.time_ms = 123456;
+    a.weapon = "PreCoalescedItemAssets.PistolFounder";
+    a.section = 1;
+    a.end[0] = 1.5f;
+    a.end[1] = -2.5f;
+    a.end[2] = 5380.f;
+    const auto b = Encode(a);
+    Action c;
+    CHECK(PeekType(b.data(), b.size()) == Type::Action);
+    CHECK(Decode(b.data(), b.size(), c) && c.kind == ActionKind::Fire && c.hand == kHandRight &&
+          c.flags == kActionHasEnd && c.time_ms == 123456 && c.weapon == a.weapon && c.section == 1 &&
+          c.end[0] == 1.5f && c.end[1] == -2.5f && c.end[2] == 5380.f);
+    CHECK(Truncations<Action>(b));
+    // Every kind round-trips; an empty hand is an empty weapon.
+    for (ActionKind k : {ActionKind::Equip, ActionKind::Reload, ActionKind::Melee, ActionKind::Vigor}) {
+      Action e;
+      e.kind = k;
+      e.hand = kHandMelee;
+      const auto be = Encode(e);
+      CHECK(Decode(be.data(), be.size(), c) && c.kind == k && c.hand == kHandMelee && c.weapon.empty() &&
+            c.section == -1 && c.flags == 0);
+    }
+    // Bad kind, hand, flag, section, and a float that is not a number.
+    std::vector<uint8_t> bad = b;
+    bad[5] = 0;
+    CHECK(!Decode(bad.data(), bad.size(), c));
+    bad[5] = static_cast<uint8_t>(kLastActionKind + 1);
+    CHECK(!Decode(bad.data(), bad.size(), c));
+    bad = b;
+    bad[6] = static_cast<uint8_t>(kLastHand + 1);
+    CHECK(!Decode(bad.data(), bad.size(), c));
+    bad = b;
+    bad[7] = 0x80;
+    CHECK(!Decode(bad.data(), bad.size(), c));
+    Action sec = a;
+    sec.section = -2;
+    const auto bsec = Encode(sec);
+    CHECK(!Decode(bsec.data(), bsec.size(), c));
+    Action nf = a;
+    nf.end[1] = std::nanf("");
+    const auto bnf = Encode(nf);
+    CHECK(!Decode(bnf.data(), bnf.size(), c));
+    // An Action is nothing else, and the old Fire message is not an Action.
+    Money m0;
+    CHECK(!Decode(b.data(), b.size(), m0));
+    const auto bf = Encode(Fire{});
+    CHECK(!Decode(bf.data(), bf.size(), c));
+  }
+  {  // Protocol 8: money.
+    Money a;
+    a.seq = 41;
+    a.mode = kMoneySharedIncome;
+    a.delta = -250;
+    a.balance = 1234;
+    const auto b = Encode(a);
+    Money c;
+    CHECK(PeekType(b.data(), b.size()) == Type::Money);
+    CHECK(Decode(b.data(), b.size(), c) && c.seq == 41 && c.mode == kMoneySharedIncome && c.delta == -250 &&
+          c.balance == 1234);
+    CHECK(Truncations<Money>(b));
+    Money u = a;
+    u.balance = -1;  // "could not be read"
+    const auto bu = Encode(u);
+    CHECK(Decode(bu.data(), bu.size(), c) && c.balance == -1);
+    u.balance = -2;
+    const auto bu2 = Encode(u);
+    CHECK(!Decode(bu2.data(), bu2.size(), c));
+    std::vector<uint8_t> bad = b;
+    bad[9] = static_cast<uint8_t>(kLastMoneyMode + 1);
+    CHECK(!Decode(bad.data(), bad.size(), c));
+  }
+  {  // Protocol 8: where a player is.
+    Place a{PlaceKind::Arena, "DLCA_ZEP_Game", 3};
+    const auto b = Encode(a);
+    Place c;
+    CHECK(PeekType(b.data(), b.size()) == Type::Place);
+    CHECK(Decode(b.data(), b.size(), c) && c.kind == PlaceKind::Arena && c.arena == "DLCA_ZEP_Game" && c.wave == 3);
+    CHECK(Truncations<Place>(b));
+    const auto bh = Encode(Place{PlaceKind::Hub, "", 0});
+    CHECK(Decode(bh.data(), bh.size(), c) && c.kind == PlaceKind::Hub && c.arena.empty() && c.wave == 0);
+    std::vector<uint8_t> bad = b;
+    bad[5] = static_cast<uint8_t>(kLastPlaceKind + 1);
+    CHECK(!Decode(bad.data(), bad.size(), c));
+    const auto bw = Encode(Place{PlaceKind::Arena, "X", -1});
+    CHECK(!Decode(bw.data(), bw.size(), c));
+    // The three player types are the "side" types; every combat type is below them.
+    CHECK(Type::Action == kFirstSideType && Type::PlayerEvent < kFirstSideType && Type::Place > kFirstSideType);
+    std::vector<uint8_t> past = b;
+    past[4] = static_cast<uint8_t>(kLastType + 1);
+    CHECK(!PeekType(past.data(), past.size()));
+  }
+  {  // Protocol 8: going to an arena together.
+    Lobby a;
+    a.kind = LobbyKind::Going;
+    a.arena = "ZEP";
+    a.target = "DLCA_HUB_Gallery_Game.TheWorld.PersistentLevel.XReactiveInterpActor_12";
+    a.section = 0;
+    a.loc[0] = 49790.f;
+    a.loc[1] = -16721.f;
+    a.loc[2] = 5380.f;
+    a.pitch = -300;
+    a.yaw = 32768;
+    const auto b = Encode(a);
+    Lobby c;
+    CHECK(PeekType(b.data(), b.size()) == Type::Lobby);
+    CHECK(Decode(b.data(), b.size(), c) && c.kind == LobbyKind::Going && c.arena == "ZEP" && c.target == a.target &&
+          c.section == 0 && c.loc[0] == 49790.f && c.loc[1] == -16721.f && c.loc[2] == 5380.f && c.pitch == -300 &&
+          c.yaw == 32768);
+    CHECK(Truncations<Lobby>(b));
+    Lobby ask;
+    ask.kind = LobbyKind::Ask;
+    ask.arena = "BW";
+    const auto ba = Encode(ask);
+    CHECK(Decode(ba.data(), ba.size(), c) && c.kind == LobbyKind::Ask && c.arena == "BW" && c.target.empty());
+    std::vector<uint8_t> bad = b;
+    bad[5] = 0;
+    CHECK(!Decode(bad.data(), bad.size(), c));
+    bad[5] = static_cast<uint8_t>(kLastLobbyKind + 1);
+    CHECK(!Decode(bad.data(), bad.size(), c));
+    Lobby nf = a;
+    nf.loc[2] = std::nanf("");
+    const auto bnf = Encode(nf);
+    CHECK(!Decode(bnf.data(), bnf.size(), c));
+    CHECK(Type::Lobby > kFirstSideType && static_cast<uint8_t>(Type::Lobby) == kLastType);
+  }
   {
     Hello h;
-    CHECK(h.version == 7);
+    CHECK(h.version == 8);
   }
   if (g_fail) {
     std::printf("%d check(s) failed\n", g_fail);

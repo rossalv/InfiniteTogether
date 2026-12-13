@@ -1,0 +1,168 @@
+// Tests for game/lobby.h (where a player is, the paintings as learned, following the host).
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "game/lobby.h"
+
+namespace {
+int g_failed = 0;
+void Check(bool ok, const char* what, int line) {
+  if (ok) return;
+  ++g_failed;
+  std::printf("FAIL line %d: %s\n", line, what);
+}
+#define CHECK(x) Check((x), #x, __LINE__)
+
+namespace lb = it::game::lobby;
+using PK = it::net::proto::PlaceKind;
+
+// The level packages loaded in the hub (object list of 2026-12-12).
+const std::vector<std::string> kHub = {
+    "DLCA_HUB_P", "DLCA_Master_P", "DLCA_Hub_LutLab_Liz", "DLCA_Achievements", "DLCA_Hub_LutLab_Game",
+    "DLCA_EMP_LutLab_Sound", "DLCA_HUB_LutLab_Geo", "DLCA_Hub_Liz", "DLCA_Office_Geo", "DLCA_Museum_Geo",
+    "DLCA_Hub_SoundProp", "DLCA_Hub_Sound", "DLCA_ZEP_Transition", "DLCA_EMP_Transition", "DLCA_TWN_Transition",
+    "DLCA_BW_Transition", "DLCA_HUB_Gallery_Game", "DLCA_Hub_Kyn", "DLCA_Hub_Game", "DLCA_CashAwards",
+    "Elizabeth_Base", "AIVO"};
+const std::vector<std::string> kZeal = {"DLCA_Master_P", "DLCA_ZEP_Game", "DLCA_ZEP_Tear_Ext", "DLCA_ZEP_Geo",
+                                        "DLCA_Achievements", "DLCA_CashAwards", "Elizabeth_Base"};
+
+lb::Painting Zeal() {
+  lb::Painting p;
+  p.arena = "ZEP";
+  p.target = "DLCA_HUB_Gallery_Game.TheWorld.PersistentLevel.XReactiveInterpActor_12";
+  p.spot = {0, {49790.f, -16721.f, 5380.f}, -120, 32768};
+  return p;
+}
+lb::Where At(PK k, const char* arena = "") { return lb::Where{k, arena}; }
+}  // namespace
+
+int main() {
+  CHECK(lb::ArenaOfLevel("DLCA_ZEP_Game") == "ZEP");
+  CHECK(lb::ArenaOfLevel("DLCA_BW_Game") == "BW");
+  CHECK(lb::ArenaOfLevel("dlca_emp_game") == "EMP");
+  CHECK(lb::ArenaOfLevel("DLCA_Hub_Game").empty());
+  CHECK(lb::ArenaOfLevel("DLCA_HUB_Gallery_Game").empty());
+  CHECK(lb::ArenaOfLevel("DLCA_Hub_LutLab_Game").empty());
+  CHECK(lb::ArenaOfLevel("DLCA_ZEP_Transition").empty());
+  CHECK(lb::ArenaOfLevel("DLCA_ZEP_Tear_Ext").empty());
+  CHECK(lb::ArenaOfLevel("DLCA__Game").empty() && lb::ArenaOfLevel("").empty() && lb::ArenaOfLevel("S_Game").empty());
+
+  CHECK(lb::Classify(false, "", {}).kind == PK::Loading);
+  CHECK(lb::Classify(true, "XEntry_P", {}).kind == PK::Menu);
+  CHECK(lb::Classify(true, "DLCA_Master_P", kHub).kind == PK::Hub);
+  CHECK(lb::Classify(true, "DLCA_Master_P", kZeal) == At(PK::Arena, "ZEP"));
+  CHECK(lb::Classify(true, "DLCA_Master_P", {"DLCA_Master_P"}).kind == PK::Loading);  // nothing streamed in yet
+  {  // Hub and arena both loaded (the moment of the change): the arena counts.
+    auto both = kHub;
+    both.push_back("DLCA_BW_Game");
+    CHECK(lb::Classify(true, "DLCA_Master_P", both) == At(PK::Arena, "BW"));
+    both.push_back("DLCA_ZEP_Game");  // two arenas at once: not a place
+    CHECK(lb::Classify(true, "DLCA_Master_P", both).kind == PK::Loading);
+  }
+  CHECK(lb::Classify(true, "S_Lighthouse_P", kHub).kind == PK::Unknown);  // the campaign
+  CHECK(lb::Describe(At(PK::Arena, "ZEP"), 3, 15) == "in arena ZEP, wave 3 of 15");
+  CHECK(lb::Describe(At(PK::Hub)) == "in the hub" && lb::Describe(At(PK::Menu)) == "in the main menu");
+
+  {  // Learning the paintings.
+    lb::Paintings k;
+    CHECK(k.Learn(Zeal()) && k.list.size() == 1);
+    CHECK(!k.Learn(Zeal()));  // nothing new
+    CHECK(k.ByArena("ZEP") && k.ByArena("ZEP")->target == Zeal().target && !k.ByArena("BW"));
+    CHECK(k.ByTarget(Zeal().target) && !k.ByTarget("") && !k.ByTarget("X"));
+    lb::Painting bw = Zeal();
+    bw.arena = "BW";
+    bw.target = "DLCA_HUB_Gallery_Game.TheWorld.PersistentLevel.XReactiveInterpActor_13";
+    CHECK(k.Learn(bw) && k.list.size() == 2);
+    // The same arena through another actor replaces the old entry; a target that now leads
+    // elsewhere drops its stale entry.
+    lb::Painting z2 = Zeal();
+    z2.target = "DLCA_HUB_Gallery_Game.TheWorld.PersistentLevel.XReactiveInterpActor_99";
+    CHECK(k.Learn(z2) && k.list.size() == 2 && k.ByArena("ZEP")->target == z2.target);
+    lb::Painting moved = bw;
+    moved.arena = "EMP";
+    CHECK(k.Learn(moved) && k.list.size() == 2 && !k.ByArena("BW") && k.ByArena("EMP"));
+    lb::Painting none;
+    CHECK(!k.Learn(none));
+    // The ini form round-trips.
+    lb::Painting back;
+    CHECK(lb::FromIni("ZEP", lb::ToIni(Zeal()), back) && back.arena == "ZEP" && back.target == Zeal().target &&
+          back.spot.section == 0 && back.spot.loc[0] == 49790.f && back.spot.loc[2] == 5380.f &&
+          back.spot.pitch == -120 && back.spot.yaw == 32768);
+    CHECK(!lb::FromIni("ZEP", "", back) && !lb::FromIni("ZEP", "no bars", back) && !lb::FromIni("", "a|0|1|2|3|4|5", back));
+    CHECK(!lb::FromIni("ZEP", "a|0|1|2", back) && !lb::FromIni("ZEP", "a b|0|1|2|3|4|5", back) &&
+          !lb::FromIni("ZEP", "a|999|1|2|3|4|5", back));
+  }
+
+  {  // The joiner may not lead.
+    lb::Paintings k;
+    k.Learn(Zeal());
+    std::string arena;
+    CHECK(lb::BlockUse(true, true, k, Zeal().target, At(PK::Hub), &arena) && arena == "ZEP");
+    CHECK(lb::BlockUse(true, true, k, Zeal().target, At(PK::Arena, "BW")));   // the host is elsewhere
+    CHECK(!lb::BlockUse(true, true, k, Zeal().target, At(PK::Arena, "ZEP"))); // the host is there: go
+    CHECK(!lb::BlockUse(true, true, k, "Some.Vending.Machine", At(PK::Hub)));
+    CHECK(!lb::BlockUse(false, true, k, Zeal().target, At(PK::Hub)));  // switched off
+    CHECK(!lb::BlockUse(true, false, k, Zeal().target, At(PK::Hub)));  // the host, or not connected
+  }
+
+  {  // Following the host: move, wait for the painting to be in reach, hold Use, arrive.
+    lb::Follow f;
+    CHECK(f.Start(Zeal(), At(PK::Hub), 1000) == lb::Cmd::Move && f.Busy() && f.step == lb::Step::Aim);
+    CHECK(f.Tick(At(PK::Hub), "", 1100) == lb::Cmd::None);
+    CHECK(f.Tick(At(PK::Hub), "Other.Thing", 1200) == lb::Cmd::None);
+    CHECK(f.Tick(At(PK::Hub), Zeal().target, 1300) == lb::Cmd::Press && f.step == lb::Step::Hold);
+    CHECK(f.Tick(At(PK::Hub), Zeal().target, 1300 + lb::kHoldMs - 1) == lb::Cmd::None);
+    CHECK(f.Tick(At(PK::Loading), "", 1300 + lb::kHoldMs) == lb::Cmd::Release && f.step == lb::Step::Arrive);
+    CHECK(f.Tick(At(PK::Loading), "", 20000) == lb::Cmd::None && f.Busy());
+    CHECK(f.Tick(At(PK::Arena, "ZEP"), "", 25000) == lb::Cmd::None && f.step == lb::Step::Done && !f.Busy());
+    CHECK(f.Tick(At(PK::Arena, "ZEP"), "", 26000) == lb::Cmd::None);
+  }
+  {  // The arena shows up while Use is still held: let go, done.
+    lb::Follow f;
+    f.Start(Zeal(), At(PK::Hub), 0);
+    CHECK(f.Tick(At(PK::Hub), Zeal().target, 100) == lb::Cmd::Press);
+    CHECK(f.Tick(At(PK::Arena, "ZEP"), "", 900) == lb::Cmd::Release && f.step == lb::Step::Done);
+  }
+  {  // The painting never comes into reach: one more move, then give up with a reason.
+    lb::Follow f;
+    f.Start(Zeal(), At(PK::Hub), 0);
+    CHECK(f.Tick(At(PK::Hub), "", lb::kAimMs) == lb::Cmd::Move && f.Busy());
+    CHECK(f.Tick(At(PK::Hub), "", lb::kAimMs + 100) == lb::Cmd::None);
+    CHECK(f.Tick(At(PK::Hub), "", 2 * lb::kAimMs) == lb::Cmd::None && f.step == lb::Step::Failed && !f.why.empty());
+  }
+  {  // Starts that cannot work, and the ways out.
+    lb::Follow f;
+    CHECK(f.Start(Zeal(), At(PK::Arena, "ZEP"), 0) == lb::Cmd::None && f.step == lb::Step::Done && f.why.empty());
+    CHECK(f.Start(Zeal(), At(PK::Menu), 0) == lb::Cmd::None && f.step == lb::Step::Failed && !f.why.empty());
+    CHECK(f.Start(Zeal(), At(PK::Arena, "BW"), 0) == lb::Cmd::None && f.step == lb::Step::Failed);
+    lb::Painting unknown;
+    unknown.arena = "TWN";
+    CHECK(f.Start(unknown, At(PK::Hub), 0) == lb::Cmd::None && f.step == lb::Step::Failed);
+    // The arena never loads.
+    f.Start(Zeal(), At(PK::Hub), 0);
+    f.Tick(At(PK::Hub), Zeal().target, 10);
+    f.Tick(At(PK::Hub), Zeal().target, 10 + lb::kHoldMs);
+    CHECK(f.Tick(At(PK::Hub), "", 10 + lb::kHoldMs + lb::kArriveMs) == lb::Cmd::None && f.step == lb::Step::Failed);
+    // We end up in another arena.
+    f.Start(Zeal(), At(PK::Hub), 0);
+    f.Tick(At(PK::Hub), Zeal().target, 10);
+    CHECK(f.Tick(At(PK::Arena, "BW"), "", 500) == lb::Cmd::Release && f.step == lb::Step::Failed);
+    // The link drops while Use is held: let go.
+    f.Start(Zeal(), At(PK::Hub), 0);
+    f.Tick(At(PK::Hub), Zeal().target, 10);
+    CHECK(f.Cancel("the connection ended") == lb::Cmd::Release && f.step == lb::Step::Failed);
+    CHECK(f.Cancel("again") == lb::Cmd::None);
+    // Leaving the hub some other way while aiming.
+    f.Start(Zeal(), At(PK::Hub), 0);
+    CHECK(f.Tick(At(PK::Menu), "", 100) == lb::Cmd::None && f.step == lb::Step::Failed);
+  }
+
+  if (g_failed) {
+    std::printf("%d check(s) failed\n", g_failed);
+    return 1;
+  }
+  std::printf("lobby_test: all checks passed\n");
+  return 0;
+}

@@ -1,0 +1,81 @@
+#pragma once
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "game/actions.h"
+#include "game/player.h"
+#include "net/protocol.h"
+
+// The players' own side of co-op (0.10.0, protocol 8), next to the enemies' (game/combat.h):
+//   - what each player does with its weapons: read here, sent as Action messages, and kept
+//     for the other player's stand-in to show (game/puppet.cpp);
+//   - money: income shared between the two wallets (game/money.h);
+//   - place: which part of the game each player is in.
+// It reads net::TakeSide() and nobody else does. Tick runs on the sampler thread (guarded
+// reads only); the one write, to our own wallet, runs on the game thread (gt::Post).
+namespace it::game::side {
+
+void Tick(const PlayerSnapshot& s);  // sampler thread, after combat::Tick
+
+// ---- for the stand-in (any thread; the game thread reads these every frame) -----------------
+uint32_t ShownVersion();      // changes whenever GetShown() would return something new
+actions::Shown GetShown();    // what the other player holds and last did
+bool ShowActions();           // [Puppet] ShowActions (default 1): gun in hand, flash, moves
+void SetShowActions(bool on);
+
+// How to show a weapon the other player holds: read from the game's own third-person model of
+// it (XWeapon.ThirdPersonModelDefinitionArchetype, an XWeaponModelThirdPerson). Resolved on
+// the sampler thread; every pointer is a game object that must be re-validated before use.
+struct Gear {
+  std::string weapon;      // the weapon's archetype path (the key)
+  bool ok = false;         // mesh and socket were found
+  std::string why;         // if not
+  uintptr_t model = 0;     // the third-person model archetype
+  uintptr_t mesh = 0;      // its SkeletalMesh
+  int32_t socket[2] = {};  // FName of the socket on the holder's body it goes into
+  int32_t muzzle[2] = {};  // FName of the muzzle socket on `mesh` ({0,0} = none)
+  uintptr_t flash = 0;     // ParticleSystem of its muzzle flash (0 = none found)
+  // Body clips for whoever holds it (FName indices, -1 = none found), and the sets they are in.
+  std::vector<uintptr_t> owner_sets;
+  int32_t clip_fire = -1, clip_reload = -1;
+};
+// False while it is not resolved yet (the next Tick does it).
+bool GetGear(const std::string& weapon, Gear& out);
+// A melee swing has no third-person weapon: its clip comes from the game's male melee set.
+struct MeleeClip {
+  bool resolved = false;
+  uintptr_t set = 0;  // the AnimSet (0 = not loaded)
+  int32_t clip = -1;  // FName index
+};
+MeleeClip GetMeleeClip();
+
+// ---- money ----------------------------------------------------------------------------------
+uint8_t MoneyMode();            // our own setting ([Money] Share), proto::kMoney*
+void SetMoneyMode(uint8_t m);   // saved to the ini
+
+struct Status {
+  // Actions.
+  bool sampling = false;         // our own weapons are being read
+  std::string own[3];            // what we hold, short names
+  uint32_t sent_fires = 0, sent_other = 0;
+  std::string other[3];          // what the other player holds, short names
+  std::string other_doing;       // "firing", "reloading", ... or ""
+  uint32_t recv_actions = 0;
+  // Money.
+  bool wallet_known = false;
+  int32_t wallet = 0;
+  int32_t other_wallet = -1;     // as last reported (-1 = unknown)
+  uint8_t mode = 0;              // the setting that rules this session
+  bool mode_from_host = false;   // we are the client and the host's setting differs from ours
+  int64_t mirrored = 0, matched = 0, refused = 0, own_gained = 0;
+  int32_t last_added = 0;        // the newest amount added to our wallet
+  uint32_t last_added_age_ms = 0;
+  // Place.
+  std::string own_place, other_place;  // "hub", "arena DLCA_ZEP_Game, wave 3", ...
+  std::string notice;                  // e.g. the other player went into an arena
+  std::string last;                    // newest outcome worth showing
+};
+Status GetStatus();
+
+}  // namespace it::game::side

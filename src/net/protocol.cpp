@@ -356,4 +356,88 @@ bool Decode(const uint8_t* data, size_t size, PlayerEvent& out) {
   return r.I32(out.wave) && r.Str(out.map) && r.Done();
 }
 
+// ---- Protocol 8: the players ----------------------------------------------------------------
+std::vector<uint8_t> Encode(const Action& m) {
+  Writer w(Type::Action);
+  w.U8(static_cast<uint8_t>(m.kind));
+  w.U8(m.hand);
+  w.U8(m.flags);
+  w.U32(m.time_ms);
+  w.Str(m.weapon);
+  w.I8(m.section);
+  for (float f : m.end) w.F32(f);
+  return w.Take();
+}
+
+bool Decode(const uint8_t* data, size_t size, Action& out) {
+  Reader r(data, size);
+  uint8_t kind = 0;
+  if (!r.Header(Type::Action) || !r.U8(kind) || kind < 1 || kind > kLastActionKind || !r.U8(out.hand) ||
+      out.hand > kLastHand || !r.U8(out.flags) || (out.flags & ~kActionKnownFlags) || !r.U32(out.time_ms) ||
+      !r.Str(out.weapon) || !r.I8(out.section) || out.section < -1)
+    return false;
+  for (float& f : out.end)
+    if (!r.F32(f)) return false;
+  out.kind = static_cast<ActionKind>(kind);
+  return r.Done();
+}
+
+std::vector<uint8_t> Encode(const Money& m) {
+  Writer w(Type::Money);
+  w.U32(m.seq);
+  w.U8(m.mode);
+  w.I32(m.delta);
+  w.I32(m.balance);
+  return w.Take();
+}
+
+bool Decode(const uint8_t* data, size_t size, Money& out) {
+  Reader r(data, size);
+  return r.Header(Type::Money) && r.U32(out.seq) && r.U8(out.mode) && out.mode <= kLastMoneyMode &&
+         r.I32(out.delta) && r.I32(out.balance) && out.balance >= -1 && r.Done();
+}
+
+std::vector<uint8_t> Encode(const Place& m) {
+  Writer w(Type::Place);
+  w.U8(static_cast<uint8_t>(m.kind));
+  w.Str(m.arena);
+  w.I32(m.wave);
+  return w.Take();
+}
+
+bool Decode(const uint8_t* data, size_t size, Place& out) {
+  Reader r(data, size);
+  uint8_t kind = 0;
+  if (!r.Header(Type::Place) || !r.U8(kind) || kind > kLastPlaceKind || !r.Str(out.arena) || !r.I32(out.wave) ||
+      out.wave < 0)
+    return false;
+  out.kind = static_cast<PlaceKind>(kind);
+  return r.Done();
+}
+
+std::vector<uint8_t> Encode(const Lobby& m) {
+  Writer w(Type::Lobby);
+  w.U8(static_cast<uint8_t>(m.kind));
+  w.Str(m.arena);
+  w.Str(m.target);
+  w.I8(m.section);
+  for (float f : m.loc) w.F32(f);
+  w.I32(m.pitch);
+  w.I32(m.yaw);
+  return w.Take();
+}
+
+bool Decode(const uint8_t* data, size_t size, Lobby& out) {
+  Reader r(data, size);
+  uint8_t kind = 0;
+  if (!r.Header(Type::Lobby) || !r.U8(kind) || kind < 1 || kind > kLastLobbyKind || !r.Str(out.arena) ||
+      !r.Str(out.target) || !r.I8(out.section) || out.section < -1)
+    return false;
+  for (float& f : out.loc)
+    if (!r.F32(f)) return false;
+  if (!r.I32(out.pitch) || !r.I32(out.yaw)) return false;
+  out.kind = static_cast<LobbyKind>(kind);
+  return r.Done();
+}
+
 }  // namespace it::net::proto

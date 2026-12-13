@@ -39,6 +39,9 @@ UNIT_TESTS=(
   "tests/gait_test.cpp"
   "tests/killers_test.cpp"
   "tests/gate_test.cpp"
+  "tests/actions_test.cpp"
+  "tests/money_test.cpp"
+  "tests/lobby_test.cpp"
 )
 UNIT_FLAGS=(-std=c++20 -Wall -Wextra -Wpedantic -Isrc)
 # The DLL target's compile definitions (CMakeLists.txt, target infinitetogether).

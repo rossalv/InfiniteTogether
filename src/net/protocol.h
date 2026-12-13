@@ -10,11 +10,12 @@
 namespace it::net::proto {
 
 inline constexpr uint32_t kMagic = 0x4F435449;  // "ITCO"
-inline constexpr uint16_t kVersion = 7;          // bump on ANY wire change (3: Phase 5 combat, 4: enemy targets,
+inline constexpr uint16_t kVersion = 8;          // bump on ANY wire change (3: Phase 5 combat, 4: enemy targets,
                                                  // 5: client-owned enemies, velocities, player events,
                                                  // 6: restart request, enemy list reset,
                                                  // 7: enemy gait, section and crouch; the game's own
-                                                 //    wave counter, both ways)
+                                                 //    wave counter, both ways,
+                                                 // 8: what the players do (Action), money, place, lobby)
 inline constexpr size_t kMaxStr = 96;
 
 // ENet channels.
@@ -38,8 +39,15 @@ enum class Type : uint8_t {
   // Phase 6 (protocol 5).
   OwnedStates = 10,  // client -> host, unreliable, ~20 Hz: enemies the client owns (runs their AI)
   PlayerEvent = 11,  // both ways, reliable: death, respawn, wave restart
+  // Protocol 8, both ways. These three are about the PLAYERS, not the enemies: the network
+  // layer hands them out separately (net::TakeSide), so combat's message loops never see them.
+  Action = 12,  // what the sender's player does with its weapons (shown on the stand-in)
+  Money = 13,   // reliable: what the sender's wallet gained or spent
+  Place = 14,   // reliable: which part of the game the sender is in (hub, an arena)
+  Lobby = 15,   // reliable: going to an arena together (game/lobby.h)
 };
-inline constexpr uint8_t kLastType = 11;
+inline constexpr uint8_t kLastType = 15;
+inline constexpr Type kFirstSideType = Type::Action;
 
 // Both sides send Hello on connect; each side validates the other's.
 struct Hello {
@@ -204,6 +212,80 @@ struct PlayerEvent {
   int32_t wave = 0;   // the sender's current wave (0 = unknown / hub)
   std::string map;    // the sender's map, e.g. "DLCA_Master_P"
 };
+
+// ---- Protocol 8: the players ----------------------------------------------------------------
+// What the sender's own player does with what it holds. The sender reads it from its game
+// (game/actions.h); the receiver shows it on that player's stand-in. Nothing here changes
+// either game's rules: it is for the eyes only.
+enum class ActionKind : uint8_t {
+  Equip = 1,   // reliable: `weapon` is now in `hand` ("" = that hand is empty). Sent on every
+               // change and again for each hand when a session starts.
+  Fire = 2,    // unreliable: one shot of the gun in the right hand
+  Reload = 3,  // reliable: a reload began
+  Melee = 4,   // reliable: a melee swing began
+  Vigor = 5,   // reliable: the vigor in the left hand was cast
+};
+inline constexpr uint8_t kLastActionKind = 5;
+inline constexpr uint8_t kHandRight = 0, kHandLeft = 1, kHandMelee = 2, kLastHand = 2;
+inline constexpr uint8_t kActionHasEnd = 1;  // `end`/`section` say where the shot ended
+inline constexpr uint8_t kActionKnownFlags = 1;
+struct Action {
+  ActionKind kind = ActionKind::Fire;
+  uint8_t hand = kHandRight;
+  uint8_t flags = 0;
+  uint32_t time_ms = 0;  // sender's clock (net::NowMs)
+  std::string weapon;    // full path of the weapon's archetype, e.g. "PreCoalescedItemAssets.PistolFounder"
+  int8_t section = -1;   // floating section `end` is in
+  float end[3] = {};     // Fire with kActionHasEnd: where the shot's trace ended
+};
+
+// The sender's wallet (Silver Eagles) changed by its own game: a pick-up, a reward, a
+// purchase. Changes the mod itself made (mirroring the other player's income) are never
+// reported. game/money.h decides what the receiver does with it.
+inline constexpr uint8_t kMoneySeparate = 0, kMoneySharedIncome = 1, kLastMoneyMode = 1;
+struct Money {
+  uint32_t seq = 0;     // increases with every Money the sender sends
+  uint8_t mode = 0;     // kMoney*: the sender's setting. The host's setting rules the session.
+  int32_t delta = 0;    // + gained, - spent; 0 = only announcing the mode and the balance
+  int32_t balance = 0;  // the sender's wallet after it (-1 = could not be read)
+};
+
+// Which part of the game the sender's player is in. The hub and every arena are one map
+// (State.map is the same everywhere), so this is what tells them apart.
+enum class PlaceKind : uint8_t { Unknown = 0, Menu = 1, Hub = 2, Arena = 3, Loading = 4 };
+inline constexpr uint8_t kLastPlaceKind = 4;
+struct Place {
+  PlaceKind kind = PlaceKind::Unknown;
+  std::string arena;  // Arena: its short name from its level packages, e.g. "ZEP" (DLCA_ZEP_Game)
+  int32_t wave = 0;   // the game's own wave number there (0 = none yet)
+};
+
+// Going to an arena together (game/lobby.h). The host leads: when its player takes an arena's
+// painting, it tells the joiner which actor that was and where it stood, and the joiner's mod
+// takes the same painting from the same spot. The joiner cannot lead: its own use of a
+// painting is stopped and turned into an Ask.
+enum class LobbyKind : uint8_t {
+  Going = 1,  // host -> joiner: the host went (or is) in `arena` through `target`, used from `loc`
+  Ask = 2,    // joiner -> host: the joiner's player tried `target` (the way to `arena`)
+};
+inline constexpr uint8_t kLastLobbyKind = 2;
+struct Lobby {
+  LobbyKind kind = LobbyKind::Going;
+  std::string arena;   // short arena name from its level packages, e.g. "ZEP"
+  std::string target;  // full path of the painting's actor (the same on both PCs: it is part of the level)
+  int8_t section = -1; // floating section of `loc`
+  float loc[3] = {};   // where the player stood when using it
+  int32_t pitch = 0, yaw = 0;  // where it looked (UE units)
+};
+
+std::vector<uint8_t> Encode(const Action& m);
+std::vector<uint8_t> Encode(const Money& m);
+std::vector<uint8_t> Encode(const Place& m);
+std::vector<uint8_t> Encode(const Lobby& m);
+bool Decode(const uint8_t* data, size_t size, Action& out);
+bool Decode(const uint8_t* data, size_t size, Money& out);
+bool Decode(const uint8_t* data, size_t size, Place& out);
+bool Decode(const uint8_t* data, size_t size, Lobby& out);
 
 std::vector<uint8_t> Encode(const OwnedStates& m);
 std::vector<uint8_t> Encode(const PlayerEvent& m);

@@ -123,6 +123,24 @@ target_compile_options(gate_test PRIVATE /W4 /permissive- /utf-8)
 add_test(NAME gate COMMAND gate_test)
 set_tests_properties(gate PROPERTIES TIMEOUT 10)
 
+add_executable(actions_test tests/actions_test.cpp)
+target_include_directories(actions_test PRIVATE src)
+target_compile_options(actions_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME actions COMMAND actions_test)
+set_tests_properties(actions PROPERTIES TIMEOUT 10)
+
+add_executable(money_test tests/money_test.cpp)
+target_include_directories(money_test PRIVATE src)
+target_compile_options(money_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME money COMMAND money_test)
+set_tests_properties(money PROPERTIES TIMEOUT 10)
+
+add_executable(lobby_test tests/lobby_test.cpp)
+target_include_directories(lobby_test PRIVATE src)
+target_compile_options(lobby_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME lobby COMMAND lobby_test)
+set_tests_properties(lobby PROPERTIES TIMEOUT 10)
+
 add_executable(protocol_test tests/protocol_test.cpp src/net/protocol.cpp)
 target_include_directories(protocol_test PRIVATE src)
 target_compile_options(protocol_test PRIVATE /W4 /permissive- /utf-8)
@@ -162,7 +180,8 @@ add_library(infinitetogether SHARED
   src/game/combat.cpp
   src/game/kismet.cpp
   src/game/steer.cpp
-  src/game/arena.cpp)
+  src/game/arena.cpp
+  src/game/side.cpp)
 
 set_target_properties(infinitetogether PROPERTIES OUTPUT_NAME dinput8)
 target_include_directories(infinitetogether PRIVATE src)
