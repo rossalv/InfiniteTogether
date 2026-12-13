@@ -9,7 +9,7 @@
 
 // What a player does with the weapons it holds (0.10.0, protocol 8): told to the other PC so
 // its stand-in for that player can show it. Pure logic, no game access: unit-tested
-// (tests/actions_test.cpp). The game side is game/actions.cpp.
+// (tests/actions_test.cpp). The game side is game/side.cpp.
 //
 // The sender does not hook anything for this. It reads, every sampler tick, what the game
 // itself keeps on the player's pawn and weapons (XPawn.CurrentRHWeapon / CurrentLHWeapon /

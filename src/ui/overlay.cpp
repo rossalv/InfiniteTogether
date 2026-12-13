@@ -14,6 +14,7 @@
 #include "game/call.h"
 #include "game/combat.h"
 #include "game/game_thread.h"
+#include "game/gate.h"
 #include "game/player.h"
 #include "game/puppet.h"
 #include "game/side.h"
@@ -62,27 +63,59 @@ void DrawBadge() {
   // Waves start per player: say when one of the two is waiting for the other.
   // Only while both are in an arena, and only once it has lasted (a wave ends on both PCs within
   // a moment of each other).
-  const char* wave_hint = nullptr;
+  // "Runs" as the wave gate means it (game/gate.h): the counter says active WITH enemies left. At
+  // "Prepare for battle" the game already says "wave 1, active, 0 left" (two-PC run, 2026-12-12).
+  // The wave numbers are shown because the two counters are each game's own.
+  char wave_hint[160] = "";
   {
-    static int held = 0;          // 1 = they started, 2 = we started
+    static int held = 0;          // 1 = their wave runs and ours does not, 2 = the other way round
     static ULONGLONG since = 0;
+    static int own_ran = 0, other_ran = 0;  // the last wave number seen running here / there
     int now_state = 0;
+    game::arena::GameWave own, other;
+    bool both = false;
     if (side.connected && side.own_kind == net::proto::PlaceKind::Arena &&
         side.other_kind == net::proto::PlaceKind::Arena) {
       const auto cs = game::combat::GetStatus();
-      if (cs.role != "off" && cs.game.known && cs.other_game.known && cs.game.active != cs.other_game.active)
-        now_state = cs.other_game.active ? 1 : 2;
+      if (cs.role != "off" && cs.game.known && cs.other_game.known) {
+        both = true;
+        own = cs.game;
+        other = cs.other_game;
+        const bool we_run = game::gate::Running(true, own.active, own.left);
+        const bool they_run = game::gate::Running(true, other.active, other.left);
+        // A wave number that goes down is a restart: what ran before does not count any more.
+        if (own.wave < own_ran) own_ran = 0;
+        if (other.wave < other_ran) other_ran = 0;
+        if (we_run) own_ran = own.wave;
+        if (they_run) other_ran = other.wave;
+        if (we_run != they_run) now_state = they_run ? 1 : 2;
+      }
     }
+    if (!both) own_ran = other_ran = 0;
     if (now_state != held) {
       held = now_state;
       since = tick;
     }
-    if (held && tick - since >= 1500)
-      wave_hint = held == 1 ? "The other player has started the wave: start yours (Enter on the box, or F at the "
-                              "armory door)"
-                            : "Waiting for the other player to start the wave";
+    // A wave that ran here already and is over ("not active", game/gate.h) is not one to start:
+    // the two games are apart (one counts an enemy the other does not), and the line says so
+    // instead of "start it". After a restart the box says "active, 0 left" again: start it.
+    if (held == 1 && tick - since >= 1500 && own_ran >= other.wave && !own.active)
+      std::snprintf(wave_hint, sizeof(wave_hint),
+                    "Your wave %d is over. The other player's wave %d still has %d left", own_ran, other.wave,
+                    other.left);
+    else if (held == 1 && tick - since >= 1500)
+      std::snprintf(wave_hint, sizeof(wave_hint),
+                    "The other player's wave %d is running (%d left) and yours is not: start it (Enter on the "
+                    "box, or F at the armory door)", other.wave, other.left);
+    else if (held == 2 && tick - since >= 1500 && other_ran >= own.wave && !other.active)
+      std::snprintf(wave_hint, sizeof(wave_hint),
+                    "The other player's wave %d is over. Your wave %d still has %d left", other_ran, own.wave,
+                    own.left);
+    else if (held == 2 && tick - since >= 1500)
+      std::snprintf(wave_hint, sizeof(wave_hint),
+                    "Your wave %d is running. The other player's is not: they have to start it", own.wave);
   }
-  if (!mismatch && !startup && !notice && !follow && !wave_hint) return;
+  if (!mismatch && !startup && !notice && !follow && !wave_hint[0]) return;
   ImGui::SetNextWindowPos({10, 10});
   ImGui::SetNextWindowBgAlpha(0.6f);
   ImGui::Begin("##it_badge", nullptr,
@@ -95,7 +128,7 @@ void DrawBadge() {
     ImGui::Text("InfiniteTogether loaded - F8 for overlay");
   if (notice) ImGui::TextColored({1.f, 0.8f, 0.3f, 1.f}, "Co-op: %s", side.notice.c_str());
   if (follow) ImGui::Text("Co-op: %s", side.follow.c_str());
-  if (wave_hint) ImGui::TextColored({1.f, 0.8f, 0.3f, 1.f}, "Co-op: %s", wave_hint);
+  if (wave_hint[0]) ImGui::TextColored({1.f, 0.8f, 0.3f, 1.f}, "Co-op: %s", wave_hint);
   ImGui::End();
 }
 

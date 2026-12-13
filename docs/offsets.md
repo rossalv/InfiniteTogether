@@ -84,6 +84,24 @@ The offsets are documentation only. "In game" says whether the running game has 
 | Engine.Actor.SetHidden (function, `bNewHidden`) | by name | script function in the hub's object dump (2026-12-12) | hides the other player's stand-in while it cannot be shown (0.9.3, game/puppet.cpp) | not yet: callable (native index 0) and hiding both meshes is check A of docs/verify_0.9.3.md |
 | WorldInfo.Pauser (via Actor.WorldInfo) | by name | object | the wave gate (0.9.3, game/gate.h) and the restart button: set while a game box or the pause menu is open | yes (0.8.1): set at "Prepare for battle" and when the window loses focus |
 
+### Fields used since 0.10.0 (from ClassDump.txt, CL 29795; the code finds each one by name)
+All of these were taken from the hub's class and object lists of 2026-12-12. **None has been read or written in the running game yet** (docs/verify_0.10.0.md).
+| Field | Offset | Type | Used by |
+|---|---|---|---|
+| XPawn.CurrentRHWeapon / CurrentLHWeapon / CurrentDedicatedMeleeWeapon | +0x1DE4 / +0x1DE8 / +0x1DF0 | objects (XWeapon) | our own player's hands (game/side.cpp, read only) |
+| XWeapon.bIsInTheProcessOfFiring, bHasBegunReloading / bFiringMeleeAttack | word at +0x3F4 / +0x3F8 | bools | actions sent (read only) |
+| XWeapon.AmmoCount / TraceShotEndLocation / ThirdPersonModelDefinitionArchetype / LastFiredTime | +0x7C4 / +0xD50 (16 B: XFloatingPosition) / +0xDA8 / +0xE2C | int / struct / object / float | a shot and where it ended; the model the stand-in's gun is made from |
+| XWeaponDedicatedMelee.MeleeState | +0xF9C | byte | a swing |
+| XWeaponModel.OwnerAnimSets / OwnerAnimationStates / Mesh / AttachmentSocket / MuzzleSocketName / MuzzleFlashPrimary | +0x1FC / +0x208 / +0x1AAC / +0x1AB0 / +0x1ABC / +0x1C20 | TArray / struct / component / FName / FName / struct | the gun's mesh, where it is held, its muzzle and flash, the holder's clip sets |
+| XWeaponModelThirdPerson.EquippedSocket | +0x1F98 | FName | the hand socket, tried first |
+| SkeletalMesh.Sockets; SkeletalMeshSocket.SocketName / BoneName / RelativeLocation / RelativeRotation | +0xF0; +0x28 / +0x30 / +0x38 / +0x44 | TArray of objects; FName / FName / FVector / FRotator | finding the hand and the muzzle on a mesh (game/puppet.cpp) |
+| AnimSet.TrackBoneNames / Sequences; MorphemeAnimSet.RigID | +0x2C / +0x38; +0x2A0 | TArray / TArray; int | the rig check before a clip set is used on the stand-in |
+| XPlayerController.CurrentCharacterDefinition → XCharacterDefinition.Money | +0x4B4 (4 B, a native pointer) → by name in the script struct `XCore.XItemSupport.XCharacterDefinition` | pointer → int | the wallet: read, and written when the other player's income is added (game thread) |
+| XPlayerController.bIsUsingButtonUseTarget / ButtonUseTarget | word at +0x69C / +0x177C (8 B interface) | bool / interface | the lobby: what the player is using (the arena painting) |
+| XGameInfoMenu.MenuUtilityScreenInstance / bHasStartedIntroMatinee, bPressStartScreenComplete | +0x6EC / word at +0x6F0 | object / bools | is the main menu up (the lobby panel) |
+| XMenuLevelUtilityScreen.FrontEndMatineeState; XMainMenu.MainMenuState | +0x1F8; +0x218 | bytes (enums) | logged only, to learn the menu's states |
+| Functions by name: XPlayerController.StartUsingButtonUseTarget / StopUsingButtonUseTarget, Engine.EmitterSpawnable.SetTemplate, and eight Use functions of the controller watched by event hooks | by name | script functions | following the host through a painting, the muzzle flash, the joiner's painting lock |
+
 Player classes in CitC: controller `XPlayerControllerSPChallenge`, pawn `XHuman > XHumanoid > XPawn > Pawn > Actor`.
 Maps: main menu `XEntry_P`, Clash in the Clouds `DLCA_Master_P` (the hub AND every arena: arenas stream in as `DLCA_ZEP_*` levels under the same persistent map, seen in the two-PC run of 2026-12-12; leaving an arena is a full reload through `XEntry_P`).
 

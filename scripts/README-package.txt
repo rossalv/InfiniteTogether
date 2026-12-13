@@ -1,15 +1,20 @@
 InfiniteTogether {VERSION} - 2-player co-op mod for BioShock Infinite (Steam, Legacy Edition)
 =========================================================================================
 Work in progress: it connects the two games and, in Clash in the Clouds, shows the other
-player as a walking, running character (a stand-in body: no gun or shooting moves yet), in
-the hub and in the arena. In the first arena (The O.P.S. Zeal) the two players fight the
-host's wave together: the host's game runs the enemies, the joiner sees copies that follow
-them, and the joiner's hits and kills count on the host. Enemies nearer the joiner are handed
-to the joiner: they shoot or hit the joiner instead of the host.
-Connect in the hub, before entering an arena: the other player's body comes from the hub.
+player as a walking, running character (a stand-in body) with the gun that player holds and a
+muzzle flash when they shoot, in the hub and in the arena. In the first arena (The O.P.S. Zeal)
+the two players fight the host's wave together: the host's game runs the enemies, the joiner
+sees copies that follow them, and the joiner's hits and kills count on the host. Enemies nearer
+the joiner are handed to the joiner: they shoot or hit the joiner instead of the host.
+Lobby: at the main menu the mod shows its own lobby panel (Host, Join, names, Ready). Each
+player then starts Clash in the Clouds from the game's own menu. From the hub on, the joiner's
+game follows the host into the arena the host picks. Each player starts each wave in their own
+game; the top left corner says who has to start.
+Money: by default what one player earns, the other gets too (F8 > Player tab, "Silver Eagles";
+the host's choice counts). Wallets, purchases and loot stay each player's own.
 If a wave goes wrong, overlay (F8) > "Restart the arena on both PCs" restarts the room from
 wave 1 on both. (Esc > Restart Checkpoint takes you back to the hub.)
-Not shared yet: vigors, money, loot and Elizabeth are separate.
+Not shared yet: vigor effects, loot, Elizabeth and skylines.
 TWO-PC-TEST.md in this folder is the step-by-step test script.
 
 INSTALL (each PC)
@@ -32,19 +37,28 @@ PLAY
   Both PCs need the same game build (Steam keeps it current) and should run the same mod
   version. The Net tab shows "different game exe" if the builds differ.
 
+  The lobby panel opens by itself at the game's main menu (after "press any key"). If it does
+  not, hold F8 and use the Net tab: it has the same Host and Join, and a button that opens the
+  panel. Esc closes the panel; a tick box in it stops it from opening by itself.
+
   Host (one player):
-    - Overlay > Net > Host (port 7777). The state changes to "Hosting".
+    - Type a name, press Host (port 7777). The state changes to "Hosting".
     - Windows Firewall may ask about BioShockInfinite.exe the first time. If it does, click
       Allow and tick BOTH Private and Public (Tailscale often counts as Public). Often Steam
       has already allowed the game, so no prompt appears; that is fine.
-    - Read out one of the addresses the Net tab lists:
+    - Read out one of the addresses the panel lists:
         same house / LAN : the white 192.168.x.x (or 10.x.x.x) one
         over the internet: the green 100.x.y.z (Tailscale) one
       Grey lines are not usable; a yellow line explains what is wrong.
   Joiner (other player):
-    - Overlay > Net > type the host's address (digits only, no ":7777") > Join.
+    - Type a name and the host's address (digits only, no ":7777"), press Join.
       Your last address is remembered.
-    - "Connected" plus a ping and the host's position means it works.
+    - "Connected" and the host's name in the list mean it works.
+  Both: press Ready, close the panel (Esc). The host starts Clash in the Clouds from the
+  game's menu; the joiner is told in the top left corner and does the same. In the hub the
+  host picks the arena painting; the joiner's game follows by itself (hands off the keys
+  for a few seconds). The joiner's own arena paintings only ask the host to go there.
+  The name is only what you type here. The mod reads no account and uses no online service.
 
   Over the internet, use Tailscale (https://tailscale.com) instead of router port
   forwarding: both install it and sign in to the same tailnet (or the host shares their PC
@@ -61,9 +75,14 @@ TROUBLESHOOTING: joiner gets "host unreachable, closed or timed out"
        rights). It allows UDP 7777 for the game and disables Windows' own "block" rules for
        it. "Firewall.cmd -Remove" undoes exactly that.
   "different game exe": one PC has an older/newer game build. Let Steam update both.
-  Arena: both players enter the same arena. Each player starts a wave in their own game
-  ("Prepare for battle", later the armory door); the host should start first. A player who
-  has not started yet gets no enemies, and kills made meanwhile are counted once they start.
+  Arena: each player starts a wave in their own game ("Prepare for battle", later the armory
+  door); the host should start first. A player who has not started yet gets no enemies, and
+  kills made meanwhile are counted once they start.
+  The joiner did not follow into the arena: the joiner holds F on the same painting. The
+  first time, the mod has to learn a painting from the host using it.
   The other player is not visible in the arena: both go back to the hub once while connected.
+  Something looks wrong with the other player's gun or flashes: F8 > Player tab > untick
+  "Show what the other player holds and does".
+  Money looks wrong: F8 > Player tab > "separate" (the host's choice counts).
   "protocol version": the two PCs run different mod versions. Install the same zip on both.
   Logs: <game>\Binaries\Win32\InfiniteTogether.log on each PC.

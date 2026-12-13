@@ -1,5 +1,10 @@
 # 0.9.3 in-game checks: one PC against the test peer (about 30 minutes)
 
+> **With 0.10.0 installed** (it contains all of 0.9.3 and has not run in the game either): run
+> this list first, then docs/verify_0.10.0.md. `ctest` shows 10 tests, the overlay title says
+> 0.10.0, fakepeer must be built from the same commit (protocol 8), and step 25 (packaging)
+> moves to the end of the 0.10.0 list. New corner lines about the lobby and the waves may show.
+
 0.9.3 was written in the cloud after the first two-PC run (2026-12-12, PLAN.md "First two-PC
 run"). Checked there: unit tests (new: `gate`), the syntax check of every DLL file, fakepeer
 and 13 two-fakepeer scenarios (new: `player`, `wavewait`). **Nothing below has run in the game
