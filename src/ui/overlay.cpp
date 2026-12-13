@@ -16,6 +16,7 @@
 #include "game/game_thread.h"
 #include "game/player.h"
 #include "game/puppet.h"
+#include "game/side.h"
 #include "game/steer.h"
 #include "net/net.h"
 
@@ -52,7 +53,13 @@ void DrawHashLine() {
 void DrawBadge() {
   const bool mismatch = g_status.hash_done && !g_status.hash_ok;
   const bool startup = ImGui::GetTime() < 10.0;
-  if (!mismatch && !startup) return;
+  // The lobby's news is for a player who has the overlay closed: where the other player went,
+  // and what following the host is doing. Each line shows for a while after it changed.
+  const game::side::Status side = game::side::GetStatus();
+  const ULONGLONG tick = GetTickCount64();
+  const bool notice = side.connected && !side.notice.empty() && tick - side.notice_tick < 15000;
+  const bool follow = side.connected && !side.follow.empty() && tick - side.follow_tick < 15000;
+  if (!mismatch && !startup && !notice && !follow) return;
   ImGui::SetNextWindowPos({10, 10});
   ImGui::SetNextWindowBgAlpha(0.6f);
   ImGui::Begin("##it_badge", nullptr,
@@ -61,8 +68,10 @@ void DrawBadge() {
                    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
   if (mismatch)
     ImGui::TextColored({1.f, 0.35f, 0.35f, 1.f}, "InfiniteTogether: exe hash mismatch (F8)");
-  else
+  else if (startup)
     ImGui::Text("InfiniteTogether loaded - F8 for overlay");
+  if (notice) ImGui::TextColored({1.f, 0.8f, 0.3f, 1.f}, "Co-op: %s", side.notice.c_str());
+  if (follow) ImGui::Text("Co-op: %s", side.follow.c_str());
   ImGui::End();
 }
 
@@ -73,6 +82,86 @@ std::string Trimmed(const char* s) {
   const auto b = t.find_first_not_of(" \t\r\n");
   if (b == std::string::npos) return {};
   return t.substr(b, t.find_last_not_of(" \t\r\n") - b + 1);
+}
+
+// 0.10.0: the players themselves. Where each one is (the lobby), what each one holds and
+// does, and the money.
+void DrawSideSection() {
+  namespace side = game::side;
+  namespace proto = net::proto;
+  const side::Status st = side::GetStatus();
+  const ImVec4 yellow{1.f, 0.8f, 0.3f, 1.f};
+  const ULONGLONG tick = GetTickCount64();
+
+  // Lobby.
+  ImGui::Text("You: %s", st.own_place.empty() ? "?" : st.own_place.c_str());
+  if (st.connected) {
+    ImGui::SameLine();
+    ImGui::Text(" |  Other player (%s): %s", st.hosting ? "joined you" : "the host",
+                st.other_place.empty() ? "not told yet" : st.other_place.c_str());
+  }
+  if (!st.notice.empty() && tick - st.notice_tick < 60000) ImGui::TextColored(yellow, "  %s", st.notice.c_str());
+  if (!st.follow.empty() && tick - st.follow_tick < 60000) ImGui::TextWrapped("  %s", st.follow.c_str());
+  bool follow = side::Follow();
+  if (ImGui::Checkbox("When I join: go where the host goes (take the painting the host took)", &follow))
+    side::SetFollow(follow);
+  bool lock = side::LockPaintings();
+  if (ImGui::Checkbox("When I join: my own arena paintings only ask the host to go there", &lock))
+    side::SetLockPaintings(lock);
+  ImGui::TextDisabled("  Arena paintings this PC knows: %s", st.paintings_known ? st.paintings.c_str()
+                                                                              : "none yet (learned when the host "
+                                                                                "first takes one)");
+
+  // What each player holds and does.
+  bool show = side::ShowActions();
+  if (ImGui::Checkbox("Show what the other player holds and does (gun in hand, muzzle flash, moves)", &show))
+    side::SetShowActions(show);
+  if (!st.sampling) {
+    ImGui::TextDisabled("  Your weapons: not read (no body right now)");
+  } else {
+    ImGui::Text("  You hold: %s%s%s  |  sent %u shots, %u other actions", st.own[0].empty() ? "nothing" : st.own[0].c_str(),
+                st.own[1].empty() ? "" : " + ", st.own[1].c_str(), st.sent_fires, st.sent_other);
+  }
+  if (st.connected) {
+    const auto ps = game::puppet::GetStatus();
+    ImGui::Text("  Other player holds: %s%s%s%s%s  |  %u actions received",
+                st.other[0].empty() ? "nothing told" : st.other[0].c_str(), st.other[1].empty() ? "" : " + ",
+                st.other[1].c_str(), st.other_doing.empty() ? "" : "  |  now: ", st.other_doing.c_str(),
+                st.recv_actions);
+    if (!ps.gear.empty()) ImGui::TextDisabled("  On the stand-in: %s", ps.gear.c_str());
+  }
+
+  // Money.
+  int mode = side::MoneyMode();
+  ImGui::TextUnformatted("Silver Eagles:");
+  ImGui::SameLine();
+  bool changed = ImGui::RadioButton("shared income (what one earns, both get)", &mode, proto::kMoneySharedIncome);
+  ImGui::SameLine();
+  changed |= ImGui::RadioButton("separate", &mode, proto::kMoneySeparate);
+  if (changed) side::SetMoneyMode(static_cast<uint8_t>(mode));
+  if (st.mode_from_host)
+    ImGui::TextColored(yellow, "  The host's setting rules while you are joined: %s",
+                       st.mode == proto::kMoneySharedIncome ? "shared income" : "separate");
+  if (!st.wallet_known) {
+    ImGui::TextDisabled("  Your wallet: not read yet");
+  } else {
+    char other[48] = "";
+    if (st.connected && st.other_wallet >= 0) std::snprintf(other, sizeof(other), "  |  other player: %d", st.other_wallet);
+    ImGui::Text("  Your wallet: %d%s", st.wallet, other);
+    if (st.connected && st.mode == proto::kMoneySharedIncome) {
+      ImGui::Text("  This session: you earned %lld, got %lld from the other player's income (%lld counted once: "
+                  "both games paid it)",
+                  static_cast<long long>(st.own_gained), static_cast<long long>(st.mirrored),
+                  static_cast<long long>(st.matched));
+      if (st.refused)
+        ImGui::TextColored(yellow, "  %lld reported by the other PC was not added (over the limits)",
+                           static_cast<long long>(st.refused));
+      if (st.last_added && st.last_added_age_ms < 20000)
+        ImGui::TextColored({0.4f, 1.f, 0.4f, 1.f}, "  +%d from the other player's income (the game's own counter "
+                           "shows it at its next change)", st.last_added);
+    }
+  }
+  if (!st.last.empty()) ImGui::TextWrapped("  %s", st.last.c_str());
 }
 
 void DrawPlayerTab() {
@@ -249,6 +338,9 @@ void DrawPlayerTab() {
     if (ImGui::Checkbox("Experimental: also restart when the other player's arena restarts by itself", &fr))
       game::combat::SetFollowRestarts(fr);
   }
+
+  ImGui::Separator();
+  DrawSideSection();
 
   ImGui::Separator();
   {

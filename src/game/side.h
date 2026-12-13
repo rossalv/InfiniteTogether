@@ -84,7 +84,10 @@ struct Status {
   std::string own_place, other_place;  // "hub", "arena DLCA_ZEP_Game, wave 3", ...
   std::string notice;                  // e.g. the other player went into an arena
   std::string follow;                  // what following the host is doing, or why it stopped
+  uint64_t notice_tick = 0, follow_tick = 0;  // GetTickCount64() when each was set
   int paintings_known = 0;
+  std::string paintings;               // the arenas whose painting this PC knows, e.g. "ZEP, BW"
+  bool connected = false, hosting = false;
   std::string last;                    // newest outcome worth showing
 };
 Status GetStatus();

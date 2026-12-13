@@ -240,11 +240,13 @@ void SetLast(const char* fmt, ...) {
   }
   LOG_INFO("[side] %s", buf);
 }
+uint64_t g_notice_tick = 0, g_follow_tick = 0;  // guarded by g_mu
 void SetNotice(const std::string& text) {
   {
     std::lock_guard lock(g_mu);
     if (g_notice == text) return;
     g_notice = text;
+    g_notice_tick = GetTickCount64();
   }
   if (!text.empty()) LOG_INFO("[lobby] notice: %s", text.c_str());
 }
@@ -253,6 +255,7 @@ void SetFollowText(const std::string& text) {
     std::lock_guard lock(g_mu);
     if (g_follow_text == text) return;
     g_follow_text = text;
+    g_follow_tick = GetTickCount64();
   }
   if (!text.empty()) LOG_INFO("[lobby] %s", text.c_str());
 }
@@ -1209,7 +1212,13 @@ void Tick(const PlayerSnapshot& s) {
   st.other_place = connected && g_other_known ? lobby::Describe(g_other, g_other_wave) : "";
   st.notice = g_notice;
   st.follow = g_follow_text;
+  st.notice_tick = g_notice_tick;
+  st.follow_tick = g_follow_tick;
   st.paintings_known = static_cast<int>(g_paintings.list.size());
+  st.paintings.clear();
+  for (const auto& painting : g_paintings.list) st.paintings += (st.paintings.empty() ? "" : ", ") + painting.arena;
+  st.connected = connected;
+  st.hosting = ns.hosting;
   st.last = g_last;
 }
 
