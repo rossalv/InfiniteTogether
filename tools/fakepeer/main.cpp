@@ -53,6 +53,27 @@
 //                             says 1. "same": whatever section the other player reports, so with
 //                             --tour (or --at) the fake player stands on the same floor as the
 //                             real one and its stand-in must be drawn there.
+//   Protocol 8 (0.10.0), the players' own side; all of it in either mode unless it says so:
+//            --weapon <archetype>  our fake player holds this weapon (sent as Equip when a
+//                             session starts), e.g. PreCoalescedItemAssets.MachineGunFounder
+//            --vigor <archetype>   and this vigor in the left hand
+//            --fire <n>       n shots a second (Fire actions, with an end point 1000 units ahead)
+//            --reload-every <s> --melee-every <s> --cast-every <s>   the other actions
+//            --wallet <n>     our fake wallet (default 500)
+//            --money-mode <0|1>   our own money setting: 0 separate, 1 shared income (default)
+//            --earn <n> --earn-every <s>   our fake game pays us n every s seconds
+//            --echo-income    our fake game pays the same as the other PC's game whenever that
+//                             reports income (an event both games pay by themselves): the real
+//                             game must then add nothing
+//            --place <menu|hub|loading|arena:XXX>   where our fake player is (default hub)
+//            --place-then <s>:<place>   it changes to this after s seconds
+//            --going <target|section|x|y|z|pitch|yaw>   host only: the painting we "took", sent
+//                             as Lobby Going whenever our place is an arena (a real host sends it
+//                             once it has learned that painting; the format is the ini's)
+//            --follow <s>     join only: s seconds after the host's Going, our place becomes
+//                             that arena (a joiner that followed); 0 = never (default 4)
+//            --ask <XXX> --ask-after <s>   join only: ask the host for arena XXX after s seconds
+//   What the other PC says on that side is printed: "action", "money", "place", "lobby" lines.
 //            --wave-wait <s>  either mode (0.9.3): for the first s seconds after connecting our
 //                             fake game's own wave counter says "wave 0 of 0, not active" (a
 //                             player still at the "Prepare for battle" box). A real host gives
@@ -84,6 +105,8 @@
 #include <algorithm>
 
 #include "core/version.h"
+#include "game/lobby.h"
+#include "game/money.h"
 #include "net/net.h"
 
 namespace {
@@ -99,8 +122,295 @@ void Usage() {
       "         (host: run a fake wave)  --stop-go --crouch (host: walk/brake/stand, crouching)\n"
       "         --no-gait (either: send no gait)  --section <n> (host: the enemies' floating section)\n"
       "         --player-section <n|same> (either: our player's floating section)\n"
-      "         --wave-wait <s> (either: our game's wave counter says \"not started\" this long)");
+      "         --wave-wait <s> (either: our game's wave counter says \"not started\" this long)\n"
+      "protocol 8: --weapon <archetype> --vigor <archetype> --fire <n per s> --reload-every <s>\n"
+      "         --melee-every <s> --cast-every <s> (what our player holds and does)\n"
+      "         --wallet <n> --money-mode <0|1> --earn <n> --earn-every <s> --echo-income (money)\n"
+      "         --place <menu|hub|loading|arena:XXX> --place-then <s>:<place> (where our player is)\n"
+      "         --going <target|section|x|y|z|pitch|yaw> (host: the painting we took)\n"
+      "         --follow <s> (join: follow the host's Going after s seconds; 0 = never)\n"
+      "         --ask <XXX> --ask-after <s> (join: ask the host for an arena)");
 }
+
+// ---- protocol 8: the players' own side --------------------------------------------------------
+// What a real 0.10.0 game says about its player (game/side.cpp), and the same money rules
+// (game/money.h), with a fake wallet.
+struct SideOpts {
+  std::string weapon, vigor;
+  float fire_per_s = 0;
+  int reload_every = 0, melee_every = 0, cast_every = 0;
+  int wallet = 500;
+  int money_mode = it::net::proto::kMoneySharedIncome;
+  int earn = 0, earn_every = 0;
+  bool echo_income = false;
+  std::string place = "hub", place_then;
+  int place_after = 0;
+  std::string going;
+  int follow_s = 4;
+  std::string ask;
+  int ask_after = 0;
+};
+
+bool ParsePlace(const std::string& text, it::game::lobby::Where& out) {
+  namespace p = it::net::proto;
+  it::game::lobby::Where w;
+  if (text == "menu") w.kind = p::PlaceKind::Menu;
+  else if (text == "hub") w.kind = p::PlaceKind::Hub;
+  else if (text == "loading") w.kind = p::PlaceKind::Loading;
+  else if (text.compare(0, 6, "arena:") == 0 && text.size() > 6) {
+    w.kind = p::PlaceKind::Arena;
+    w.arena = it::game::lobby::Upper(text.substr(6));
+  } else {
+    return false;
+  }
+  out = w;
+  return true;
+}
+
+class SideSim {
+ public:
+  SideSim(const SideOpts& o, bool hosting) : o_(o), hosting_(hosting), wallet_(o.wallet) {
+    ParsePlace(o.place, own_);
+  }
+
+  const it::game::lobby::Where& own() const { return own_; }
+
+  // Once per loop. `fresh`: a session just began. `loc`/`yaw`: our fake player.
+  void Tick(ULONGLONG now, ULONGLONG start, bool connected, bool fresh, const float loc[3], int32_t yaw) {
+    namespace p = it::net::proto;
+    namespace lobby = it::game::lobby;
+    namespace money = it::game::money;
+    const uint32_t now_ms = it::net::NowMs();
+    // Where we are (also while not connected: a real player moves on regardless).
+    if (!moved_ && o_.place_after > 0 && now - start >= static_cast<ULONGLONG>(o_.place_after) * 1000) {
+      moved_ = true;
+      lobby::Where next;
+      if (ParsePlace(o_.place_then, next)) SetPlace(next, connected, "--place-then");
+    }
+    if (follow_at_ && now >= follow_at_) {
+      follow_at_ = 0;
+      lobby::Where next;
+      next.kind = p::PlaceKind::Arena;
+      next.arena = follow_arena_;
+      SetPlace(next, connected, "followed the host");
+    }
+    if (!connected) {
+      was_connected_ = false;
+      return;
+    }
+    if (fresh || !was_connected_) {
+      was_connected_ = true;
+      session_start_ = now;
+      ledger_.Clear();
+      host_mode_known_ = false;
+      next_fire_ = now + 3000;
+      next_reload_ = o_.reload_every ? now + 3000 + static_cast<ULONGLONG>(o_.reload_every) * 1000 : 0;
+      next_melee_ = o_.melee_every ? now + 3000 + static_cast<ULONGLONG>(o_.melee_every) * 1000 : 0;
+      next_cast_ = o_.cast_every ? now + 3000 + static_cast<ULONGLONG>(o_.cast_every) * 1000 : 0;
+      next_earn_ = o_.earn_every ? now + static_cast<ULONGLONG>(o_.earn_every) * 1000 : 0;
+      asked_ = false;
+      // What a real game says when a session starts: what it holds, where it is, its wallet.
+      SendAction(p::ActionKind::Equip, p::kHandRight, o_.weapon, nullptr, 0, true);
+      SendAction(p::ActionKind::Equip, p::kHandLeft, o_.vigor, nullptr, 0, true);
+      std::printf("side   sent: we hold %s%s%s\n", o_.weapon.empty() ? "(nothing)" : o_.weapon.c_str(),
+                  o_.vigor.empty() ? "" : " + ", o_.vigor.c_str());
+      SendPlace();
+      SendMoney(0);
+      if (hosting_ && own_.kind == p::PlaceKind::Arena) SendGoing();
+    }
+    // What the other PC says.
+    for (const auto& m : it::net::TakeSide()) {
+      const auto type = p::PeekType(m.data(), m.size());
+      if (type == p::Type::Action) {
+        p::Action a;
+        if (!p::Decode(m.data(), m.size(), a)) continue;
+        if (a.kind == p::ActionKind::Fire) {
+          ++fires_seen_;
+          continue;  // counted, printed once a second below
+        }
+        std::printf("action the other player %s %s (hand %u)\n",
+                    a.kind == p::ActionKind::Equip    ? "holds"
+                    : a.kind == p::ActionKind::Reload ? "reloads"
+                    : a.kind == p::ActionKind::Melee  ? "swings"
+                                                      : "casts",
+                    a.weapon.empty() ? "(nothing)" : a.weapon.c_str(), a.hand);
+      } else if (type == p::Type::Money) {
+        p::Money mm;
+        if (!p::Decode(m.data(), m.size(), mm)) continue;
+        if (!hosting_ && (!host_mode_known_ || host_mode_ != mm.mode)) {
+          host_mode_known_ = true;
+          host_mode_ = mm.mode;
+          std::printf("money  the host's setting rules: %s\n", money::ModeName(mm.mode));
+        }
+        std::printf("money  the other player's wallet %d (change %+d, their setting %s)\n", mm.balance, mm.delta,
+                    money::ModeName(mm.mode));
+        if (mm.delta == 0) continue;
+        if (Mode() == p::kMoneySharedIncome) ledger_.Remote(mm.delta, m.recv_ms);
+        if (o_.echo_income && mm.delta > 0) Earn(mm.delta, now_ms, "--echo-income: our game paid the same");
+      } else if (type == p::Type::Place) {
+        p::Place pl;
+        if (!p::Decode(m.data(), m.size(), pl)) continue;
+        other_ = lobby::Where{pl.kind, pl.arena};
+        std::printf("place  the other player is %s\n", lobby::Describe(other_, pl.wave).c_str());
+      } else if (type == p::Type::Lobby) {
+        p::Lobby l;
+        if (!p::Decode(m.data(), m.size(), l)) continue;
+        if (l.kind == p::LobbyKind::Ask) {
+          std::printf("lobby  the other player asks for arena %s%s\n", l.arena.c_str(),
+                      hosting_ ? "" : " (ignored: we are not the host)");
+        } else {
+          std::printf("lobby  the host is going to arena %s through %s at section %d (%.0f, %.0f, %.0f) pitch %d "
+                      "yaw %d%s\n",
+                      l.arena.c_str(), l.target.empty() ? "(painting not known)" : l.target.c_str(), l.section,
+                      l.loc[0], l.loc[1], l.loc[2], l.pitch, l.yaw, hosting_ ? " (ignored: we are the host)" : "");
+          if (!hosting_ && o_.follow_s > 0 && own_.kind == p::PlaceKind::Hub) {
+            follow_at_ = now + static_cast<ULONGLONG>(o_.follow_s) * 1000;
+            follow_arena_ = l.arena;
+          }
+        }
+      }
+    }
+    // What our fake player does.
+    if (o_.fire_per_s > 0 && now >= next_fire_) {
+      next_fire_ = now + static_cast<ULONGLONG>(1000.f / o_.fire_per_s);
+      const float a = static_cast<float>(yaw & 0xFFFF) / 65536.f * 6.28318f;
+      const float end[3] = {loc[0] + 1000.f * std::cos(a), loc[1] + 1000.f * std::sin(a), loc[2]};
+      SendAction(p::ActionKind::Fire, p::kHandRight, o_.weapon, end, now_ms, false);
+      ++fires_sent_;
+    }
+    Timed(now, next_reload_, o_.reload_every, p::ActionKind::Reload, p::kHandRight, o_.weapon, "we reload", now_ms);
+    Timed(now, next_melee_, o_.melee_every, p::ActionKind::Melee, p::kHandMelee, "", "we swing", now_ms);
+    Timed(now, next_cast_, o_.cast_every, p::ActionKind::Vigor, p::kHandLeft, o_.vigor, "we cast", now_ms);
+    // Money.
+    if (next_earn_ && now >= next_earn_) {
+      next_earn_ = now + static_cast<ULONGLONG>(o_.earn_every) * 1000;
+      Earn(o_.earn, now_ms, "--earn: our game paid");
+    }
+    if (Mode() == p::kMoneySharedIncome) {
+      if (const int32_t due = ledger_.Due(now_ms); due > 0) {
+        wallet_ += due;
+        std::printf("money  +%d from the other player's income (our wallet %d; matched so far %lld)\n", due, wallet_,
+                    static_cast<long long>(ledger_.matched));
+        SendMoney(0);  // a real game does not report its own additions as income
+      }
+    }
+    // Lobby.
+    if (!hosting_ && !asked_ && !o_.ask.empty() && now - session_start_ >= static_cast<ULONGLONG>(o_.ask_after) * 1000) {
+      asked_ = true;
+      p::Lobby l;
+      l.kind = p::LobbyKind::Ask;
+      l.arena = lobby::Upper(o_.ask);
+      it::net::SendGame(p::Encode(l), true);
+      std::printf("lobby  sent: we ask the host for arena %s\n", l.arena.c_str());
+    }
+    if (now >= next_report_) {
+      next_report_ = now + 1000;
+      if (fires_seen_ != fires_reported_) {
+        std::printf("action the other player fired %u shots (%u in all)\n", fires_seen_ - fires_reported_, fires_seen_);
+        fires_reported_ = fires_seen_;
+      }
+    }
+  }
+
+  void PrintTotals() const {
+    std::printf("side   totals: shots sent %u, shots seen %u, wallet %d, income matched %lld, mirrored %lld, refused "
+                "%lld, we are %s\n",
+                fires_sent_, fires_seen_, wallet_, static_cast<long long>(ledger_.matched),
+                static_cast<long long>(ledger_.mirrored), static_cast<long long>(ledger_.refused),
+                it::game::lobby::Describe(own_).c_str());
+  }
+
+ private:
+  uint8_t Mode() const {
+    return it::game::money::EffectiveMode(hosting_, static_cast<uint8_t>(o_.money_mode), host_mode_known_, host_mode_);
+  }
+  void SendAction(it::net::proto::ActionKind kind, uint8_t hand, const std::string& weapon, const float* end,
+                  uint32_t now_ms, bool reliable) {
+    it::net::proto::Action a;
+    a.kind = kind;
+    a.hand = hand;
+    a.weapon = weapon;
+    a.time_ms = now_ms;
+    if (end) {
+      a.flags = it::net::proto::kActionHasEnd;
+      a.section = 0;
+      std::memcpy(a.end, end, sizeof(a.end));
+    }
+    it::net::SendGame(it::net::proto::Encode(a), reliable);
+  }
+  void Timed(ULONGLONG now, ULONGLONG& next, int every, it::net::proto::ActionKind kind, uint8_t hand,
+             const std::string& weapon, const char* what, uint32_t now_ms) {
+    if (!next || now < next) return;
+    next = now + static_cast<ULONGLONG>(every) * 1000;
+    SendAction(kind, hand, weapon, nullptr, now_ms, true);
+    std::printf("side   sent: %s %s\n", what, weapon.c_str());
+  }
+  void SendMoney(int32_t delta) {
+    it::net::proto::Money m;
+    m.seq = ++money_seq_;
+    m.mode = static_cast<uint8_t>(o_.money_mode);
+    m.delta = delta;
+    m.balance = wallet_;
+    it::net::SendGame(it::net::proto::Encode(m), true);
+  }
+  // Our own (fake) game changed our wallet.
+  void Earn(int32_t amount, uint32_t now_ms, const char* why) {
+    wallet_ += amount;
+    const bool shared = Mode() == it::net::proto::kMoneySharedIncome;
+    std::printf("money  %s %d (our wallet %d)%s\n", why, amount, wallet_, shared ? "" : "; not shared");
+    if (!shared) return;
+    ledger_.Local(amount, now_ms);
+    SendMoney(amount);
+  }
+  void SendPlace() {
+    it::net::proto::Place pl;
+    pl.kind = own_.kind;
+    pl.arena = own_.arena;
+    pl.wave = 0;
+    it::net::SendGame(it::net::proto::Encode(pl), true);
+    std::printf("place  sent: we are %s\n", it::game::lobby::Describe(own_).c_str());
+  }
+  void SendGoing() {
+    namespace lobby = it::game::lobby;
+    it::net::proto::Lobby l;
+    l.kind = it::net::proto::LobbyKind::Going;
+    l.arena = own_.arena;
+    lobby::Painting painting;
+    if (!o_.going.empty() && lobby::FromIni(own_.arena, o_.going, painting)) {
+      l.target = painting.target;
+      l.section = painting.spot.section;
+      std::memcpy(l.loc, painting.spot.loc, sizeof(l.loc));
+      l.pitch = painting.spot.pitch;
+      l.yaw = painting.spot.yaw;
+    } else if (!o_.going.empty()) {
+      std::printf("lobby  --going could not be read (target|section|x|y|z|pitch|yaw): sent without a painting\n");
+    }
+    it::net::SendGame(it::net::proto::Encode(l), true);
+    std::printf("lobby  sent: we are going to arena %s through %s\n", l.arena.c_str(),
+                l.target.empty() ? "(painting not known)" : l.target.c_str());
+  }
+  void SetPlace(const it::game::lobby::Where& next, bool connected, const char* why) {
+    if (next == own_) return;
+    own_ = next;
+    std::printf("place  we are %s now (%s)\n", it::game::lobby::Describe(own_).c_str(), why);
+    if (!connected) return;
+    SendPlace();
+    if (hosting_ && own_.kind == it::net::proto::PlaceKind::Arena) SendGoing();
+  }
+
+  SideOpts o_;
+  bool hosting_;
+  int32_t wallet_;
+  it::game::lobby::Where own_, other_;
+  it::game::money::Ledger ledger_;
+  bool host_mode_known_ = false;
+  uint8_t host_mode_ = 0;
+  bool was_connected_ = false, moved_ = false, asked_ = false;
+  ULONGLONG session_start_ = 0, next_fire_ = 0, next_reload_ = 0, next_melee_ = 0, next_cast_ = 0, next_earn_ = 0;
+  ULONGLONG follow_at_ = 0, next_report_ = 0;
+  std::string follow_arena_;
+  uint32_t money_seq_ = 0, fires_sent_ = 0, fires_seen_ = 0, fires_reported_ = 0;
+};
 
 }  // namespace
 
@@ -133,6 +443,7 @@ int main(int argc, char** argv) {
   int player_section = 0;        // --player-section: our fake player's own floating section
   bool player_section_same = false;  // --player-section same: the other player's
   int wave_wait = 0;             // --wave-wait: seconds our fake game's wave counter says "not started"
+  SideOpts side_opts;            // protocol 8: what our fake player holds, does, has and where it is
 
   int i = 2;
   if (mode == "join") {
@@ -173,6 +484,40 @@ int main(int argc, char** argv) {
       if (!std::strcmp(argv[i], "same")) player_section_same = true;
       else player_section = std::clamp(std::atoi(argv[i]), 0, 127);
     } else if (!std::strcmp(argv[i], "--wave-wait") && i + 1 < argc) wave_wait = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--weapon") && i + 1 < argc) side_opts.weapon = argv[++i];
+    else if (!std::strcmp(argv[i], "--vigor") && i + 1 < argc) side_opts.vigor = argv[++i];
+    else if (!std::strcmp(argv[i], "--fire") && i + 1 < argc)
+      side_opts.fire_per_s = std::clamp(static_cast<float>(std::atof(argv[++i])), 0.f, 30.f);
+    else if (!std::strcmp(argv[i], "--reload-every") && i + 1 < argc) side_opts.reload_every = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--melee-every") && i + 1 < argc) side_opts.melee_every = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--cast-every") && i + 1 < argc) side_opts.cast_every = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--wallet") && i + 1 < argc) side_opts.wallet = std::clamp(std::atoi(argv[++i]), 0, 9999999);
+    else if (!std::strcmp(argv[i], "--money-mode") && i + 1 < argc) side_opts.money_mode = std::atoi(argv[++i]) == 0 ? 0 : 1;
+    else if (!std::strcmp(argv[i], "--earn") && i + 1 < argc) side_opts.earn = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--earn-every") && i + 1 < argc) side_opts.earn_every = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--echo-income")) side_opts.echo_income = true;
+    else if (!std::strcmp(argv[i], "--going") && i + 1 < argc) side_opts.going = argv[++i];
+    else if (!std::strcmp(argv[i], "--follow") && i + 1 < argc) side_opts.follow_s = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--ask") && i + 1 < argc) side_opts.ask = argv[++i];
+    else if (!std::strcmp(argv[i], "--ask-after") && i + 1 < argc) side_opts.ask_after = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--place") && i + 1 < argc) {
+      it::game::lobby::Where w;
+      side_opts.place = argv[++i];
+      if (!ParsePlace(side_opts.place, w)) {
+        Usage();
+        return 2;
+      }
+    } else if (!std::strcmp(argv[i], "--place-then") && i + 1 < argc) {
+      const std::string v = argv[++i];
+      const size_t colon = v.find(':');
+      it::game::lobby::Where w;
+      if (colon == std::string::npos || !ParsePlace(v.substr(colon + 1), w)) {
+        Usage();
+        return 2;
+      }
+      side_opts.place_after = std::max(1, std::atoi(v.c_str()));
+      side_opts.place_then = v.substr(colon + 1);
+    }
     else {
       Usage();
       return 2;
@@ -185,6 +530,7 @@ int main(int argc, char** argv) {
   }
   if (mode == "host") net::Host(port, bind);
   else net::Join(ip, port);
+  SideSim side(side_opts, mode == "host");
 
   // Walk a 400-unit circle around a point in the CitC hub, ~3.3 s per lap.
   float cx = 52119.2f, cy = -18276.6f, cz = 5380.5f;
@@ -286,6 +632,7 @@ int main(int argc, char** argv) {
   }
   for (;;) {
     const ULONGLONG now = GetTickCount64();
+    bool fresh_session = false;
     {
       const net::Status stw = net::GetStatus();
       if (stw.phase != net::Phase::Connected) {
@@ -293,6 +640,7 @@ int main(int argc, char** argv) {
       } else if (!connected_since || stw.session != connected_session) {
         connected_since = now;
         connected_session = stw.session;
+        fresh_session = true;
       }
     }
     const bool wave_waiting = wave_wait > 0 && connected_since &&
@@ -813,6 +1161,12 @@ int main(int argc, char** argv) {
     s.health = s.health_max = 1600.0f;
     if (death_phase == 1) s.health = 0.0f;  // --die-after: dead until Respawned
     std::memcpy(my_loc, s.loc, sizeof(my_loc));
+    // Protocol 8: where our fake player is decides what its State says (a player in the main
+    // menu or on a loading screen has no body).
+    side.Tick(now, start, connected_since != 0, fresh_session, s.loc, s.rot[1]);
+    if (side.own().kind == net::proto::PlaceKind::Menu) s.map = game::lobby::kMenuMap;
+    if (side.own().kind == net::proto::PlaceKind::Menu || side.own().kind == net::proto::PlaceKind::Loading)
+      s.has_pawn = false;
     net::SetLocalState(s);
 
     if (now >= next_print) {
@@ -844,6 +1198,8 @@ int main(int argc, char** argv) {
     if (seconds && now - start >= static_cast<ULONGLONG>(seconds) * 1000) break;
     Sleep(10);
   }
+  side.PrintTotals();
+  std::fflush(stdout);
   net::Shutdown();
   return exit_code;
 }

@@ -6,7 +6,7 @@
 #include "net/protocol.h"
 
 // Money (Silver Eagles) between the two players (0.10.0, protocol 8). Pure logic, no game
-// access: unit-tested (tests/money_test.cpp). The game side is game/actions.cpp.
+// access: unit-tested (tests/money_test.cpp). The game side is game/side.cpp.
 //
 // Each PC is its own game with its own wallet and its own purchases, so there is no single
 // wallet to copy. Two settings ([Money] Share in the ini, a checkbox in the overlay; the

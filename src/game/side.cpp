@@ -581,6 +581,19 @@ uint32_t g_last_added_ms = 0;
 bool g_announce_money = false;
 std::atomic<bool> g_money_queued{false};
 std::atomic<bool> g_money_off{false};  // a write did not hold: left alone for this run of the game
+// Until then (GetTickCount64) a change of our wallet is not income: the game loads, restarts
+// an arena or respawns us, and sets the wallet back to what a checkpoint held.
+std::atomic<ULONGLONG> g_money_quiet_until{0};
+constexpr ULONGLONG kMoneyQuietMs = 4000;
+// Our own income counts (and is told to the other PC) kOwnHoldMs after it was seen. If the game
+// turns out to be loading or restarting in that time, it was a checkpoint's wallet coming
+// back, not income, and is dropped. Guarded by g_mu.
+struct OwnGain {
+  int32_t amount = 0;
+  ULONGLONG at = 0;
+};
+std::vector<OwnGain> g_own_held;
+constexpr ULONGLONG kOwnHoldMs = 1200;
 
 uint8_t ModeNow() {  // g_mu held
   return money::EffectiveMode(g_we_host, g_money_mode, g_host_mode_known, g_host_mode);
@@ -617,11 +630,25 @@ void MoneyStep() {
     return;
   }
   const uint32_t now = net::NowMs();
+  const ULONGLONG tick = GetTickCount64();
+  const bool quiet = !g_pawn.load() || tick < g_money_quiet_until.load();
+  if (quiet && !g_own_held.empty()) {
+    int64_t dropped = 0;
+    for (const OwnGain& g : g_own_held) dropped += g.amount;
+    g_own_held.clear();
+    LOG_INFO("[money] %lld that came into our wallet just before a load, restart or respawn is not counted as income",
+             static_cast<long long>(dropped));
+  }
   if (!g_wallet_known || addr != g_wallet_addr) {
     // A new wallet (first look, a new map): a baseline, not income.
     LOG_INFO("[money] our wallet: %d Silver Eagles (compare with the game's own counter)", now_balance);
     g_wallet_known = true;
     g_wallet_addr = addr;
+    g_balance = now_balance;
+    g_announce_money = true;
+  } else if (now_balance != g_balance && quiet) {
+    LOG_INFO("[money] our wallet went from %d to %d while loading, restarting or respawning: taken as it is, not as "
+             "income or spending", g_balance, now_balance);
     g_balance = now_balance;
     g_announce_money = true;
   } else if (now_balance != g_balance) {
@@ -632,9 +659,20 @@ void MoneyStep() {
       LOG_INFO("[money] our game %s %d (wallet %d)%s", delta > 0 ? "paid" : "took", delta > 0 ? delta : -delta,
                now_balance, mode == proto::kMoneySharedIncome ? "" : "; not shared");
     if (g_connected && mode == proto::kMoneySharedIncome) {
-      g_ledger.Local(delta, now);
-      SendMoney(delta, now_balance);
+      if (delta > 0) {
+        g_own_held.push_back({delta, tick});  // counted below, once it has aged
+      } else {
+        g_ledger.Local(delta, now);
+        SendMoney(delta, now_balance);
+      }
     }
+  }
+  while (!g_own_held.empty() && tick - g_own_held.front().at >= kOwnHoldMs) {
+    const int32_t amount = g_own_held.front().amount;
+    g_own_held.erase(g_own_held.begin());
+    if (!g_connected || ModeNow() != proto::kMoneySharedIncome) continue;
+    g_ledger.Local(amount, now);
+    SendMoney(amount, g_balance);
   }
   if (g_announce_money && g_connected) {
     g_announce_money = false;
@@ -839,6 +877,7 @@ void UpdatePlace(const PlayerSnapshot& s, ULONGLONG now) {
   const arena::GameWave gw = s.has_pc ? arena::ReadGameWave(s.pc) : arena::GameWave{};
   const int wave = gw.known ? gw.wave : 0;
   const bool wave_changed = wave != g_own_wave;
+  if (wave < g_own_wave) g_money_quiet_until = now + kMoneyQuietMs;  // the arena starts over, or we left it
   g_own_wave = wave;
   g_own_waves = gw.known ? gw.waves : 0;
   if (now < next && s.map == last_map && s.has_pc == last_pc) {
@@ -854,6 +893,7 @@ void UpdatePlace(const PlayerSnapshot& s, ULONGLONG now) {
   if (w == g_own) return;
   if (w.kind == proto::PlaceKind::Hub) ++g_hub_visit;
   g_own = w;
+  g_money_quiet_until = now + kMoneyQuietMs;
   std::string list;
   for (const auto& l : levels) list += (list.empty() ? "" : " ") + l;
   LOG_INFO("[lobby] we are %s%s%s", lobby::Describe(w).c_str(), levels.empty() ? "" : "; levels loaded: ", list.c_str());
@@ -1062,7 +1102,12 @@ void Tick(const PlayerSnapshot& s) {
   const ULONGLONG now = GetTickCount64();
   const uint32_t now_ms = net::NowMs();
   g_pc = s.has_pc ? s.pc : 0;
-  g_pawn = s.has_pawn ? s.pawn : 0;
+  {
+    // A new body, or none: the game is loading, restarting or respawning us (see g_money_quiet_until).
+    const uintptr_t pawn = s.has_pawn ? s.pawn : 0;
+    if (pawn != g_pawn.load()) g_money_quiet_until = now + kMoneyQuietMs;
+    g_pawn = pawn;
+  }
   g_we_host = ns.hosting;
 
   // A new session: everything the other PC needs to know from the start, again.
@@ -1078,6 +1123,7 @@ void Tick(const PlayerSnapshot& s) {
       g_shown = actions::Shown{};
       ++g_shown_version;
       g_ledger.Clear();
+      g_own_held.clear();
       g_host_mode_known = false;
       g_other_wallet = -1;
       g_other_known = false;
@@ -1093,6 +1139,7 @@ void Tick(const PlayerSnapshot& s) {
       g_shown = actions::Shown{};
       ++g_shown_version;
       g_ledger.Clear();
+      g_own_held.clear();
       g_other_known = false;
     }
     Exec(g_follow_run.Cancel("the connection ended"), {});
