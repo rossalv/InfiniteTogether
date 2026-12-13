@@ -916,7 +916,9 @@ void Exec(lobby::Cmd cmd, const lobby::Spot& spot) {
       } fp{spot.loc[0], spot.loc[1], spot.loc[2], spot.section};
       call::Params l(*r.set_loc);
       const int32_t rot[3] = {spot.pitch, spot.yaw, 0};
-      const bool moved = l.SetAt(0, fp) && call::Invoke(pawn, l);
+      // A 12-byte parameter (not seen) can only mean the level itself (as in game/puppet.cpp).
+      const float plain[3] = {spot.loc[0], spot.loc[1], spot.loc[2]};
+      const bool moved = (l.SetAt(0, fp) || (spot.section == 0 && l.SetAt(0, plain))) && call::Invoke(pawn, l);
       const bool turned = core::SafeWrite(pc + static_cast<uintptr_t>(r.priv_rot.offset), rot);
       LOG_INFO("[lobby] our player put where the host stood (%.0f %.0f %.0f, section %d, yaw %d): %s, %s", spot.loc[0],
                spot.loc[1], spot.loc[2], spot.section, spot.yaw, moved ? "moved" : "MOVE FAILED",
@@ -1104,7 +1106,7 @@ void MaybeFollow(bool connected, bool we_host, uint32_t now_ms) {
   }
   if (g_own.kind == proto::PlaceKind::Menu) {
     g_goal_tried_visit = g_hub_visit;
-    return SetNotice("The host is in Clash in the Clouds, arena " + p.arena + ": choose Clash in the Clouds in the main menu");
+    return SetNotice("The host is in Clash in the Clouds, arena " + p.arena + ": start Clash in the Clouds from the game's menu");
   }
   if (g_own.kind != proto::PlaceKind::Hub) return;  // loading, or another arena: wait for the hub
   g_goal_tried_visit = g_hub_visit;
@@ -1134,7 +1136,7 @@ void HandlePlace(const proto::Place& m, bool we_host) {
   LOG_INFO("[lobby] the other player is %s", lobby::Describe(w, m.wave).c_str());
   const bool other_in_citc = w.kind == proto::PlaceKind::Hub || w.kind == proto::PlaceKind::Arena;
   if (!we_host && other_in_citc && g_own.kind == proto::PlaceKind::Menu)
-    SetNotice("The host is in Clash in the Clouds: choose Clash in the Clouds in the main menu to join");
+    SetNotice("The host is in Clash in the Clouds: start it from the game's menu to join");
   else if (we_host && w.kind == proto::PlaceKind::Arena && g_own.kind == proto::PlaceKind::Hub)
     SetNotice("The other player is in arena " + w.arena + " without you");
   else if (w == g_own || w.kind == proto::PlaceKind::Loading)

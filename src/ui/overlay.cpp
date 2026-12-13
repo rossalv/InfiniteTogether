@@ -705,11 +705,11 @@ void DrawLobbyPanel(const game::side::Status& side) {
       ImGui::TextDisabled("Ready can be pressed once you are connected.");
     } else if (side.own_ready && side.other_ready) {
       ImGui::TextColored(kGreen, "Both players are ready.");
-      ImGui::TextWrapped(we_host ? "Close this panel and choose Downloadable Content > Clash in the Clouds. The other "
+      ImGui::TextWrapped(we_host ? "Close this panel and start Clash in the Clouds from the game's menu. The other "
                                    "player is told to do the same, and follows you into every arena you enter."
                                  : "Close this panel. When the host has started Clash in the Clouds you are told in the "
-                                   "top left corner: choose Downloadable Content > Clash in the Clouds too. From the hub "
-                                   "on, you follow the host into every arena by yourself.");
+                                   "top left corner: start it from the game's menu too. From the hub on, you follow "
+                                   "the host into every arena by yourself.");
     } else {
       ImGui::TextUnformatted(side.own_ready ? "Waiting for the other player to be ready." : "Press Ready when you are.");
     }
