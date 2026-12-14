@@ -924,7 +924,12 @@ UseState ReadUse(const PlayerSnapshot& s) {
   return u;
 }
 
-// The last thing our player held Use on in the hub, and from where (sampler thread).
+// The last thing our player could use in the hub (its ButtonUseTarget), and from where
+// (sampler thread). 2026-12-14, first run in the game: the game clears ButtonUseTarget within
+// 0.5 s of StartUsingButtonUseTarget, and bIsUsingButtonUseTarget was never seen set, so
+// "using AND target" never held and nothing was learned. Now the last target seen counts, if the
+// arena loads soon after and the target lies in that arena's transition level.
+constexpr ULONGLONG kLearnWindowMs = 12000;
 struct LastUse {
   bool any = false;
   ULONGLONG at = 0;
@@ -1048,7 +1053,11 @@ void UpdatePlace(const PlayerSnapshot& s, ULONGLONG now) {
   g_own_stable = w;
   if (w.kind != proto::PlaceKind::Arena) return;
   // Hub -> arena: what we last held Use on is this arena's painting.
-  if (before.kind == proto::PlaceKind::Hub && g_last_use.any && now - g_last_use.at < 120000) {
+  if (before.kind == proto::PlaceKind::Hub && g_last_use.any && now - g_last_use.at < kLearnWindowMs &&
+      !lobby::IsTransitionOf(g_last_use.target, w.arena)) {
+    LOG_INFO("[lobby] not learned: the last use target %s is not in arena %s's transition level",
+             g_last_use.target.c_str(), w.arena.c_str());
+  } else if (before.kind == proto::PlaceKind::Hub && g_last_use.any && now - g_last_use.at < kLearnWindowMs) {
     lobby::Painting p;
     p.arena = w.arena;
     p.target = g_last_use.target;
@@ -1068,8 +1077,8 @@ void UpdatePlace(const PlayerSnapshot& s, ULONGLONG now) {
 }
 
 void TrackUse(const PlayerSnapshot& s, const UseState& u, ULONGLONG now) {
-  if (!u.using_now || u.target.empty() || g_own.kind != proto::PlaceKind::Hub || !s.has_pawn ||
-      s.floating_section < 0 || s.floating_section > proto::kMaxSection)
+  if (u.target.empty() || g_own.kind != proto::PlaceKind::Hub || !s.has_pawn || s.floating_section < 0 ||
+      s.floating_section > proto::kMaxSection)
     return;
   g_last_use.any = true;
   g_last_use.at = now;

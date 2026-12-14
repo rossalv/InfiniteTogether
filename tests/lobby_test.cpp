@@ -39,6 +39,13 @@ lb::Where At(PK k, const char* arena = "") { return lb::Where{k, arena}; }
 }  // namespace
 
 int main() {
+  // A use target is learned as an arena's painting only from that arena's transition level.
+  CHECK(lb::IsTransitionOf("DLCA_ZEP_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_3", "ZEP"));
+  CHECK(lb::IsTransitionOf("dlca_bw_transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_0", "BW"));
+  CHECK(!lb::IsTransitionOf("DLCA_ZEP_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_3", "EMP"));
+  CHECK(!lb::IsTransitionOf("DLCA_HUB_Game.TheWorld.PersistentLevel.XVendingMachine_2", "ZEP"));
+  CHECK(!lb::IsTransitionOf("DLCA_ZEP", "ZEP"));
+  CHECK(!lb::IsTransitionOf("DLCA_ZEP_Transition.X", ""));
   CHECK(lb::ArenaOfLevel("DLCA_ZEP_Game") == "ZEP");
   CHECK(lb::ArenaOfLevel("DLCA_BW_Game") == "BW");
   CHECK(lb::ArenaOfLevel("dlca_emp_game") == "EMP");

@@ -225,6 +225,22 @@ struct Paintings {
   }
 };
 
+// 2026-12-14: a painting's GO TO button lies in its arena's transition level, e.g.
+// "DLCA_ZEP_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_3" for ZEP (seen in the
+// game). Checked before a use target is learned as an arena's painting.
+inline bool IsTransitionOf(const std::string& target, const std::string& arena) {
+  if (arena.empty()) return false;
+  const std::string want = "DLCA_" + arena + "_Transition.";
+  if (target.size() < want.size()) return false;
+  for (size_t i = 0; i < want.size(); ++i) {
+    char a = target[i], b = want[i];
+    if (a >= 'a' && a <= 'z') a = static_cast<char>(a - 'a' + 'A');
+    if (b >= 'a' && b <= 'z') b = static_cast<char>(b - 'a' + 'A');
+    if (a != b) return false;
+  }
+  return true;
+}
+
 // The ini value of a painting: "target|section|x|y|z|pitch|yaw".
 inline std::string ToIni(const Painting& p) {
   char buf[96];
