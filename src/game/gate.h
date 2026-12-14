@@ -30,6 +30,27 @@ inline bool OtherRunning(bool heard, bool known, bool active, int left) {
   return heard && Running(known, active, left);
 }
 
+// 0.11.1: a new player controller means the game loaded the world again (Restart Checkpoint, the
+// way back to the hub; every load made a new XPlayerControllerSPChallenge_N, seen 2026-12-14).
+// The enemies go with the old world, all at once and none killed: that looks like an arena
+// restart, but the player left the arena, and the other PC must not restart its own (seen
+// 2026-12-14: a client's Restart Checkpoint to the hub told the host to restart wave 1). An
+// arena's own restart ("Restart room from wave 1") keeps the controller.
+struct Reload {
+  uint64_t pc = 0;     // the controller of the last pass that had one
+  uint64_t until = 0;  // a mass vanish before this time is the load, not a restart
+};
+inline constexpr uint64_t kReloadWindowMs = 5000;
+// Once per pass, `pc` 0 while there is none (loading). True on the pass a new one is first seen.
+inline bool NoteController(Reload& w, uint64_t pc, uint64_t now_ms) {
+  if (!pc) return false;
+  const bool fresh = w.pc && pc != w.pc;
+  w.pc = pc;
+  if (fresh) w.until = now_ms + kReloadWindowMs;
+  return fresh;
+}
+inline bool Reloading(const Reload& w, uint64_t now_ms) { return now_ms < w.until; }
+
 // Safety valve: enemies are alive and the game is not paused, but the counter says no wave runs
 // for this long (an arena whose Kismet counts differently). Then the enemies are trusted over
 // the counter until the counter says a wave runs again.

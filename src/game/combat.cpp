@@ -455,6 +455,19 @@ ULONGLONG g_no_pawn_since = 0;          // host
 ULONGLONG g_client_no_pawn_since = 0;   // client
 bool g_client_gap_reset = false;        // client: the copies were dropped in this no-pawn gap
 ULONGLONG g_restart_quiet_until = 0;    // both roles, sampler thread
+// 0.11.1, both roles, sampler thread: our controller, to tell a load (a new controller: the world
+// was loaded again, Restart Checkpoint or the way to the hub) from an arena restart (gate.h).
+gate::Reload g_reload;
+// Both roles: every enemy vanished at once; this long after, it counts as an arena restart if the
+// controller is still the same. Seen 2026-12-14: on the way to the hub the enemies vanished 88 ms
+// BEFORE the new controller showed (host) or 57 ms after it (client). Under kVanishHoldMs.
+constexpr ULONGLONG kRestartDecideMs = 500;
+struct PendingVanish {  // client: our local enemies all vanished, not judged yet
+  ULONGLONG at = 0;
+  int count = 0;
+  uintptr_t pc = 0;
+};
+PendingVanish g_client_vanish;
 std::atomic<bool> g_restart_button{false};  // overlay: "Restart the arena on both PCs"
 // A restart the other PC asked for, waiting to be run here (sampler thread; see RunRestart).
 bool g_restart_pending = false;
@@ -1081,8 +1094,11 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
     if (phase == 2 && g_wave_phase == 1) g_cleared_at = now;
     if (phase == 1 && g_wave_phase != 1 && (g_wave == 0 || now - g_cleared_at >= kNewWaveMs)) ++g_wave;
     // A restart: at least 2 enemies, every one of them vanished (none was killed) within the
-    // hold window. Their deaths are never sent; the client drops its copies.
-    if (vanished >= 2 && alive_before == 0 && !killed_now) {
+    // hold window. Their deaths are never sent; the client drops its copies. 0.11.1: judged
+    // kRestartDecideMs after the first vanish, so that a load (a new controller, see Tick) is
+    // not taken for one; the entries stay undecided until kVanishHoldMs.
+    if (vanished >= 2 && alive_before == 0 && !killed_now && now - first_vanish >= kRestartDecideMs &&
+        !gate::Reloading(g_reload, now)) {
       HostRestartDetected(s, vanished);
       if (g_wave > 0) --g_wave;  // the same wave comes again
       g_wave_phase = 0;
@@ -1997,6 +2013,7 @@ void ClientFrame() {
 }
 
 void ClientReset(const char* why) {
+  g_client_vanish = {};
   if (!g_copies.empty() || !g_locals.empty())
     SetLast("client: forgetting %zu host enemies, %zu local (%s)", g_copies.size(), g_locals.size(), why);
   g_copies.clear();
@@ -2421,10 +2438,33 @@ void ClientTick(const PlayerSnapshot& s, bool has_pawn, uint32_t session, bool c
       if (now < g_restart_quiet_until || now < g_expect_reset_until) {
         g_expect_reset_until = 0;
         LOG_INFO("[combat] client: our arena was reset (%d enemies), as expected after the restart", ls.vanished);
+      } else if (gate::Reloading(g_reload, now)) {
+        LOG_INFO("[combat] client: our %d enemies went with the world the game loaded again (a checkpoint, or "
+                 "the way to the hub): not an arena restart", ls.vanished);
+      } else {
+        g_client_vanish = {now, ls.vanished, s.pc};  // judged below, once a new controller had time to show
+      }
+    }
+  }
+  // 0.11.1: an arena restart only if no load came with it (seen 2026-12-14: Restart Checkpoint to
+  // the hub told the host to restart its wave). No controller (loading): wait for one.
+  if (g_client_vanish.at && s.has_pc) {
+    const int n = g_client_vanish.count;
+    const bool reload = gate::Reloading(g_reload, now) || s.pc != g_client_vanish.pc;
+    const bool expected = now < g_restart_quiet_until || now < g_expect_reset_until;  // learned meanwhile
+    if (reload) {
+      LOG_INFO("[combat] client: our %d enemies went with the world the game loaded again (a checkpoint, or "
+               "the way to the hub): not an arena restart", n);
+      g_client_vanish = {};
+    } else if (now - g_client_vanish.at >= kRestartDecideMs) {
+      g_client_vanish = {};
+      if (expected) {
+        g_expect_reset_until = 0;
+        LOG_INFO("[combat] client: our arena was reset (%d enemies), as expected after the restart", n);
       } else {
         g_restart_quiet_until = now + kRestartQuietMs;
         SendEvent(proto::PlayerEventKind::WaveRestart, s.map, 0);
-        SetNotice("the arena restarted here (%d enemies reset): the host is told to restart too", ls.vanished);
+        SetNotice("the arena restarted here (%d enemies reset): the host is told to restart too", n);
       }
     }
   }
@@ -2920,6 +2960,26 @@ void Tick(const PlayerSnapshot& s) {
   if (!active) {
     g_gate = {};
     g_other_running = true;
+  }
+  // 0.11.1: a new controller: the game loaded the world again (Restart Checkpoint, the way to the
+  // hub). The enemies of the old world are gone with it, and that is no arena restart (gate.h).
+  // The host forgets its own (the client drops its copies: EnemiesReset); a client drops its
+  // copies and asks the host for its enemies again once it has a pawn (Respawned), as after a
+  // long gap.
+  if (gate::NoteController(g_reload, s.has_pc ? s.pc : 0, now)) {
+    LOG_INFO("[combat] a new player controller: the game loaded the world again (a checkpoint, or the way to "
+             "the hub); enemies that went with the old one are not an arena restart");
+    if (!g_enemies.empty()) {
+      Reset("the world was loaded again", connected);
+      g_wave = 0;
+      g_wave_phase = 0;
+      g_wave_left = -1;
+    }
+    if (!g_copies.empty() || !g_locals.empty()) {
+      ClientReset("the world was loaded again");
+      if (active && !ns.hosting) g_client_gap_reset = true;
+    }
+    g_client_vanish = {};
   }
   // The copy-steering fields (and, while copies walk, the turn actions) are found on this thread.
   if (active) steer::Tick();

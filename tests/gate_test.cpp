@@ -122,6 +122,18 @@ int main() {
     Run(g, now, 100, true, true, false);
     CHECK(!g.open);
   }
+  {  // 0.11.1: a new controller opens the reload window; the first one and gaps do not.
+    gt::Reload w;
+    CHECK(!gt::NoteController(w, 0x1000, 100));  // the first controller: no reload
+    CHECK(!gt::Reloading(w, 100));
+    CHECK(!gt::NoteController(w, 0, 200));  // loading: no controller, nothing changes
+    CHECK(!gt::NoteController(w, 0x1000, 300));  // the same one back (death screen): no reload
+    CHECK(!gt::Reloading(w, 300));
+    CHECK(gt::NoteController(w, 0x2000, 1000));  // a new one: the world was loaded again
+    CHECK(gt::Reloading(w, 1000) && gt::Reloading(w, 1000 + gt::kReloadWindowMs - 1));
+    CHECK(!gt::NoteController(w, 0x2000, 1100));  // seen again: not new
+    CHECK(!gt::Reloading(w, 1000 + gt::kReloadWindowMs));
+  }
   if (g_failed) return 1;
   std::puts("gate: all checks passed");
   return 0;
