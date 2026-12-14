@@ -81,6 +81,23 @@ PLAY
   with the joiner from the Tailscale admin console). Both Tailscale apps must show
   "Connected". On a Tailscale network the host's MagicDNS name works as the address too.
 
+TRYING IT ALONE: two copies of the game on one PC
+  You can see the mod work without a second player (the game allows a second copy by itself
+  with its own -AllowMultipleInstances switch; nothing in the game folder is changed).
+  The order matters:
+    1. Start the game from Steam. Press Host in the lobby panel, start Clash in the Clouds
+       and wait until you stand in the hub.
+    2. Only now double-click SecondCopy.cmd: a second game window opens.
+    3. In it press Join with the address 127.0.0.1, then start Clash in the Clouds too.
+  Both copies share your saves. If a copy says "Failed to Load Game ... Start new game
+  overwriting saved data?": press Esc, NEVER Enter, close that copy and start it again (it
+  was started before the other copy entered the hub). SecondCopy.cmd keeps a copy of your
+  saves before every start, under %LOCALAPPDATA%\InfiniteTogether\saves.
+  Only the window you clicked gets your keyboard and mouse. To see both side by side:
+    SecondCopy.cmd -Window 960x540@0,40      and     SecondCopy.cmd -Window 960x540@960,40
+  Leave the SecondCopy window open: it puts your display settings back when the last copy of
+  the game has closed ("SecondCopy.cmd -Restore" does it later).
+
 TROUBLESHOOTING: joiner gets "host unreachable, closed or timed out"
   Check in this order:
     1. The host's Net tab says "Hosting" (they pressed Host first).

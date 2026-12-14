@@ -14,15 +14,26 @@
   -Restore               only puts the kept display settings back (the game must be closed)
   -NoWait                with -Window: do not wait for the game to close (-Restore is up to you)
   -GameDir               the game's folder, when it is not found by itself
-  -ConfigDir, -BackupDir where the game's settings are and where our copy of them goes (tests)
+  -NoSaveCopy            do not keep a copy of the saves (see below)
+  -ConfigDir, -BackupDir, -SaveCopyDir   where the game's settings are and where our copies go (tests)
+
+  SAVES. All copies of the game share one set of saves. Each time a copy enters Clash in the
+  Clouds the game writes a new save file and deletes the old one, and a copy that was started
+  BEFORE that still looks for the old file: it says "Failed to Load Game ... Start new game
+  overwriting saved data?" (seen 2026-12-14). Esc is harmless there; Enter would start a new
+  game over the save. So: go into the hub with the first copy, and only then start the second.
+  As a safety net every start through this script first keeps a copy of the saves
+  (Steam\userdata\<id>\8870) under %LOCALAPPDATA%\InfiniteTogether\saves, the newest 5.
 #>
 param(
   [string]$GameDir = '',
   [string]$Window = '',
   [switch]$Restore,
   [switch]$NoWait,
+  [switch]$NoSaveCopy,
   [string]$ConfigDir = '',
-  [string]$BackupDir = ''
+  [string]$BackupDir = '',
+  [string]$SaveCopyDir = ''
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'common.ps1')
@@ -32,6 +43,56 @@ $ErrorActionPreference = 'Stop'
 $displayFiles = @('XUserOptions.ini', 'XEngine.ini', 'XGame.ini')
 
 function Get-GameCount { return @(Get-Process BioShockInfinite -ErrorAction SilentlyContinue).Count }
+
+# Every <Steam>\userdata\<id>\8870 on this PC: where the game keeps its saves.
+function Get-SaveDirs {
+  $roots = @()
+  foreach ($key in 'HKCU:\Software\Valve\Steam', 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam') {
+    $p = Get-ItemProperty $key -ErrorAction SilentlyContinue
+    if ($p.SteamPath) { $roots += $p.SteamPath }
+    if ($p.InstallPath) { $roots += $p.InstallPath }
+  }
+  $roots += 'C:\Program Files (x86)\Steam'
+  $dirs = @()
+  foreach ($root in $roots) {
+    $users = [IO.Path]::Combine($root, 'userdata')
+    if (-not (Test-PathQuiet $users)) { continue }
+    foreach ($u in (Get-ChildItem -LiteralPath $users -Directory -ErrorAction SilentlyContinue)) {
+      $d = Join-Path $u.FullName '8870'
+      if (Test-Path $d) { $dirs += (Resolve-Path -LiteralPath $d).Path }
+    }
+  }
+  return @($dirs | Sort-Object -Unique)  # the registry names the same folder in two spellings
+}
+
+# Keeps a copy of the saves as they are now, and only the newest 5 such copies.
+function Copy-Saves([string]$To) {
+  $dirs = @(Get-SaveDirs)
+  if ($dirs.Count -eq 0) {
+    Write-Host 'Your saves were not found (Steam\userdata\<id>\8870), so no copy of them was kept.'
+    return
+  }
+  $stamp = [DateTime]::Now.ToString('yyyy-MM-dd_HH-mm-ss')
+  $dest = Join-Path $To $stamp
+  $i = 1
+  while (Test-Path $dest) { $i++; $dest = Join-Path $To "$stamp-$i" }
+  $kept = 0
+  foreach ($d in $dirs) {
+    $size = (Get-ChildItem -LiteralPath $d -Recurse -File | Measure-Object -Property Length -Sum).Sum
+    if ($size -gt 300MB) { Write-Host "Saves in $d are larger than 300 MB: not copied."; continue }
+    $user = Split-Path (Split-Path $d -Parent) -Leaf
+    $target = Join-Path $dest $user
+    New-Item -ItemType Directory -Force -Path $target | Out-Null
+    Copy-Item -LiteralPath $d -Destination (Join-Path $target '8870') -Recurse -Force
+    $kept++
+  }
+  if ($kept -gt 0) { Write-Host "Kept a copy of your saves in $dest" }
+  # Only folders this function made (named by their time) are ever removed.
+  $ours = @(Get-ChildItem -LiteralPath $To -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(-\d+)?$' } |
+            Sort-Object Name -Descending)
+  foreach ($o in ($ours | Select-Object -Skip 5)) { Remove-Item -LiteralPath $o.FullName -Recurse -Force }
+}
 
 function Save-DisplaySettings([string]$From, [string]$To) {
   $record = Join-Path $To 'saved.json'
@@ -90,6 +151,7 @@ try {
     $ConfigDir = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'My Games\BioShock Infinite\XGame\Config'
   }
   if (-not $BackupDir) { $BackupDir = Join-Path $env:LOCALAPPDATA 'InfiniteTogether\display-settings' }
+  if (-not $SaveCopyDir) { $SaveCopyDir = Join-Path $env:LOCALAPPDATA 'InfiniteTogether\saves' }
 
   if ($Restore) {
     if (-not (Restore-DisplaySettings $ConfigDir $BackupDir)) { exit 1 }
@@ -114,17 +176,24 @@ try {
     Save-DisplaySettings $ConfigDir $BackupDir
   }
 
+  if (-not $NoSaveCopy) { Copy-Saves $SaveCopyDir }
+
   $before = Get-GameCount
   # The working folder must be the exe's own: steam_appid.txt lies there, and that file is what
   # lets the game start without Steam's Play button.
   $proc = Start-Process -FilePath $exe -WorkingDirectory $bin -ArgumentList $gameArgs -PassThru
   Write-Host "Started copy $($before + 1) of the game (process $($proc.Id))." -ForegroundColor Green
   if ($before -eq 0) {
-    Write-Host 'No copy was running, so this is the first one. Run this again for the second.'
+    Write-Host 'No copy was running, so this is the first one. In its lobby panel click Host.'
+    Write-Host 'FIRST go into Clash in the Clouds with this copy and wait until you stand in the hub.'
+    Write-Host 'ONLY THEN run this again for the second copy.' -ForegroundColor Yellow
   } else {
-    Write-Host 'To play with yourself: in one copy open the main menu and click Host in the co-op lobby panel.'
-    Write-Host 'In the other copy click Join with the address 127.0.0.1.'
+    Write-Host 'The first copy should already stand in the Clash in the Clouds hub and be hosting'
+    Write-Host '(Host in its lobby panel at the main menu, or F8 > Net tab in the hub).'
+    Write-Host 'In this copy click Join with the address 127.0.0.1, then start Clash in the Clouds here too.'
   }
+  Write-Host 'If a copy says "Failed to Load Game ... Start new game overwriting saved data?": press Esc,' -ForegroundColor Yellow
+  Write-Host 'NEVER Enter. That copy was started before another one entered the hub. Close it and start it again.' -ForegroundColor Yellow
   Write-Host 'Only the window you clicked gets your keyboard and mouse. All copies share your saves and settings.'
 
   if ($Window -and -not $NoWait) {

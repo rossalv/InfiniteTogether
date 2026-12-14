@@ -219,7 +219,13 @@ printf 'game\n' >"$C/XGame.ini"
 printf 'keys\n' >"$C/XInput.ini"
 listing "$C" >"$T/copies-config.before"
 settings_back() { if diff -q <(listing "$C") "$T/copies-config.before" >/dev/null; then ok "$1"; else bad "$1" "$(diff <(listing "$C") "$T/copies-config.before" | head -4 | tr '\n' '|')"; fi; }
-copy() { run second_copy.ps1 "$@" -ConfigDir "$C" -BackupDir "$K"; }
+S="$T/copies-saves"   # where it keeps copies of the saves
+mkdir -p "$T/copies-steam/userdata/111/8870/remote" "$T/copies-steam/userdata/111/220" "$T/copies-steam/userdata/222/8870"
+printf 'clash save' >"$T/copies-steam/userdata/111/8870/remote/DLCA_Save-1.sav"
+printf 'profile' >"$T/copies-steam/userdata/222/8870/profile.bin"
+printf 'another game' >"$T/copies-steam/userdata/111/220/x.sav"
+export IT_TEST_STEAM="$T/copies-steam"
+copy() { run second_copy.ps1 "$@" -ConfigDir "$C" -BackupDir "$K" -SaveCopyDir "$S"; }
 copy -GameDir "$G"
 expect_rc 1 "one more copy without the mod installed"
 expect 'NOT DONE: InfiniteTogether is not installed in this game' "it says to install first"
@@ -228,11 +234,18 @@ copy -GameDir "$G"
 expect_rc 0 "a copy when none runs"
 expect 'STARTED .*BioShockInfinite\.exe \| in .*Binaries.Win32 \| -AllowMultipleInstances$' "the exe starts in its own folder with the game's own switch"
 expect '^Started copy 1 of the game' "it is counted as the first copy"
-expect 'this is the first one' "and it says to run it again for the second"
+expect 'this is the first one' "it says so"
+expect 'ONLY THEN run this again for the second copy' "and to enter the hub before the second copy starts"
+expect 'press Esc,$' "it warns about the game's 'Failed to Load Game' box"
 no_file "$K/saved.json" "no display settings are kept without -Window"
+expect '^Kept a copy of your saves in ' "a copy of the saves is kept first"
+one=$(find "$S" -mindepth 1 -maxdepth 1 -type d | head -1)
+same "$one/111/8870/remote/DLCA_Save-1.sav" "$T/copies-steam/userdata/111/8870/remote/DLCA_Save-1.sav" "the Clash save is in it"
+same "$one/222/8870/profile.bin" "$T/copies-steam/userdata/222/8870/profile.bin" "and a second Steam user's saves"
+no_file "$one/111/220" "other games' saves are not copied"
 IT_TEST_GAME_RUNNING=1 copy -GameDir "$G"
 expect '^Started copy 2 of the game \(process 4242\)' "with the game running it is the second copy"
-expect 'Join with the address 127\.0\.0\.1' "it says how to connect the two"
+expect 'click Join with the address 127\.0\.0\.1' "it says how to connect the two"
 copy -GameDir "$G" -Window 960x540@960,40 -NoWait
 expect_rc 0 "a copy in a window"
 expect 'STARTED .* \| -AllowMultipleInstances -windowed -ResX=960 -ResY=540 -PosX=960 -PosY=40$' "the window size and place go on the command line"
@@ -263,6 +276,18 @@ settings_back "the settings folder is as before again"
 copy -GameDir "$G" -Window huge
 expect_rc 1 "a -Window that is not a size"
 expect "NOT DONE: -Window 'huge' is not a size" "it says how to write one"
+n=$(find "$S" -mindepth 1 -maxdepth 1 -type d | wc -l)
+if ((n == 5)); then ok "only the newest 5 copies of the saves are kept"; else bad "only the newest 5 copies of the saves are kept" "$n folders in $S"; fi
+mkdir -p "$S/my own folder"
+copy -GameDir "$G" -NoSaveCopy
+expect_rc 0 "a start with -NoSaveCopy"
+if grep -q 'Kept a copy of your saves' "$OUTTXT"; then bad "-NoSaveCopy keeps no copy"; else ok "-NoSaveCopy keeps no copy"; fi
+copy -GameDir "$G"
+if [[ -d "$S/my own folder" ]]; then ok "a folder it did not make is never removed"; else bad "a folder it did not make is never removed"; fi
+IT_TEST_STEAM="$T/no-steam-here" copy -GameDir "$G"
+expect_rc 0 "a start when the saves are not found"
+expect 'Your saves were not found' "it says no copy was kept and starts anyway"
+unset IT_TEST_STEAM
 printf 'log of copy 2\n' >"$B/InfiniteTogether.2.log"
 printf 'link\n' >"$B/InfiniteTogether.3.cmd"
 run uninstall.ps1 -GameDir "$G"

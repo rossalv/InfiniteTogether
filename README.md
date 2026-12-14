@@ -102,6 +102,14 @@ If it feels laggy, run `tailscale ping <host>`. A result that says "via DERP" me
 
 ---
 
+### Alone: two copies of the game on one PC
+Since 0.11.2 one person can see the mod work without a second PC: the game lets a second copy
+start with its own `-AllowMultipleInstances` switch, and `SecondCopy.cmd` does that for you.
+Seen on 2026-12-14: both copies in the Clash in the Clouds hub, each showing the other
+player, neither pausing in the background. The order matters (the first copy goes into the hub
+before the second is started), because both copies share one set of saves:
+[docs/two_copies.md](docs/two_copies.md).
+
 ## Build
 
 Requirements: Windows, **Visual Studio 2022** (MSVC v143, "Desktop development with C++") and
