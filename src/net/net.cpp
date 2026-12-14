@@ -6,11 +6,13 @@
 #include <ws2tcpip.h>  // before iphlpapi.h: enables netioapi.h (GetBestRoute2)
 #include <iphlpapi.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <deque>
 #include <mutex>
+#include <random>
 
 namespace it::net {
 namespace {
@@ -35,7 +37,7 @@ void Log(int level, const char* fmt, ...) {
 // ---- commands and status (shared) --------------------------------------------------------
 
 struct Command {
-  enum Kind { kHost, kJoin, kDisconnect } kind;
+  enum Kind { kHost, kJoin, kDisconnect, kRejoin } kind;
   std::string host;
   uint16_t port = 0;
 };
@@ -52,8 +54,11 @@ struct OutMsg {
 };
 std::deque<OutMsg> g_out;                    // combat messages to send
 std::deque<GameMsg> g_in;                    // combat messages received (with arrival time)
-std::deque<GameMsg> g_side;                  // player messages received (proto::kFirstSideType and later)
+std::deque<GameMsg> g_side;                  // player messages received (proto::Queue::Side)
+std::deque<GameMsg> g_companion;             // Elizabeth messages received (proto::Queue::Companion)
 constexpr size_t kMaxQueued = 4096;
+std::atomic<uint32_t> g_auto_ms{60000};      // the joiner tries again by itself this long (0 = never)
+std::atomic<bool> g_test_drop{false};        // TestDropLink
 
 HANDLE g_thread = nullptr;
 std::atomic<bool> g_stop{false};
@@ -78,6 +83,24 @@ std::string t_reject_reason;  // shown by a host that keeps listening after a re
 uint16_t t_port = 0;
 ULONGLONG t_next_send = 0, t_last_remote = 0;
 uint32_t t_seq = 0;
+// Protocol 9: a link that can be picked up again (proto::Link).
+uint32_t t_link_id = 0;      // host: the id of this hosting run (never 0 while hosting)
+bool t_had_joiner = false;   // host: a player passed the handshake in this hosting run
+uint32_t t_link_seen = 0;    // joiner: the id of the host run we were last connected to
+uint32_t t_peer_link = 0;    // the Link our peer sent on this connection (0 = none yet)
+bool t_live = false;         // this connection reached Connected
+ULONGLONG t_down_since = 0;  // a live session dropped then, and the same player is expected back
+std::string t_join_host;     // joiner: where the last Join went (Rejoin and the retries go there)
+uint16_t t_join_port = 0;
+int t_retry = 0;             // joiner: tries since the link dropped
+ULONGLONG t_next_retry = 0;  // joiner: when the next try starts (0 = none planned)
+// Host: a second connection while a player is connected. It may be that player coming back
+// before the old connection has timed out here (its side noticed the dead line first): it is
+// kept until its Link says who it is (see OnReceive), at most kChallengerMs.
+ENetPeer* t_challenger = nullptr;
+ULONGLONG t_challenger_since = 0;
+constexpr ULONGLONG kRetryGapMs = 1500;    // joiner: pause between two tries
+constexpr ULONGLONG kChallengerMs = 5000;
 
 // Internet play goes over Tailscale, whose tunnel MTU is 1280 bytes (~1252 of UDP payload).
 // ENet's default of 1392 could send datagrams that do not fit, so stay well below it.
@@ -110,23 +133,60 @@ void CloseHost() {
   }
   t_host = nullptr;
   t_peer = nullptr;
+  t_challenger = nullptr;
   t_peer_ok = false;
   t_hosting = false;
+  t_live = false;
+  t_peer_link = 0;
   std::lock_guard lock(g_mutex);
   g_out.clear();
   g_in.clear();
   g_side.clear();
+  g_companion.clear();
   g_status.peer.clear();
   g_status.peer_mod_version.clear();
   g_status.has_remote = false;
   g_status.ping_ms = 0;
 }
 
+// Nothing to pick up any more: the next session is a new one.
+void ForgetLink() {
+  t_down_since = 0;
+  t_retry = 0;
+  t_next_retry = 0;
+  t_link_seen = 0;
+}
+
+uint32_t NewLinkId() {
+  std::random_device rd;
+  uint32_t id = rd() ^ (static_cast<uint32_t>(GetTickCount64()) * 2654435761u);
+  return id ? id : 1;
+}
+
+// The link fields of the status, from the thread's own state (cheap; every loop pass).
+void PublishLink() {
+  const ULONGLONG now = GetTickCount64();
+  const uint32_t window = g_auto_ms.load();
+  std::lock_guard lock(g_mutex);
+  const ULONGLONG down = t_down_since ? std::max<ULONGLONG>(now - t_down_since, 1) : 0;
+  g_status.down_ms = static_cast<uint32_t>(std::min<ULONGLONG>(down, 0xFFFFFFFFull));
+  const bool trying = t_down_since && !t_hosting && (t_next_retry != 0 || t_host != nullptr);
+  g_status.reconnecting = trying;
+  g_status.retry = t_retry;
+  g_status.retry_left_ms = trying && down < window ? static_cast<uint32_t>(window - down) : 0;
+}
+
 void DoHost(uint16_t port, const std::string& bind_ip) {
   core::crash::last = "net.DoHost";
   CloseHost();
+  ForgetLink();
   t_rejected = false;
   t_reject_reason.clear();
+  {
+    std::lock_guard lock(g_mutex);
+    g_status.hosting = true;
+    g_status.resumed = false;
+  }
   ENetAddress addr{};
   addr.host = ENET_HOST_ANY;
   if (!bind_ip.empty() && enet_address_set_host_ip(&addr, bind_ip.c_str()) != 0) {
@@ -143,7 +203,44 @@ void DoHost(uint16_t port, const std::string& bind_ip) {
   }
   t_hosting = true;
   t_port = port;
+  t_link_id = NewLinkId();
+  t_had_joiner = false;
   SetPhase(Phase::Hosting, "waiting for a player on UDP port " + std::to_string(port));
+}
+
+// Starts one connection attempt to the last Join target. `again`: a try after a dropped link
+// (the wording only). False with `why` if it could not even start.
+bool StartConnect(bool again, std::string& why) {
+  CloseHost();
+  const std::string& host = t_join_host;
+  char n[24] = "";
+  if (again) std::snprintf(n, sizeof(n), " (try %d)", t_retry);
+  // A host name (e.g. Tailscale MagicDNS) can take seconds to resolve and blocks this thread:
+  // show it, so the overlay disables Host/Join meanwhile instead of looking stuck.
+  SetPhase(Phase::Connecting, (again ? "link lost: looking up " : "looking up ") + host + "..." + n);
+  ENetAddress addr{};
+  if (enet_address_set_host(&addr, host.c_str()) != 0) {
+    why = "bad address: " + host;
+    return false;
+  }
+  addr.port = t_join_port;
+  t_host = enet_host_create(nullptr, 1, proto::kChannels, 0, 0);
+  if (t_host) t_host->mtu = kMtu;
+  if (!t_host) {
+    why = "cannot create a UDP socket";
+    return false;
+  }
+  t_peer = enet_host_connect(t_host, &addr, proto::kChannels, 0);
+  if (!t_peer) {
+    why = "connect failed";
+    CloseHost();
+    return false;
+  }
+  // ENet only checks timeouts when a resend is due (0.5, 1.5, 3.5, 7.5, 15.5 s), so a 5 s
+  // maximum gives up at ~7.5 s. OnConnect() relaxes it to 8 s for the live session.
+  enet_peer_timeout(t_peer, 32, 3000, 5000);
+  SetPhase(Phase::Connecting, (again ? "link lost: connecting again to " : "connecting to ") + AddrString(addr) + n);
+  return true;
 }
 
 void DoJoin(const std::string& host, uint16_t port) {
@@ -151,31 +248,45 @@ void DoJoin(const std::string& host, uint16_t port) {
   CloseHost();
   t_rejected = false;
   t_reject_reason.clear();
-  // A host name (e.g. Tailscale MagicDNS) can take seconds to resolve and blocks this thread:
-  // show it, so the overlay disables Host/Join meanwhile instead of looking stuck.
-  SetPhase(Phase::Connecting, "looking up " + host + "...");
-  ENetAddress addr{};
-  if (enet_address_set_host(&addr, host.c_str()) != 0) {
-    SetPhase(Phase::Error, "bad address: " + host);
+  // The same host as before: a dropped session there can still be picked up (the link id we
+  // remember decides, see proto::Link). Another host: nothing to pick up.
+  if (host != t_join_host || port != t_join_port) ForgetLink();
+  t_join_host = host;
+  t_join_port = port;
+  t_retry = 0;
+  t_next_retry = 0;
+  {
+    std::lock_guard lock(g_mutex);
+    g_status.hosting = false;
+    g_status.last_host = host;
+    g_status.last_port = port;
+  }
+  std::string why;
+  if (!StartConnect(false, why)) SetPhase(Phase::Error, why);
+}
+
+// Joiner: the link is down and the same host is expected back. Plan the next try, or stop
+// trying by itself once the AutoReconnect time is used up (Rejoin still works after that).
+void PlanRetry(const std::string& what) {
+  const ULONGLONG now = GetTickCount64();
+  const uint32_t window = g_auto_ms.load();
+  if (window && now - t_down_since < window) {
+    t_next_retry = now + kRetryGapMs;
+    SetPhase(Phase::Connecting, what + ": trying again in a moment");
     return;
   }
-  addr.port = port;
-  t_host = enet_host_create(nullptr, 1, proto::kChannels, 0, 0);
-  if (t_host) t_host->mtu = kMtu;
-  if (!t_host) {
-    SetPhase(Phase::Error, "cannot create a UDP socket");
-    return;
-  }
-  t_peer = enet_host_connect(t_host, &addr, proto::kChannels, 0);
-  if (!t_peer) {
-    SetPhase(Phase::Error, "connect failed");
-    CloseHost();
-    return;
-  }
-  // ENet only checks timeouts when a resend is due (0.5, 1.5, 3.5, 7.5, 15.5 s), so a 5 s
-  // maximum gives up at ~7.5 s. OnConnect() relaxes it to 8 s for the live session.
-  enet_peer_timeout(t_peer, 32, 3000, 5000);
-  SetPhase(Phase::Connecting, "connecting to " + AddrString(addr));
+  t_next_retry = 0;
+  SetPhase(Phase::Error, window ? what + ": the host did not answer for " + std::to_string(window / 1000) +
+                                      " s. Press Rejoin to try again"
+                                : what + ". Press Rejoin to connect again");
+}
+
+void DoRetry() {
+  core::crash::last = "net.DoRetry";
+  t_next_retry = 0;
+  ++t_retry;
+  std::string why;
+  if (!StartConnect(true, why)) PlanRetry("link lost (" + why + ")");
 }
 
 void Reject(const std::string& reason) {
@@ -187,23 +298,27 @@ void Reject(const std::string& reason) {
   SetPhase(Phase::Error, "rejected peer: " + reason);
 }
 
-void OnConnect(ENetPeer* peer) {
-  core::crash::last = "net.OnConnect";
-  if (t_hosting && t_peer && t_peer != peer) {
-    Log(1, "Extra connection from %s refused (session full)", AddrString(peer->address).c_str());
-    SendTo(peer, proto::Encode(proto::Reject{"session full: the host already has a player"}),
-           proto::kChanReliable, true);
-    enet_peer_disconnect_later(peer, 0);
-    return;
-  }
+void RefuseFull(ENetPeer* peer) {
+  Log(1, "Extra connection from %s refused (session full)", AddrString(peer->address).c_str());
+  SendTo(peer, proto::Encode(proto::Reject{"session full: the host already has a player"}),
+         proto::kChanReliable, true);
+  enet_peer_disconnect_later(peer, 0);
+}
+
+// `peer` is our one player from now on: say who we are (Link first, then Hello).
+void Adopt(ENetPeer* peer) {
   t_peer = peer;
   t_peer_ok = false;
+  t_live = false;
+  t_peer_link = 0;
   enet_peer_timeout(peer, 32, 3000, 8000);  // drop a silent peer after ~8 s
   {
     std::lock_guard lock(g_mutex);
     g_status.peer = AddrString(peer->address);
     g_status.sent = g_status.received = 0;
   }
+  // Link goes first on the same ordered channel: it is known when Hello makes the session.
+  Send(proto::Encode(proto::Link{t_hosting ? t_link_id : t_link_seen}), proto::kChanReliable, true);
   proto::Hello h;
   h.mod_version = g_cfg.mod_version;
   h.exe_hash = g_cfg.exe_hash;
@@ -211,11 +326,74 @@ void OnConnect(ENetPeer* peer) {
   SetPhase(Phase::Handshake, "checking versions with " + AddrString(peer->address));
 }
 
+void OnConnect(ENetPeer* peer) {
+  core::crash::last = "net.OnConnect";
+  if (t_hosting && t_peer && t_peer != peer) {
+    if (t_challenger) return RefuseFull(peer);
+    // Maybe our own player, back on a new connection: its Link decides (OnReceive).
+    t_challenger = peer;
+    t_challenger_since = GetTickCount64();
+    enet_peer_timeout(peer, 32, 3000, 8000);
+    Log(0, "A second connection from %s while a player is connected: waiting for it to say who it is",
+        AddrString(peer->address).c_str());
+    return;
+  }
+  Adopt(peer);
+}
+
+// What both ways of losing our player share (a disconnect event, or its own new connection
+// replacing a dead one).
+void PeerGone() {
+  t_peer = nullptr;
+  t_peer_ok = false;
+  t_peer_link = 0;
+  std::lock_guard lock(g_mutex);
+  g_status.has_remote = false;
+  g_status.peer.clear();
+  g_status.ping_ms = 0;
+  g_out.clear();
+  g_in.clear();
+  g_side.clear();
+  g_companion.clear();
+}
+
+// Host: the second connection has shown the id of this hosting run, so it is the player we
+// have, on a new connection. The old one (dead on its side already) is dropped without waiting
+// for its timeout.
+void ReplacePeer() {
+  ENetPeer* fresh = t_challenger;
+  t_challenger = nullptr;
+  Log(0, "Our player is back on a new connection (%s): the old one is dropped", AddrString(fresh->address).c_str());
+  if (t_peer) enet_peer_reset(t_peer);  // no event follows a reset
+  if (t_live && !t_down_since) t_down_since = GetTickCount64();
+  PeerGone();
+  Adopt(fresh);
+}
+
 void OnReceive(ENetPeer* peer, const uint8_t* data, size_t size) {
+  if (peer == t_challenger && t_challenger) {
+    // The first thing a second connection sends decides: the id of this hosting run (our
+    // player on a new connection) or anything else (somebody else: the session is full).
+    proto::Link l;
+    if (proto::PeekType(data, size) == proto::Type::Link && proto::Decode(data, size, l) && l.link != 0 &&
+        l.link == t_link_id && t_had_joiner) {
+      ReplacePeer();
+      t_peer_link = l.link;
+    } else {
+      t_challenger = nullptr;
+      RefuseFull(peer);
+    }
+    return;
+  }
   if (peer != t_peer) return;
   const auto type = proto::PeekType(data, size);
   if (!type) return;  // not ours: ignore silently
   switch (*type) {
+    case proto::Type::Link: {
+      proto::Link l;
+      if (proto::Decode(data, size, l) && !t_peer_ok) t_peer_link = l.link;  // only before Hello
+      return;
+    }
     case proto::Type::Hello: {
       proto::Hello h;
       if (!proto::Decode(data, size, h)) return Reject("malformed hello");
@@ -228,14 +406,27 @@ void OnReceive(ENetPeer* peer, const uint8_t* data, size_t size) {
       if (h.mod_version != g_cfg.mod_version)
         Log(1, "Peer runs mod %s, we run %s (protocol matches, continuing)",
             h.mod_version.c_str(), g_cfg.mod_version.c_str());
+      if (t_peer_ok) return;  // a second Hello on a live session changes nothing
       t_peer_ok = true;
+      // The session continues the one before it when the two Links name the same host run:
+      // the host has had a player in this run and that player shows the run's id.
+      const bool resumed = t_peer_link != 0 &&
+                           (t_hosting ? (t_had_joiner && t_peer_link == t_link_id) : t_peer_link == t_link_seen);
+      if (t_hosting) t_had_joiner = true;
+      else t_link_seen = t_peer_link;
+      t_live = true;
+      t_down_since = 0;
+      t_retry = 0;
+      t_next_retry = 0;
       {
         std::lock_guard lock(g_mutex);
         g_status.peer_mod_version = h.mod_version;
         g_status.hosting = t_hosting;
+        g_status.resumed = resumed;
         ++g_status.session;
       }
-      SetPhase(Phase::Connected, "connected to " + AddrString(peer->address));
+      SetPhase(Phase::Connected, std::string(resumed ? "connected again to " : "connected to ") +
+                                     AddrString(peer->address) + (resumed ? " (the session continues)" : ""));
       return;
     }
     case proto::Type::Reject: {
@@ -259,10 +450,11 @@ void OnReceive(ENetPeer* peer, const uint8_t* data, size_t size) {
       ++g_status.received;
       return;
     }
-    default: {  // every combat type (EnemySpawn and later): queued for the game side
-      if (*type < proto::Type::EnemySpawn || !t_peer_ok) return;
+    default: {  // everything else: queued for its reader on the game side
+      const proto::Queue which = proto::QueueOf(*type);
+      if (which == proto::Queue::None || !t_peer_ok) return;
       std::lock_guard lock(g_mutex);
-      auto& q = *type >= proto::kFirstSideType ? g_side : g_in;
+      auto& q = which == proto::Queue::Side ? g_side : which == proto::Queue::Companion ? g_companion : g_in;
       if (q.size() >= kMaxQueued) {
         q.pop_front();
         ++g_status.game_dropped;
@@ -276,32 +468,43 @@ void OnReceive(ENetPeer* peer, const uint8_t* data, size_t size) {
 
 void OnDisconnect(ENetPeer* peer) {
   core::crash::last = "net.OnDisconnect";
-  if (peer != t_peer) return;  // an extra connection we refused
-  t_peer = nullptr;
-  t_peer_ok = false;
-  {
-    std::lock_guard lock(g_mutex);
-    g_status.has_remote = false;
-    g_status.peer.clear();
-    g_status.ping_ms = 0;
-    g_out.clear();
-    g_in.clear();
-    g_side.clear();
+  if (peer == t_challenger) {
+    t_challenger = nullptr;
+    return;
   }
+  if (peer != t_peer) return;  // an extra connection we refused
+  const bool was_live = t_live;
+  t_live = false;
+  PeerGone();
   if (t_hosting) {
     // Keep listening: the other player may reconnect (an open socket is never "Error").
-    // A rejection stays visible in the detail text.
+    // A rejection stays visible in the detail text. A player that was in a live session is
+    // expected back: what the game side knows about the fight is kept for it (game/resume.h).
     const std::string port = std::to_string(t_port);
     if (t_rejected)
       SetPhase(Phase::Hosting, "waiting on UDP port " + port +
                                    " (last player rejected: " + t_reject_reason + ")");
-    else
+    else if (was_live) {
+      if (!t_down_since) t_down_since = GetTickCount64();
+      SetPhase(Phase::Hosting, "the other player's link dropped; waiting for them on UDP port " + port);
+    } else
       SetPhase(Phase::Hosting, "player left; waiting on UDP port " + port);
     t_rejected = false;
-  } else {
-    if (!t_rejected) SetPhase(Phase::Error, "disconnected (host unreachable, closed or timed out)");
-    CloseHost();
+    return;
   }
+  CloseHost();
+  if (t_rejected) {  // the Error phase and its reason are already set
+    ForgetLink();
+    return;
+  }
+  // A session that was live is tried again by itself (and every try that fails plans the next
+  // one); a first connection that never came up is an error as before.
+  if (was_live && !t_down_since) {
+    t_down_since = GetTickCount64();
+    t_retry = 0;
+  }
+  if (!t_down_since) return SetPhase(Phase::Error, "disconnected (host unreachable, closed or timed out)");
+  PlanRetry("link lost");
 }
 
 void ProcessCommands() {
@@ -319,11 +522,21 @@ void ProcessCommands() {
     switch (c.kind) {
       case Command::kHost: DoHost(c.port, c.host); break;
       case Command::kJoin: DoJoin(c.host, c.port); break;
+      case Command::kRejoin:
+        if (t_hosting || t_join_host.empty()) break;  // only a joiner has somewhere to go back to
+        DoJoin(t_join_host, t_join_port);
+        break;
       case Command::kDisconnect:
         core::crash::last = "net.disconnect";
         CloseHost();
+        ForgetLink();
         t_rejected = false;
         t_reject_reason.clear();
+        {
+          std::lock_guard lock(g_mutex);
+          g_status.hosting = false;
+          g_status.resumed = false;
+        }
         SetPhase(Phase::Idle, "not connected");
         break;
     }
@@ -369,8 +582,22 @@ DWORD WINAPI NetThread(LPVOID) {
       ENET_VERSION_MINOR, ENET_VERSION_PATCH, proto::kVersion);
   while (!g_stop.load()) {
     ProcessCommands();
+    PublishLink();
     if (!t_host) {
-      Sleep(20);
+      if (t_next_retry && GetTickCount64() >= t_next_retry) DoRetry();
+      else Sleep(20);
+      continue;
+    }
+    if (t_challenger && GetTickCount64() - t_challenger_since > kChallengerMs) {
+      ENetPeer* late = t_challenger;  // it never said who it is
+      t_challenger = nullptr;
+      RefuseFull(late);
+    }
+    if (g_test_drop.exchange(false) && t_peer && t_peer_ok) {
+      Log(1, "TEST: dropping the link without telling the other side");
+      ENetPeer* gone = t_peer;
+      enet_peer_reset(gone);
+      OnDisconnect(gone);
       continue;
     }
     ENetEvent ev;
@@ -438,6 +665,10 @@ bool Start(const Config& cfg) {
 void Host(uint16_t port, const std::string& bind_ip) { Push({Command::kHost, bind_ip, port}); }
 void Join(const std::string& host, uint16_t port) { Push({Command::kJoin, host, port}); }
 void Disconnect() { Push({Command::kDisconnect, {}, 0}); }
+void Rejoin() { Push({Command::kRejoin, {}, 0}); }
+void SetAutoReconnect(uint32_t seconds) { g_auto_ms = std::min<uint32_t>(seconds, 3600) * 1000; }
+uint32_t AutoReconnect() { return g_auto_ms.load() / 1000; }
+void TestDropLink() { g_test_drop = true; }
 
 void Shutdown() {
   HANDLE t;
@@ -489,6 +720,13 @@ std::vector<GameMsg> TakeSide() {
   std::lock_guard lock(g_mutex);
   std::vector<GameMsg> out(std::make_move_iterator(g_side.begin()), std::make_move_iterator(g_side.end()));
   g_side.clear();
+  return out;
+}
+
+std::vector<GameMsg> TakeCompanion() {
+  std::lock_guard lock(g_mutex);
+  std::vector<GameMsg> out(std::make_move_iterator(g_companion.begin()), std::make_move_iterator(g_companion.end()));
+  g_companion.clear();
   return out;
 }
 

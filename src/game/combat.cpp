@@ -28,6 +28,7 @@
 #include "game/interp.h"
 #include "game/killers.h"
 #include "game/kismet.h"
+#include "game/resume.h"
 #include "game/sections.h"
 #include "game/steer.h"
 #include "net/net.h"
@@ -272,6 +273,21 @@ bool g_other_running = true;  // host: the client's wave ran at the last look (s
 // sampler (Pair): until the host has answered that hit, the enemy gets no other pawn of ours.
 // Guarded by g_mu.
 std::unordered_map<uint16_t, uint32_t> g_kill_sent;
+// 0.11.0, a link that can be picked up again (game/resume.h).
+// Host, sampler thread: every hit of the client is taken once, also when it is sent again after
+// a rejoin; and how often the enemy list was dropped instead of dying (proto::Roster::epoch).
+resume::SeqFilter g_seq;
+uint16_t g_epoch = 0;
+// Client: every hit of ours the host has not answered yet (guarded by g_mu: the game thread
+// adds, the sampler removes and sends again). While g_hits_hold is set (the link is down, or it
+// is back and the old hits have not gone out again yet) a new hit is only written down, so the
+// host gets them all in the order they were made.
+resume::HitLog g_hit_log;
+bool g_hits_hold = false;  // guarded by g_mu
+resume::RosterIn g_roster_in;   // client, sampler thread
+int g_roster_epoch = -1;        // client: the epoch of the host's last roster (-1 = none yet)
+uint32_t g_client_session = 0;  // client: the session our copies belong to
+bool g_link_waiting = false;    // both roles, sampler thread: the link is down, we keep what we know
 // Both roles: our own player's life, for PlayerEvent Died/Respawned.
 int g_life = -1;  // -1 unknown, 0 dead, 1 alive
 ULONGLONG g_dead_since = 0;
@@ -484,19 +500,34 @@ void SendEvent(proto::PlayerEventKind kind, const std::string& map, int32_t wave
 
 // Host: forget every tracked enemy. `tell`: the client drops its copies too (EnemiesReset);
 // the enemies still alive here are found and announced again by the next scans.
+void SendRoster();  // below
 void Reset(const char* why, bool tell = false) {
   if (!g_enemies.empty()) SetLast("forgetting %zu enemies (%s)", g_enemies.size(), why);
-  if (tell && !g_enemies.empty()) SendEvent(proto::PlayerEventKind::EnemiesReset, g_map, g_wave);
+  const bool had = !g_enemies.empty();
+  if (had) ++g_epoch;  // the list is dropped, nothing in it died (proto::Roster)
+  if (tell && had) SendEvent(proto::PlayerEventKind::EnemiesReset, g_map, g_wave);
   g_enemies.clear();
+  if (tell && had) SendRoster();  // the client learns the new epoch
   g_order.clear();
   g_next_scan = 0;  // look for enemies again at once
   SetHostBlock({});
   if (!g_deferred.empty()) LOG_INFO("[combat] %zu waiting client hits dropped (%s)", g_deferred.size(), why);
   g_deferred.clear();
+  g_seq.Clear();
   std::lock_guard lock(g_mu);
   g_killers.Clear();
   g_hits.clear();
   g_status.waiting = 0;
+}
+
+// Host, sampler thread: every enemy alive here (proto::Roster), sent when a session starts or
+// is picked up again and whenever the list was replaced. A client that still holds copies
+// learns from it which of them died while it could not hear us (game/resume.h).
+void SendRoster() {
+  std::vector<uint16_t> live;
+  for (const Enemy& e : g_enemies)
+    if (e.alive && !e.vanished_at) live.push_back(e.id);
+  for (const proto::Roster& part : resume::MakeRoster(live, g_epoch)) net::SendGame(proto::Encode(part), true);
 }
 
 // Game thread, inside ProcessEvent, before XGameInfo.Killed runs: remember who killed whom.
@@ -604,6 +635,8 @@ void HostRestartDetected(const PlayerSnapshot& s, int vanished) {
   std::erase_if(g_deferred, [](const Deferred& d) {
     return std::none_of(g_enemies.begin(), g_enemies.end(), [&](const Enemy& e) { return e.id == d.id; });
   });
+  ++g_epoch;     // the old wave's list was replaced, not killed
+  SendRoster();  // (the new wave's enemies, if a scan has found them already)
   // Enemies of the restarted wave that a scan already announced (before the message above, which
   // makes the client drop every copy): number them again from 0, like the client's game does for
   // its own new wave, and announce them again after the message.
@@ -911,6 +944,9 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
       return std::none_of(g_enemies.begin(), g_enemies.end(), [&](const Enemy& e) { return e.id == kv.first; });
     });
   }
+  g_seq.KeepIf([](uint16_t id) {
+    return std::any_of(g_enemies.begin(), g_enemies.end(), [&](const Enemy& e) { return e.id == id; });
+  });
   SetHostBlock(std::move(block));
   std::lock_guard lock(g_mu);
   g_status.tracked = static_cast<int>(g_enemies.size());
@@ -1125,6 +1161,16 @@ void HandleClientMessages(uintptr_t pc, const std::string& map) {
     if (type != proto::Type::Hit) continue;  // Fire: cosmetic, later
     proto::Hit h;
     if (!proto::Decode(m.data(), m.size(), h)) continue;
+    // 0.11.0: a hit the client sends again after a rejoin (it had no answer when the link
+    // dropped) may have arrived the first time. Each one is taken once; the first copy has been
+    // answered, or will be when it is applied.
+    if (!g_seq.Fresh(h.id, h.seq)) {
+      LOG_INFO("[combat] hit #%u on enemy #%u came again (sent again after the link was back): taken once", h.seq,
+               h.id);
+      std::lock_guard lock(g_mu);
+      ++g_status.hits_repeated;
+      continue;
+    }
     auto e = std::find_if(g_enemies.begin(), g_enemies.end(),
                           [&](const Enemy& x) { return x.id == h.id && x.alive; });
     if (e == g_enemies.end() || tokens < 1 || !pc) {
@@ -1196,6 +1242,8 @@ struct Copy {  // sampler thread
   Interp track;       // host positions on the host's clock (EnemyStates.time_ms)
   std::string archetype;
   uint16_t order = 0;
+  std::string spawner, level;  // protocol 9: what spawned it on the host ("" = not sent)
+  uint16_t rank = 0;
   float health_max = 0, health = 0, shield = 0;
   uint32_t acked = 0;
   Sample a, b;  // the two newest states (b newest)
@@ -1283,6 +1331,15 @@ struct FirstSeen {
 std::unordered_map<uintptr_t, FirstSeen> g_first_seen;  // game thread: local enemy -> first frame seen
 std::atomic<uint32_t> g_hit_seq{0};  // game thread (our hits) and sampler thread (pre-kills)
 ULONGLONG g_next_freeze = 0;
+
+// Client, game thread or sampler thread: one hit of ours goes to the host, and is remembered
+// until the host has answered it (g_hit_log): if the link drops first, it goes again when the
+// link is back (0.11.0; before, a kill made in the last seconds of a dying link was lost).
+void SendHit(const proto::Hit& hit) {
+  std::lock_guard lock(g_mu);
+  g_hit_log.Sent({hit.seq, hit.id, hit.health_damage, hit.shield_damage, hit.flags});
+  if (!g_hits_hold) net::SendGame(proto::Encode(hit), true);
+}
 
 void Freeze(uintptr_t pawn, bool on) {
   if (!r.freeze) return;
@@ -1653,7 +1710,7 @@ void ClientFrame() {
         hit.health_damage = g.expect_h;
         hit.shield_damage = std::max(g.expect_s - sh, 0.f);
         hit.flags = 1;  // it died here: the host may trust the kill (see ApplyHit)
-        net::SendGame(proto::Encode(hit), true);
+        SendHit(hit);
         g.last_sent = hit.seq;
         LOG_INFO("[combat] client: our hit #%u killed enemy #%u here (%.0f damage sent)", hit.seq, d.id,
                  hit.health_damage);
@@ -1673,7 +1730,7 @@ void ClientFrame() {
         hit.health_damage = std::max(dh, 0.f);
         hit.shield_damage = std::max(ds, 0.f);
         hit.flags = 0;
-        net::SendGame(proto::Encode(hit), true);
+        SendHit(hit);
         g.last_sent = hit.seq;
         if (!d.targets_client && g_held.count(p)) Hold(p, true);  // the hit reaction just unfroze it
         {
@@ -1755,6 +1812,7 @@ void ClientReset(const char* why) {
   {
     std::lock_guard lock(g_mu);
     g_kill_sent.clear();
+    g_hit_log.Clear();  // hits on copies that are gone
     g_status.waiting = 0;
   }
   std::lock_guard lock(g_drive_mu);
@@ -1903,6 +1961,9 @@ void HandleHostMessages(const std::string& map) {
         c.id = e.id;
         c.archetype = e.archetype;
         c.order = e.order;
+        c.spawner = e.spawner;
+        c.level = e.level;
+        c.rank = e.rank;
         c.health_max = e.health_max;
         c.dead = false;
         if (c.samples == 0) c.section = e.section;
@@ -1920,6 +1981,11 @@ void HandleHostMessages(const std::string& map) {
         proto::EnemyStates b;
         if (!proto::Decode(m.data(), m.size(), b)) break;
         const uint32_t recv_ms = m.recv_ms;  // arrival, not this tick (interpolation)
+        {
+          // The host has taken our hits up to these: they need not be sent again after a rejoin.
+          std::lock_guard lock(g_mu);
+          for (const auto& e : b.enemies) g_hit_log.Acked(e.id, e.last_hit_seq);
+        }
         for (const auto& e : b.enemies) {
           auto it = g_copies.find(e.id);
           if (it == g_copies.end() || it->second.dead) continue;
@@ -1961,6 +2027,7 @@ void HandleHostMessages(const std::string& map) {
           std::lock_guard lock(g_mu);
           ++g_status.deaths_sent;  // client: deaths received
           if (d.killer == 1) ++g_status.kills_by_client;
+          g_hit_log.Forget(d.id);
         }
         SetLast("client: host enemy #%u died (killer %s)", d.id,
                 d.killer == 1 ? "us" : d.killer == 0 ? "host" : "other");
@@ -1981,6 +2048,39 @@ void HandleHostMessages(const std::string& map) {
       case proto::Type::PlayerEvent: {
         proto::PlayerEvent ev;
         if (proto::Decode(m.data(), m.size(), ev)) HandlePlayerEvent(ev, false, map);
+        break;
+      }
+      case proto::Type::Roster: {
+        // 0.11.0: every enemy alive on the host (a session started or was picked up again, or
+        // the host replaced its list). A copy of ours that is not on it died while we could
+        // not hear the host: it dies here the usual way (ClientFrame, once our wave runs).
+        proto::Roster part;
+        if (!proto::Decode(m.data(), m.size(), part) || !g_roster_in.Add(part)) break;
+        std::vector<uint16_t> held;
+        for (const auto& [id, c] : g_copies)
+          if (!c.dead) held.push_back(id);
+        const resume::RosterDiff diff =
+            resume::ReadRoster(held, g_roster_in.Ids(), g_roster_in.Epoch(), g_roster_epoch);
+        g_roster_epoch = g_roster_in.Epoch();
+        if (diff.replaced) {
+          ClientReset("the host's enemy list was replaced");
+          break;
+        }
+        for (const uint16_t id : diff.died) {
+          Copy& c = g_copies[id];
+          c.dead = true;
+          c.dead_at = now;
+          std::lock_guard lock(g_mu);
+          ++g_status.deaths_sent;
+          ++g_status.roster_died;
+          g_hit_log.Forget(id);
+        }
+        if (!diff.died.empty())
+          SetLast("client: %zu of our copies are of enemies that died on the host while the link was down "
+                  "(%zu alive there)", diff.died.size(), g_roster_in.Ids().size());
+        else if (!held.empty())
+          SetLast("client: the host's list of %zu enemies matches the %zu copies kept here", g_roster_in.Ids().size(),
+                  held.size());
         break;
       }
       default:
@@ -2024,10 +2124,53 @@ void SendOwned() {
 // `has_pawn` false: a short gap (death screen, loading) keeps everything; host messages are
 // still handled (a reliable message taken late is better than one dropped) and the game thread
 // keeps applying host deaths, but nothing local is scanned, paired or reported.
-void ClientTick(const PlayerSnapshot& s, bool has_pawn, uint32_t session) {
+// `connected` false: the link is down and the host is expected back (game/resume.h): the copies
+// stay as they are, held, and our hits are written down for later.
+void ClientTick(const PlayerSnapshot& s, bool has_pawn, uint32_t session, bool connected, bool resumed) {
   if (!s.map.empty() && s.map != g_map) {
     ClientReset("map change");
     g_map = s.map;
+  }
+  // 0.11.0: a new session, before any of its messages is read. One that continues the last
+  // (the same host run, net::Status::resumed) keeps the copies, and every hit the host has not
+  // answered goes again in the order it was made; any other session starts from nothing.
+  if (connected && session != g_client_session) {
+    const bool first = g_client_session == 0;
+    g_client_session = session;
+    if (!resumed) {
+      if (!first) ClientReset("a new session");
+      g_roster_epoch = -1;
+      g_roster_in = {};
+      std::lock_guard lock(g_mu);
+      g_hit_log.Clear();
+      g_hits_hold = false;
+    } else {
+      size_t again = 0, copies = 0;
+      for (const auto& [id, c] : g_copies)
+        if (!c.dead) ++copies;
+      {
+        std::lock_guard lock(g_mu);  // SendHit waits here: no new hit overtakes the old ones
+        for (const resume::SentHit& h : g_hit_log.Unanswered()) {
+          proto::Hit hit;
+          hit.seq = h.seq;
+          hit.id = h.id;
+          hit.health_damage = h.health_damage;
+          hit.shield_damage = h.shield_damage;
+          hit.flags = h.flags;
+          net::SendGame(proto::Encode(hit), true);
+          ++again;
+        }
+        g_hits_hold = false;
+        ++g_status.resumes;
+        g_status.hits_resent += static_cast<uint32_t>(again);
+      }
+      SetNotice("the link to the host is back: the fight goes on (%zu copies kept, %zu of our hits sent again)", copies,
+                again);
+    }
+  }
+  if (!connected) {
+    std::lock_guard lock(g_mu);
+    g_hits_hold = true;
   }
   HandleHostMessages(s.map);
   const ULONGLONG now = GetTickCount64();
@@ -2099,7 +2242,7 @@ void ClientTick(const PlayerSnapshot& s, bool has_pawn, uint32_t session) {
     hit.id = hit_it->first;
     hit.health_damage = std::max(hit_it->second.health_max, 1.f);
     hit.flags = 1;
-    net::SendGame(proto::Encode(hit), true);
+    SendHit(hit);
     hit_it->second.kill_seq = hit.seq;
     {
       std::lock_guard lock(g_mu);
@@ -2508,32 +2651,54 @@ void RunRestarts(const PlayerSnapshot& s, bool connected) {
 void Tick(const PlayerSnapshot& s) {
   const net::Status ns = net::GetStatus();
   const bool connected = ns.phase == net::Phase::Connected;
-  const char* role = !connected ? "off" : ns.hosting ? "host" : "client";
+  // 0.11.0 (game/resume.h): the link is down and the same player is expected back. This side
+  // keeps what it knows (the host its enemies and their ids, the client its copies and its
+  // unanswered hits) and goes on in its role without sending anything.
+  const uint64_t keep_ms = ns.hosting ? resume::kHostKeepMs : resume::kClientKeepMs;
+  const bool waiting = resume::Judge(connected, ns.down_ms, keep_ms) == resume::Link::Waiting;
+  const bool active = connected || waiting;
+  const char* role = !active ? "off" : ns.hosting ? "host" : "client";
   const ULONGLONG now = GetTickCount64();
   {
     std::lock_guard lock(g_mu);
     if (g_status.role != role) g_status.role = role;
-    if (!connected) {
-      g_status.other_game = {};
+    if (!connected) g_status.other_game = {};
+    if (!active) {
       g_status.gate_open = true;
       g_status.gate_valve = false;
       g_status.handover_wait = 0;
       g_status.waiting = 0;
     }
+    g_status.link_waiting = waiting;
+    g_status.keep_left_ms = waiting ? static_cast<uint32_t>(keep_ms - ns.down_ms) : 0;
+    g_status.hits_owed = static_cast<uint32_t>(g_hit_log.Size());
   }
-  if (!connected) {
+  if (waiting != g_link_waiting) {
+    g_link_waiting = waiting;
+    const unsigned secs = static_cast<unsigned>(keep_ms / 1000);
+    if (waiting && ns.hosting)
+      SetNotice("the link to the other player dropped: their place in the fight is kept for %u s", secs);
+    else if (waiting)
+      SetNotice("the link to the host dropped: its enemies wait here while the mod tries to get it back (up to "
+                "%u s)", secs);
+    else if (!connected && ns.hosting)
+      SetNotice("the other player did not come back in %u s: the fight here goes on without them", secs);
+    else if (!connected)
+      SetNotice("the host did not come back in %u s: the enemies here are your own game's again", secs);
+  }
+  if (!active) {
     g_gate = {};
     g_other_running = true;
   }
   // The copy-steering fields (and, while copies walk, the turn actions) are found on this thread.
-  if (connected) steer::Tick();
+  if (active) steer::Tick();
   // A restart window stays open while we have no pawn (the restart's load) and 10 s after:
   // the reset is only seen once we are back.
   if (!s.has_pawn && now < g_restart_quiet_until)
     g_restart_quiet_until = std::max(g_restart_quiet_until, now + 10000);
   // Client. Resolve() gives up after 20 tries, so it is first tried once the game is up (a
   // pawn); after that a gap without a pawn (death screen, loading) stays in the client role.
-  if (connected && !ns.hosting && (s.has_pawn || r.ok) && Resolve()) {
+  if (active && !ns.hosting && (s.has_pawn || r.ok) && Resolve()) {
     if (!g_enemies.empty()) Reset("now a client");
     EnsureFireHook();
     static bool hooked = false;
@@ -2566,18 +2731,24 @@ void Tick(const PlayerSnapshot& s) {
     TrackLife(s);
     TrackDamage(s, false);
     CheckWaves(now);
-    RunRestarts(s, true);
-    ClientTick(s, s.has_pawn, ns.session);
+    RunRestarts(s, connected);
+    ClientTick(s, s.has_pawn, ns.session, connected, ns.resumed);
     return;
   }
   ClientOff();
   g_client_no_pawn_since = 0;
   g_client_gap_reset = false;
   if (!g_copies.empty() || !g_locals.empty()) ClientReset(connected ? "not a client" : "not connected");
+  if (g_client_session) {  // the client role is over: nothing of it is owed to anybody
+    g_client_session = 0;
+    std::lock_guard lock(g_mu);
+    g_hit_log.Clear();
+    g_hits_hold = false;
+  }
   if (!connected) g_life = -1;
   else TrackLife(s);
   RunRestarts(s, connected);
-  if (!connected || !ns.hosting) {
+  if (!active || !ns.hosting) {
     if (!g_enemies.empty()) Reset(connected ? "not the host" : "not connected");
     HostOff();
     SetHostBlock({});
@@ -2617,15 +2788,30 @@ void Tick(const PlayerSnapshot& s) {
     g_wave_left = -1;
     g_game_sent = {};
   }
-  if (ns.session != g_session) {  // a (re)joined client: tell it every enemy again
+  if (connected && ns.session != g_session) {  // a (re)joined client: tell it every enemy again
     g_session = ns.session;
     g_game_sent = {};  // shared with the client role: log and send the game's wave counter afresh
-    {
+    if (!ns.resumed) {
+      {
+        std::lock_guard lock(g_mu);
+        g_hits.clear();  // a new client numbers its hits from 1 again
+      }
+      g_deferred.clear();  // the old client's waiting hits
+      g_seq.Clear();
+    } else {
+      // 0.11.0: the same client on a new connection. Its hits keep their numbers (what it sends
+      // again is taken once, g_seq), its waiting hits stay, and every enemy keeps its id.
       std::lock_guard lock(g_mu);
-      g_hits.clear();  // a new client numbers its hits from 1 again
+      ++g_status.resumes;
     }
-    g_deferred.clear();  // the old client's waiting hits
-    Announce("a new client");
+    // First the list of who is alive (a client that kept its copies learns which died
+    // meanwhile), then each of them again.
+    SendRoster();
+    Announce(ns.resumed ? "the client is back" : "a new client");
+    if (ns.resumed) {
+      const int n = static_cast<int>(std::count_if(g_enemies.begin(), g_enemies.end(), [](const Enemy& e) { return e.alive; }));
+      SetNotice("the link to the other player is back: the fight goes on (%d enemies, the same numbers as before)", n);
+    }
   }
   if (now >= g_next_scan) {
     g_next_scan = now + 1000;

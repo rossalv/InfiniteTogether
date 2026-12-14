@@ -130,6 +130,8 @@ std::vector<uint8_t> Encode(const State& m) {
   for (int32_t r : m.rot) w.I32(r);
   w.F32(m.health);
   w.F32(m.health_max);
+  w.U8(m.physics);
+  w.U8(m.move);
   return w.Take();
 }
 
@@ -164,7 +166,88 @@ bool Decode(const uint8_t* data, size_t size, State& out) {
     if (!r.F32(f)) return false;
   for (int32_t& v : out.rot)
     if (!r.I32(v)) return false;
-  return r.F32(out.health) && r.F32(out.health_max) && r.Done();
+  return r.F32(out.health) && r.F32(out.health_max) && r.U8(out.physics) && r.U8(out.move) &&
+         (out.move & ~kMoveKnownFlags) == 0 && r.Done();
+}
+
+// ---- Protocol 9: the link, the roster, Elizabeth ---------------------------------------------
+
+std::vector<uint8_t> Encode(const Link& m) {
+  Writer w(Type::Link);
+  w.U32(m.link);
+  return w.Take();
+}
+
+bool Decode(const uint8_t* data, size_t size, Link& out) {
+  Reader r(data, size);
+  return r.Header(Type::Link) && r.U32(out.link) && r.Done();
+}
+
+std::vector<uint8_t> Encode(const Roster& m) {
+  Writer w(Type::Roster);
+  w.U8(m.flags);
+  w.U16(m.epoch);
+  const size_t n = m.ids.size() < kMaxRosterIds ? m.ids.size() : kMaxRosterIds;
+  w.U8(static_cast<uint8_t>(n));
+  for (size_t i = 0; i < n; ++i) w.U16(m.ids[i]);
+  return w.Take();
+}
+
+bool Decode(const uint8_t* data, size_t size, Roster& out) {
+  Reader r(data, size);
+  uint8_t n;
+  if (!r.Header(Type::Roster) || !r.U8(out.flags) || (out.flags & ~kRosterKnownFlags) != 0 ||
+      !r.U16(out.epoch) || !r.U8(n) || n > kMaxRosterIds)
+    return false;
+  out.ids.resize(n);
+  for (uint16_t& id : out.ids)
+    if (!r.U16(id) || id == 0) return false;  // 0 means "none" everywhere
+  return r.Done();
+}
+
+std::vector<uint8_t> Encode(const Companion& m) {
+  Writer w(Type::Companion);
+  w.U32(m.time_ms);
+  w.U8(m.flags);
+  w.I8(m.section);
+  for (float f : m.loc) w.F32(f);
+  w.I32(m.yaw);
+  for (float f : m.vel) w.F32(f);
+  return w.Take();
+}
+
+bool Decode(const uint8_t* data, size_t size, Companion& out) {
+  Reader r(data, size);
+  if (!r.Header(Type::Companion) || !r.U32(out.time_ms) || !r.U8(out.flags) ||
+      (out.flags & ~kCompanionKnownFlags) != 0 || !r.I8(out.section) || out.section < -1)
+    return false;
+  for (float& f : out.loc)
+    if (!r.F32(f)) return false;
+  if (!r.I32(out.yaw)) return false;
+  for (float& f : out.vel)
+    if (!r.F32(f)) return false;
+  return r.Done();
+}
+
+std::vector<uint8_t> Encode(const Toss& m) {
+  Writer w(Type::Toss);
+  w.U32(m.seq);
+  w.U8(static_cast<uint8_t>(m.kind));
+  w.U8(static_cast<uint8_t>(m.stage));
+  w.I32(m.amount);
+  w.U32(m.time_ms);
+  return w.Take();
+}
+
+bool Decode(const uint8_t* data, size_t size, Toss& out) {
+  Reader r(data, size);
+  uint8_t kind, stage;
+  if (!r.Header(Type::Toss) || !r.U32(out.seq) || !r.U8(kind) || kind > kLastTossKind || !r.U8(stage) ||
+      stage < 1 || stage > kLastTossStage || !r.I32(out.amount) || out.amount < 0 || !r.U32(out.time_ms))
+    return false;
+  out.kind = static_cast<TossKind>(kind);
+  out.stage = static_cast<TossStage>(stage);
+  return r.Done();
 }
 
 // ---- Phase 5 combat ---------------------------------------------------------------------
@@ -178,6 +261,10 @@ std::vector<uint8_t> Encode(const EnemySpawn& m) {
   for (float f : m.loc) w.F32(f);
   w.I32(m.yaw);
   w.F32(m.health_max);
+  w.Str(m.spawner);
+  w.Str(m.level);
+  w.U16(m.rank);
+  w.U8(m.faction);
   return w.Take();
 }
 
@@ -188,7 +275,8 @@ bool Decode(const uint8_t* data, size_t size, EnemySpawn& out) {
     return false;
   for (float& f : out.loc)
     if (!r.F32(f)) return false;
-  return r.I32(out.yaw) && r.F32(out.health_max) && r.Done();
+  return r.I32(out.yaw) && r.F32(out.health_max) && r.Str(out.spawner) && r.Str(out.level) && r.U16(out.rank) &&
+         r.U8(out.faction) && r.Done();
 }
 
 std::vector<uint8_t> Encode(const EnemyStates& m) {
@@ -224,7 +312,7 @@ bool Decode(const uint8_t* data, size_t size, EnemyStates& out) {
     if (!r.I32(e.yaw)) return false;
     for (float& f : e.vel)
       if (!r.F32(f)) return false;
-    if (!r.F32(e.health) || !r.F32(e.shield) || !r.U8(e.flags) ||
+    if (!r.F32(e.health) || !r.F32(e.shield) || !r.U8(e.flags) || (e.flags & ~kEnemyKnownFlags) != 0 ||
         !r.U32(e.last_hit_seq) || !GetGait(r, e.gait, e.section))
       return false;
   }
@@ -334,7 +422,7 @@ bool Decode(const uint8_t* data, size_t size, OwnedStates& out) {
     if (!r.I32(e.yaw)) return false;
     for (float& f : e.vel)
       if (!r.F32(f)) return false;
-    if (!r.U8(e.flags) || (e.flags & ~kEnemyCrouched) != 0 || !GetGait(r, e.gait, e.section)) return false;
+    if (!r.U8(e.flags) || (e.flags & ~kOwnedKnownFlags) != 0 || !GetGait(r, e.gait, e.section)) return false;
   }
   return r.Done();
 }

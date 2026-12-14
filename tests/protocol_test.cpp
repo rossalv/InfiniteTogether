@@ -46,7 +46,17 @@ int main() {
     CHECK(Decode(b.data(), b.size(), c));
     CHECK(c.id == 7 && c.archetype == a.archetype && c.order == 3 && c.section == 0);
     CHECK(c.loc[1] == 884.5f && c.yaw == -16384 && c.health_max == 294);
+    // Protocol 9: nothing read about what spawned it.
+    CHECK(c.spawner.empty() && c.level.empty() && c.rank == 0 && c.faction == 255);
     CHECK(Truncations<EnemySpawn>(b));
+    a.spawner = "XAISpawner_12";
+    a.level = "DLCA_ZEP_Game";
+    a.rank = 4;
+    a.faction = 3;
+    const auto b9 = Encode(a);
+    CHECK(Decode(b9.data(), b9.size(), c) && c.spawner == "XAISpawner_12" && c.level == "DLCA_ZEP_Game" &&
+          c.rank == 4 && c.faction == 3 && c.id == 7 && c.health_max == 294);
+    CHECK(Truncations<EnemySpawn>(b9));
   }
   {
     EnemyStates a;
@@ -109,6 +119,17 @@ int main() {
       CHECK(!Decode(bad.data(), bad.size(), c));
       bad.back() = 127;
       CHECK(Decode(bad.data(), bad.size(), c) && c.enemies[0].section == 127);
+    }
+    // Protocol 9: riding and friendly are flags too; a bit nobody knows is malformed.
+    {
+      EnemyStates one;
+      one.enemies.push_back(EnemyEntry{});
+      one.enemies[0].flags = kEnemyAlive | kEnemyRiding | kEnemyFriendly;
+      auto b1 = Encode(one);
+      CHECK(Decode(b1.data(), b1.size(), c) && c.enemies[0].flags == (kEnemyAlive | kEnemyRiding | kEnemyFriendly));
+      one.enemies[0].flags = static_cast<uint8_t>(kEnemyKnownFlags + 1);
+      b1 = Encode(one);
+      CHECK(!Decode(b1.data(), b1.size(), c));
     }
     // Non-finite velocity is rejected.
     EnemyStates nf;
@@ -232,15 +253,19 @@ int main() {
     over.insert(over.end(), b.end() - 36, b.end());
     CHECK(!Decode(over.data(), over.size(), c));
     {
-      // Only the crouch flag is valid in an owned entry (its last 6 bytes: flags, gait, section).
+      // Only crouch and riding are valid in an owned entry (its last 6 bytes: flags, gait, section).
       OwnedStates one;
       one.enemies.push_back(OwnedEntry{});
       auto b1 = Encode(one);
       CHECK(Decode(b1.data(), b1.size(), c) && c.enemies[0].flags == 0 && c.enemies[0].section == -1);
       b1[b1.size() - 6] = kEnemyAlive;
       CHECK(!Decode(b1.data(), b1.size(), c));
+      b1[b1.size() - 6] = kEnemyFriendly;
+      CHECK(!Decode(b1.data(), b1.size(), c));
       b1[b1.size() - 6] = kEnemyCrouched;
       CHECK(Decode(b1.data(), b1.size(), c) && c.enemies[0].flags == kEnemyCrouched);
+      b1[b1.size() - 6] = kEnemyCrouched | kEnemyRiding;
+      CHECK(Decode(b1.data(), b1.size(), c) && c.enemies[0].flags == kOwnedKnownFlags);
       b1[b1.size() - 5] = 0x80;  // unknown gait flag
       CHECK(!Decode(b1.data(), b1.size(), c));
     }
@@ -400,7 +425,7 @@ int main() {
     CHECK(!Decode(bad.data(), bad.size(), c));
     const auto odd = Encode(Player{std::string("A\x01" "B"), 0});
     CHECK(Decode(odd.data(), odd.size(), c) && c.name == "A?B");
-    CHECK(Type::Player == static_cast<Type>(kLastType));
+    CHECK(Type::Player > kFirstSideType && static_cast<uint8_t>(Type::Player) < kLastType);
   }
   {  // Protocol 8: going to an arena together.
     Lobby a;
@@ -436,9 +461,141 @@ int main() {
     CHECK(!Decode(bnf.data(), bnf.size(), c));
     CHECK(Type::Lobby > kFirstSideType && static_cast<uint8_t>(Type::Lobby) < kLastType);
   }
+  {  // Protocol 9: a link that can be picked up again.
+    Link a{0xC0FFEE01u};
+    const auto b = Encode(a);
+    Link c;
+    CHECK(PeekType(b.data(), b.size()) == Type::Link);
+    CHECK(Decode(b.data(), b.size(), c) && c.link == 0xC0FFEE01u);
+    CHECK(Truncations<Link>(b));
+    const auto none = Encode(Link{});
+    CHECK(Decode(none.data(), none.size(), c) && c.link == 0);
+  }
+  {  // Protocol 9: every enemy alive on the host.
+    Roster a;
+    a.epoch = 3;
+    a.ids = {1, 2, 7, 300};
+    const auto b = Encode(a);
+    Roster c;
+    CHECK(PeekType(b.data(), b.size()) == Type::Roster);
+    CHECK(Decode(b.data(), b.size(), c) && c.flags == kRosterLast && c.epoch == 3 && c.ids == a.ids);
+    CHECK(Truncations<Roster>(b));
+    const auto none = Encode(Roster{});
+    CHECK(Decode(none.data(), none.size(), c) && c.ids.empty() && c.epoch == 0 && c.flags == kRosterLast);
+    // More ids than fit are cut by the encoder; an id of 0 and unknown flags are malformed.
+    Roster big;
+    for (uint16_t i = 1; i <= 300; ++i) big.ids.push_back(i);
+    const auto bb = Encode(big);
+    CHECK(Decode(bb.data(), bb.size(), c) && c.ids.size() == kMaxRosterIds && c.ids.back() == kMaxRosterIds);
+    Roster zero;
+    zero.ids = {4, 0};
+    const auto bz = Encode(zero);
+    CHECK(!Decode(bz.data(), bz.size(), c));
+    std::vector<uint8_t> bad = b;
+    bad[5] = 2;
+    CHECK(!Decode(bad.data(), bad.size(), c));
+    bad[5] = 0;  // "more follows"
+    CHECK(Decode(bad.data(), bad.size(), c) && c.flags == 0);
+  }
+  {  // Protocol 9: where Elizabeth is.
+    Companion a;
+    a.time_ms = 4242;
+    a.flags = kCompanionThere | kCompanionBusy;
+    a.section = 1;
+    a.loc[0] = -6452;
+    a.loc[1] = 884.5f;
+    a.loc[2] = 11815;
+    a.yaw = -16384;
+    a.vel[0] = 300;
+    a.vel[2] = -5.5f;
+    const auto b = Encode(a);
+    Companion c;
+    CHECK(PeekType(b.data(), b.size()) == Type::Companion);
+    CHECK(Decode(b.data(), b.size(), c) && c.time_ms == 4242 && c.flags == 3 && c.section == 1 &&
+          c.loc[0] == -6452 && c.loc[1] == 884.5f && c.loc[2] == 11815 && c.yaw == -16384 && c.vel[0] == 300 &&
+          c.vel[1] == 0 && c.vel[2] == -5.5f);
+    CHECK(Truncations<Companion>(b));
+    const auto none = Encode(Companion{});
+    CHECK(Decode(none.data(), none.size(), c) && c.flags == 0 && c.section == -1);
+    Companion odd = a;
+    odd.flags = static_cast<uint8_t>(kCompanionKnownFlags + 1);
+    const auto bo = Encode(odd);
+    CHECK(!Decode(bo.data(), bo.size(), c));
+    odd = a;
+    odd.section = -2;
+    const auto bs = Encode(odd);
+    CHECK(!Decode(bs.data(), bs.size(), c));
+    odd = a;
+    odd.loc[1] = std::nanf("");
+    const auto bn = Encode(odd);
+    CHECK(!Decode(bn.data(), bn.size(), c));
+    odd = a;
+    odd.vel[0] = std::numeric_limits<float>::infinity();
+    const auto bv = Encode(odd);
+    CHECK(!Decode(bv.data(), bv.size(), c));
+  }
+  {  // Protocol 9: what Elizabeth threw.
+    Toss a;
+    a.seq = 12;
+    a.kind = TossKind::Salts;
+    a.stage = TossStage::Caught;
+    a.amount = 50;
+    a.time_ms = 777;
+    const auto b = Encode(a);
+    Toss c;
+    CHECK(PeekType(b.data(), b.size()) == Type::Toss);
+    CHECK(Decode(b.data(), b.size(), c) && c.seq == 12 && c.kind == TossKind::Salts && c.stage == TossStage::Caught &&
+          c.amount == 50 && c.time_ms == 777);
+    CHECK(Truncations<Toss>(b));
+    Toss odd = a;
+    odd.kind = static_cast<TossKind>(kLastTossKind + 1);
+    const auto bk = Encode(odd);
+    CHECK(!Decode(bk.data(), bk.size(), c));
+    odd = a;
+    odd.stage = static_cast<TossStage>(0);
+    const auto b0 = Encode(odd);
+    CHECK(!Decode(b0.data(), b0.size(), c));
+    odd.stage = static_cast<TossStage>(kLastTossStage + 1);
+    const auto b4 = Encode(odd);
+    CHECK(!Decode(b4.data(), b4.size(), c));
+    odd = a;
+    odd.kind = TossKind::Unknown;  // "she threw something the mod could not name" is allowed
+    const auto bu = Encode(odd);
+    CHECK(Decode(bu.data(), bu.size(), c) && c.kind == TossKind::Unknown);
+  }
+  {  // Protocol 9: how the player moves.
+    State a;
+    a.seq = 5;
+    a.map = "DLCA_Master_P";
+    a.has_pawn = true;
+    a.loc[2] = 5380;
+    a.physics = 4;
+    a.move = kMoveRail | kMoveHook;
+    const auto b = Encode(a);
+    State c;
+    CHECK(Decode(b.data(), b.size(), c) && c.seq == 5 && c.physics == 4 && c.move == (kMoveRail | kMoveHook) &&
+          c.loc[2] == 5380);
+    CHECK(Truncations<State>(b));
+    const auto plain = Encode(State{});
+    CHECK(Decode(plain.data(), plain.size(), c) && c.physics == 255 && c.move == 0);
+    a.move = static_cast<uint8_t>(kMoveKnownFlags + 1);
+    const auto bad = Encode(a);
+    CHECK(!Decode(bad.data(), bad.size(), c));
+  }
+  {  // Which reader gets what.
+    CHECK(QueueOf(Type::Hello) == Queue::None && QueueOf(Type::State) == Queue::None &&
+          QueueOf(Type::Link) == Queue::None && QueueOf(Type::Reject) == Queue::None);
+    CHECK(QueueOf(Type::EnemySpawn) == Queue::Combat && QueueOf(Type::Roster) == Queue::Combat &&
+          QueueOf(Type::Hit) == Queue::Combat && QueueOf(Type::PlayerEvent) == Queue::Combat);
+    CHECK(QueueOf(Type::Action) == Queue::Side && QueueOf(Type::Money) == Queue::Side &&
+          QueueOf(Type::Place) == Queue::Side && QueueOf(Type::Lobby) == Queue::Side &&
+          QueueOf(Type::Player) == Queue::Side);
+    CHECK(QueueOf(Type::Companion) == Queue::Companion && QueueOf(Type::Toss) == Queue::Companion);
+    CHECK(Type::Toss == static_cast<Type>(kLastType));
+  }
   {
     Hello h;
-    CHECK(h.version == 8);
+    CHECK(h.version == 9);
   }
   if (g_fail) {
     std::printf("%d check(s) failed\n", g_fail);

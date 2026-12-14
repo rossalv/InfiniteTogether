@@ -141,6 +141,12 @@ target_compile_options(lobby_test PRIVATE /W4 /permissive- /utf-8)
 add_test(NAME lobby COMMAND lobby_test)
 set_tests_properties(lobby PROPERTIES TIMEOUT 10)
 
+add_executable(resume_test tests/resume_test.cpp src/net/protocol.cpp)
+target_include_directories(resume_test PRIVATE src)
+target_compile_options(resume_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME resume COMMAND resume_test)
+set_tests_properties(resume PROPERTIES TIMEOUT 10)
+
 add_executable(protocol_test tests/protocol_test.cpp src/net/protocol.cpp)
 target_include_directories(protocol_test PRIVATE src)
 target_compile_options(protocol_test PRIVATE /W4 /permissive- /utf-8)

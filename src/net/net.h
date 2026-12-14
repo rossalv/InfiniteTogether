@@ -34,6 +34,16 @@ bool Start(const Config& cfg);
 void Host(uint16_t port, const std::string& bind_ip = "");
 void Join(const std::string& host, uint16_t port);  // IP or host name (e.g. Tailscale MagicDNS)
 void Disconnect();                                // back to Idle
+// Protocol 9, the joiner: connect again to the host of the last Join, as the same player (the
+// session continues if that host is still in the same hosting run). Nothing happens without an
+// earlier Join. The network thread also does this by itself when a live session drops, every
+// few seconds for AutoReconnect seconds (default 60; 0 = never).
+void Rejoin();
+void SetAutoReconnect(uint32_t seconds);
+uint32_t AutoReconnect();
+// Tools and tests only: forget the other side without telling it, as a dead line would. The
+// other side notices by its own timeout (about 8 s).
+void TestDropLink();
 void Shutdown();                                  // stop the thread (tools; the DLL never calls it)
 
 // Monotonic milliseconds (QueryPerformanceCounter; wraps like any uint32 clock). The clock
@@ -63,11 +73,26 @@ std::vector<GameMsg> TakeGame();
 // Place), kept apart from the combat messages so each has one reader (game/side.cpp).
 // Send them with SendGame. Capped like TakeGame.
 std::vector<GameMsg> TakeSide();
+// Protocol 9: the messages about Elizabeth (Companion, Toss), read by game/liz.cpp.
+std::vector<GameMsg> TakeCompanion();
 
 struct Status {
   Phase phase = Phase::Idle;
   bool hosting = false;  // this PC listens (the host); false = joined someone, or idle
   uint32_t session = 0;  // +1 every time a peer passes the handshake (resend per-session state)
+  // Protocol 9: a link that can be picked up again.
+  // resumed: the session that is up now continues the one before it: the same host run and the
+  // same joiner (proto::Link), so both sides may keep what they knew (game/resume.h).
+  bool resumed = false;
+  // down_ms > 0: a live session dropped this long ago and the same player is expected back
+  // (the host: it still listens; the joiner: it is trying again, or waits for Rejoin). 0 while
+  // connected, after Host / Join to another address / Disconnect, and before any session.
+  uint32_t down_ms = 0;
+  bool reconnecting = false;   // the joiner: trying again by itself
+  int retry = 0;               // the joiner: which try since the link dropped
+  uint32_t retry_left_ms = 0;  // the joiner: how much longer it keeps trying by itself
+  std::string last_host;       // the joiner: where Rejoin goes ("" = nowhere yet)
+  uint16_t last_port = 0;
   std::string detail;  // human-readable: what we are doing / why it failed
   std::string peer;    // "ip:port"
   std::string peer_mod_version;

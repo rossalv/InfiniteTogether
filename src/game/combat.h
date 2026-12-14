@@ -56,6 +56,15 @@ struct Status {
   // The damage log: hits our player took; from enemies this PC's AI runs against us (expected),
   // from copies that only follow the other PC (must stay 0), and how many came from melee enemies.
   uint32_t dmg_hits = 0, dmg_ours = 0, dmg_held = 0, dmg_melee = 0;
+  // 0.11.0, a link that can be picked up again (game/resume.h). link_waiting: the link is down
+  // and this side keeps what it knows for the other player to come back (keep_left_ms more).
+  // resumes: how often a session was picked up again. hits_owed (client): hits of ours the
+  // host has not answered yet. hits_resent (client) / hits_repeated (host): sent again after a
+  // rejoin / arrived twice and taken once. roster_died (client): copies whose enemies died on
+  // the host while the link was down.
+  bool link_waiting = false;
+  uint32_t keep_left_ms = 0;
+  uint32_t resumes = 0, hits_owed = 0, hits_resent = 0, hits_repeated = 0, roster_died = 0;
 };
 Status GetStatus();
 

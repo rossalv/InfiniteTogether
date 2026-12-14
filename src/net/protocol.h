@@ -10,12 +10,15 @@
 namespace it::net::proto {
 
 inline constexpr uint32_t kMagic = 0x4F435449;  // "ITCO"
-inline constexpr uint16_t kVersion = 8;          // bump on ANY wire change (3: Phase 5 combat, 4: enemy targets,
+inline constexpr uint16_t kVersion = 9;          // bump on ANY wire change (3: Phase 5 combat, 4: enemy targets,
                                                  // 5: client-owned enemies, velocities, player events,
                                                  // 6: restart request, enemy list reset,
                                                  // 7: enemy gait, section and crouch; the game's own
                                                  //    wave counter, both ways,
-                                                 // 8: what the players do (Action), money, place, lobby)
+                                                 // 8: what the players do (Action), money, place, lobby,
+                                                 // 9: a link that can be picked up again (Link, Roster),
+                                                 //    how a player and an enemy move (rails, air), who
+                                                 //    spawned an enemy and whose side it is on, Elizabeth)
 inline constexpr size_t kMaxStr = 96;
 
 // ENet channels.
@@ -46,9 +49,35 @@ enum class Type : uint8_t {
   Place = 14,   // reliable: which part of the game the sender is in (hub, an arena)
   Lobby = 15,   // reliable: going to an arena together (game/lobby.h)
   Player = 16,  // reliable: the sender's player in the lobby: its name, and whether it is ready
+  // Protocol 9.
+  Link = 17,       // reliable, sent BEFORE Hello: which host run this is / which one the joiner was in
+                   // last. Read by the network layer only (a rejoin continues the session).
+  Roster = 18,     // host -> client, reliable: every enemy id alive on the host, sent when a session
+                   // starts or is picked up again. A combat message (net::TakeGame).
+  Companion = 19,  // unreliable: where the sender's Elizabeth is and what she does (game/liz.h)
+  Toss = 20,       // reliable: Elizabeth threw the sender's player something (game/liz.h)
 };
-inline constexpr uint8_t kLastType = 16;
+inline constexpr uint8_t kLastType = 20;
 inline constexpr Type kFirstSideType = Type::Action;
+// Which reader a received message is queued for (net::TakeGame / TakeSide / TakeCompanion).
+// Hello, Reject, State and Link never reach a queue: the network layer reads them itself.
+enum class Queue : uint8_t { None, Combat, Side, Companion };
+inline constexpr Queue QueueOf(Type t) {
+  switch (t) {
+    case Type::Hello:
+    case Type::Reject:
+    case Type::State:
+    case Type::Link: return Queue::None;
+    case Type::Action:
+    case Type::Money:
+    case Type::Place:
+    case Type::Lobby:
+    case Type::Player: return Queue::Side;
+    case Type::Companion:
+    case Type::Toss: return Queue::Companion;
+    default: return Queue::Combat;
+  }
+}
 
 // Both sides send Hello on connect; each side validates the other's.
 struct Hello {
@@ -59,6 +88,15 @@ struct Hello {
 
 struct Reject {
   std::string reason;
+};
+
+// Protocol 9: picking a dropped link up again. The host draws a random id (never 0) each time
+// it starts hosting and sends it; the joiner sends the id of the host run it was last connected
+// to (0 = none). When the two match, this connection continues that session: both sides kept
+// what they knew about the fight (game/resume.h) instead of starting over. Sent before Hello on
+// the same reliable channel, so it is known when Hello makes the session.
+struct Link {
+  uint32_t link = 0;
 };
 
 // The sender's local player, ~20 Hz.
@@ -74,7 +112,16 @@ struct State {
   float loc[3] = {};
   int32_t rot[3] = {};  // pitch, yaw, roll in UE units (65536 = 360 deg)
   float health = 0, health_max = 0;
+  // Protocol 9: how the pawn moves, for the stand-in's pose (game/rails.h). `physics` is the
+  // pawn's Actor.Physics as read (255 = not read); `move` is the sender's own judgement.
+  uint8_t physics = 255;
+  uint8_t move = 0;  // kMove*
 };
+inline constexpr uint8_t kMoveRail = 1;     // hangs from a skyline (riding it or stopped on it)
+inline constexpr uint8_t kMoveCrouched = 2; // Pawn.bIsCrouched
+inline constexpr uint8_t kMoveAir = 4;      // jumping or falling (PHYS_Falling), not on a rail
+inline constexpr uint8_t kMoveHook = 8;     // hangs from a freight hook (not moving along a rail)
+inline constexpr uint8_t kMoveKnownFlags = 15;
 
 // ---- Phase 5 combat ---------------------------------------------------------------------
 // A host enemy, named by a net id the host assigns per pawn (never reused within a map).
@@ -86,6 +133,14 @@ struct EnemySpawn {
   float loc[3] = {};
   int32_t yaw = 0;
   float health_max = 0;
+  // Protocol 9: what made it, read from the pawn's own XPawn.SpawnInfo (NameOfSpawner,
+  // ContainingLevelName). Placed spawners have the same names on both PCs, so (level, spawner,
+  // rank) names the same enemy in both games whatever else spawned around it; "" = not read
+  // (the pairing then goes by archetype and order as before).
+  std::string spawner;
+  std::string level;
+  uint16_t rank = 0;      // n-th enemy of this spawner the host has seen on this map
+  uint8_t faction = 255;  // its FactionID when first seen (255 = not read)
 };
 
 // How an enemy walks on the PC that runs its AI (protocol 7), so the other PC's copy can start,
@@ -131,6 +186,15 @@ inline constexpr uint8_t kEnemyTargetsClient = 2;
 // Protocol 7: Pawn.bIsCrouched on the sender. Its collision cylinder is shorter then and its
 // location (the cylinder's centre) lower: a copy that stands is raised by the difference.
 inline constexpr uint8_t kEnemyCrouched = 4;
+// Protocol 9: it rides a skyline or is carried through the air on the PC that runs it (not
+// walking, not falling free). Its copy is only placed, never steered or left to walk, and it
+// does not change hands until it is down again (a copy let go in mid-air would fall).
+inline constexpr uint8_t kEnemyRiding = 8;
+// Protocol 9: it is on the players' side right now (under Possession, or an ally a tear
+// brought). It is not handed over, and its copy stays held and silent.
+inline constexpr uint8_t kEnemyFriendly = 16;
+inline constexpr uint8_t kEnemyKnownFlags = 31;
+inline constexpr uint8_t kOwnedKnownFlags = kEnemyCrouched | kEnemyRiding;
 inline constexpr size_t kMaxEnemiesPerPacket = 24;  // 24 * 48 B + header < 1200 (MTU)
 // One entry on the wire (checked against the encoder in protocol.cpp).
 inline constexpr size_t kEnemyEntryWireBytes = 48, kOwnedEntryWireBytes = 36;
@@ -183,7 +247,7 @@ struct OwnedEntry {
   int32_t yaw = 0;
   float vel[3] = {};
   // Protocol 7 (as in EnemyEntry).
-  uint8_t flags = 0;  // kEnemyCrouched only
+  uint8_t flags = 0;  // kOwnedKnownFlags: kEnemyCrouched, kEnemyRiding
   Gait gait;
   int8_t section = -1;
 };
@@ -212,6 +276,22 @@ struct PlayerEvent {
   PlayerEventKind kind = PlayerEventKind::Died;
   int32_t wave = 0;   // the sender's current wave (0 = unknown / hub)
   std::string map;    // the sender's map, e.g. "DLCA_Master_P"
+};
+
+// Protocol 9, host -> client: every enemy alive on the host right now. Sent when a session
+// starts and when a dropped link is picked up again, before the enemies are announced again:
+// a copy the client still holds whose id is not listed died while the link was down. More than
+// kMaxRosterIds: several messages, the last one flagged.
+inline constexpr size_t kMaxRosterIds = 250;
+inline constexpr uint8_t kRosterLast = 1;   // the list is complete with this message
+inline constexpr uint8_t kRosterKnownFlags = 1;
+struct Roster {
+  uint8_t flags = kRosterLast;
+  // How often the host has dropped its whole enemy list on this map (a restart, a new map)
+  // instead of seeing its enemies die. The same number as in the client's last roster: an id
+  // that is missing died. Another number: the list was replaced, nothing here died.
+  uint16_t epoch = 0;
+  std::vector<uint16_t> ids;  // at most kMaxRosterIds
 };
 
 // ---- Protocol 8: the players ----------------------------------------------------------------
@@ -288,6 +368,48 @@ struct Player {
   std::string name;
   uint8_t flags = 0;
 };
+
+// ---- Protocol 9: Elizabeth (game/liz.h) ------------------------------------------------------
+// Each game has its own Elizabeth, and each one looks after her own player. What she does for
+// one player is told to the other PC, so both games agree on it: where the host's Elizabeth is
+// (the client's follows her), and every throw.
+inline constexpr uint8_t kCompanionThere = 1;    // the sender has an Elizabeth (else nothing below counts)
+inline constexpr uint8_t kCompanionBusy = 2;     // she is in the middle of a throw or opening a tear
+inline constexpr uint8_t kCompanionKnownFlags = 3;
+struct Companion {
+  uint32_t time_ms = 0;  // sender's clock (net::NowMs)
+  uint8_t flags = 0;     // kCompanion*
+  int8_t section = -1;   // floating section `loc` is in
+  float loc[3] = {};
+  int32_t yaw = 0;
+  float vel[3] = {};
+};
+
+// What Elizabeth threw. The resource is what the catching player gained, as the game counted it.
+enum class TossKind : uint8_t { Unknown = 0, Health = 1, Salts = 2, Ammo = 3, Money = 4 };
+inline constexpr uint8_t kLastTossKind = 4;
+enum class TossStage : uint8_t {
+  Offered = 1,  // she holds it up ("catch!"): nothing gained yet
+  Caught = 2,   // the sender's player took it: `amount` is what it gained
+  Lost = 3,     // the offer ended without a catch
+};
+inline constexpr uint8_t kLastTossStage = 3;
+struct Toss {
+  uint32_t seq = 0;  // increases with every throw the sender reports (the stages of one throw share it)
+  TossKind kind = TossKind::Unknown;
+  TossStage stage = TossStage::Caught;
+  int32_t amount = 0;    // Caught: what the player gained (health or salts points, rounds, coins)
+  uint32_t time_ms = 0;  // sender's clock
+};
+
+std::vector<uint8_t> Encode(const Link& m);
+std::vector<uint8_t> Encode(const Roster& m);
+std::vector<uint8_t> Encode(const Companion& m);
+std::vector<uint8_t> Encode(const Toss& m);
+bool Decode(const uint8_t* data, size_t size, Link& out);
+bool Decode(const uint8_t* data, size_t size, Roster& out);
+bool Decode(const uint8_t* data, size_t size, Companion& out);
+bool Decode(const uint8_t* data, size_t size, Toss& out);
 
 std::vector<uint8_t> Encode(const Player& m);
 bool Decode(const uint8_t* data, size_t size, Player& out);
