@@ -8,7 +8,9 @@
 //            --still          stand still instead of walking
 //            --tour           stand, walk, stand, run back, stand, sprint a circle (tests the
 //                             puppet's idle/walk/run/sprint clips and turning), repeating,
-//                             600 units in front of where the other player first looked
+//                             600 units in front of where the other player looked, walking
+//                             across their view; centred again when they move 4000+ units
+//                             (hub to arena)
 //            --bind <ip>      host only: listen on this address (127.0.0.1 = this PC only)
 //            --shoot <dmg>    join only (Phase 5): act as the client shooting the host's enemies:
 //                             every --every ms send a Hit of <dmg> health damage on the alive
@@ -21,6 +23,7 @@
 //                             walk circles 900 units ahead. Client hits are applied and acked;
 //                             lethal ones kill. --hp <n> sets their health (default 300)
 //            --kill-every <s> host only: the host kills one alive enemy every s seconds
+//                             (the first enemy, the shooting target, last)
 //            --target-client <n> host only: the first n enemies are given to the client
 //                             (kEnemyTargetsClient; protocol 5: the client OWNS them). While the
 //                             client streams OwnedStates for one, its position comes from the
@@ -561,6 +564,8 @@ class SideSim {
 
 int main(int argc, char** argv) {
   using namespace it;
+  // Unbuffered, so a test run can read the prints live from a redirected file.
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 2) {
     Usage();
     return 2;
@@ -699,6 +704,8 @@ int main(int argc, char** argv) {
   float cx = 52119.2f, cy = -18276.6f, cz = 5380.5f;
   const float r = 400.0f;
   bool centred = false;
+  float tour_ref[3] = {};  // where the other player stood when the tour was centred
+  float tour_turn = 0.0f;  // radians: the tour's straight part runs this way (across their view)
   const ULONGLONG start = GetTickCount64();
   ULONGLONG next_print = start + 1000;
   int exit_code = 0;
@@ -993,8 +1000,8 @@ int main(int argc, char** argv) {
       } else if (type == p::Type::Roster && mode == "join") {
         // Protocol 9: the host's live enemies. A copy we hold that is not listed died while the
         // link was down; another epoch means the list was replaced (nothing died).
-        p::Roster r;
-        if (!p::Decode(m.data(), m.size(), r) || !roster_in.Add(r)) continue;
+        p::Roster roster;
+        if (!p::Decode(m.data(), m.size(), roster) || !roster_in.Add(roster)) continue;
         std::vector<uint16_t> held;
         for (const auto& [id, x] : enemies)
           if (x.alive) held.push_back(id);
@@ -1117,7 +1124,7 @@ int main(int argc, char** argv) {
         if (wave_started)
           for (const Fake& f : wave)
             if (f.alive) live.push_back(f.id);
-        for (const auto& r : game::resume::MakeRoster(live, epoch)) net::SendGame(p::Encode(r), true);
+        for (const auto& part : game::resume::MakeRoster(live, epoch)) net::SendGame(p::Encode(part), true);
         std::printf("roster sent: epoch %u, %zu alive (%s)\n", epoch, live.size(),
                     st.resumed ? "the session continues" : "a new session");
       }
@@ -1234,8 +1241,12 @@ int main(int argc, char** argv) {
       }
       if (wave_started && kill_every > 0 && now >= next_kill) {
         next_kill = now + static_cast<ULONGLONG>(kill_every) * 1000;
+        // The first is the shooting target: it dies last, once the others are dead (2026-12-14:
+        // skipping it for good left wave 1 at "1 enemy remaining" in verify_0.9.3 step 19).
+        const bool others_alive =
+            std::any_of(wave.begin(), wave.end(), [](const Fake& o) { return o.alive && o.idx != 0; });
         for (Fake& f : wave) {
-          if (!f.alive || f.idx == 0) continue;  // the first is the shooting target
+          if (!f.alive || (f.idx == 0 && others_alive)) continue;
           f.alive = false;
           p::EnemyDeath d;
           d.id = f.id;
@@ -1281,7 +1292,7 @@ int main(int argc, char** argv) {
         // Protocol 9: our list is replaced, not killed: a new epoch, told before the new wave.
         ++epoch;
         seq_filter.Clear();
-        for (const auto& r : game::resume::MakeRoster({}, epoch)) net::SendGame(p::Encode(r), true);
+        for (const auto& part : game::resume::MakeRoster({}, epoch)) net::SendGame(p::Encode(part), true);
         const uint16_t id_base = static_cast<uint16_t>(wave.size());
         for (Fake& f : wave) {
           f.id = static_cast<uint16_t>(f.id + id_base);
@@ -1341,7 +1352,8 @@ int main(int argc, char** argv) {
         // Its height comes to ours at up to 300 u/s (0.9.0 kept the spawn height, so the host's
         // held pawn hung in the air when the enemy had spawned on another level of the map).
         // Only with --at: without it our position is the hub circle, no height for an arena.
-        if (has_at) x.own_loc[2] += std::clamp(my_loc[2] - x.own_loc[2], -300.0f * dt, 300.0f * dt);
+        // 2026-12-14: --tour once centred is a real place too (it stands where the player does).
+        if (has_at || centred) x.own_loc[2] += std::clamp(my_loc[2] - x.own_loc[2], -300.0f * dt, 300.0f * dt);
         if (dist > 1.0f) {
           x.own_yaw = static_cast<int32_t>(std::atan2(dy, dx) / 6.28318f * 65536.0f) & 0xFFFF;
           if (dist > 150.0f) {
@@ -1462,41 +1474,59 @@ int main(int argc, char** argv) {
     if (has_at) std::memcpy(s.loc, at, sizeof(s.loc));
     // Face along the circle: yaw = angle + 90 deg, in UE units.
     s.rot[1] = static_cast<int32_t>((t + 1.5708f) / 6.28318f * 65536.0f) & 0xFFFF;
-    if (tour && !centred) {
+    if (tour) {
       const net::Status st0 = net::GetStatus();
       if (st0.has_remote && st0.remote.has_pawn) {
-        const float a = static_cast<float>(st0.remote.rot[1] & 0xFFFF) / 65536.0f * 6.28318f;
-        cx = st0.remote.loc[0] + 600.0f * std::cos(a);
-        cy = st0.remote.loc[1] + 600.0f * std::sin(a) + r;  // the straight part runs through it
-        cz = st0.remote.loc[2];
-        centred = true;
-        std::printf("tour centred at (%.0f, %.0f, %.0f)\n", cx, cy, cz);
+        const float dx = st0.remote.loc[0] - tour_ref[0], dy = st0.remote.loc[1] - tour_ref[1],
+                    dz = st0.remote.loc[2] - tour_ref[2];
+        // 2026-12-14: joined in the hub, the tour stayed there when the player went to an arena.
+        if (centred && dx * dx + dy * dy + dz * dz > 4000.0f * 4000.0f) {
+          centred = false;
+          std::printf("tour the other player moved far (another place): centring again\n");
+        }
+        if (!centred) {
+          const float a = static_cast<float>(st0.remote.rot[1] & 0xFFFF) / 65536.0f * 6.28318f;
+          std::memcpy(tour_ref, st0.remote.loc, sizeof(tour_ref));
+          cx = st0.remote.loc[0] + 600.0f * std::cos(a);
+          cy = st0.remote.loc[1] + 600.0f * std::sin(a);
+          cz = st0.remote.loc[2];
+          tour_turn = a + 1.5708f;  // the straight part runs to the player's right
+          centred = true;
+          std::printf("tour centred at (%.0f, %.0f, %.0f), walking across the other player's view\n", cx, cy, cz);
+        }
       }
     }
     if (tour) {
-      // 2 s stand, 3 s walk +X at 180 u/s, 1 s stand, 1.2 s run -X at 450 u/s (back to the
-      // start), 1 s stand, then one 400-unit circle at 750 u/s (3.35 s). Yaw = look direction.
+      // 2 s stand, 3 s walk at 180 u/s, 1 s stand, 1.2 s run back at 450 u/s (to the start),
+      // 1 s stand, then one 400-unit circle at 750 u/s (3.35 s). Yaw = look direction.
+      // Local frame: +lx = across the other player's view (to their right), +ly = away from them;
+      // the straight part is centred on the point in front, the circle lies beyond it.
       const float tt = std::fmod(static_cast<float>(now - start) / 1000.0f, 11.55f);
-      float x = cx, y = cy - r;
-      float yaw_deg = 90.0f;
+      float lx = -270.0f, ly = 0.0f;
+      float yaw_local = 90.0f;  // degrees, in the local frame (0 = +lx)
       if (tt < 2.0f) {
       } else if (tt < 5.0f) {
-        x += 180.0f * (tt - 2.0f); yaw_deg = 0.0f;
+        lx += 180.0f * (tt - 2.0f); yaw_local = 0.0f;
       } else if (tt < 6.0f) {
-        x += 540.0f; yaw_deg = 0.0f;
+        lx += 540.0f; yaw_local = 0.0f;
       } else if (tt < 7.2f) {
-        x += 540.0f - 450.0f * (tt - 6.0f); yaw_deg = 180.0f;
+        lx += 540.0f - 450.0f * (tt - 6.0f); yaw_local = 180.0f;
       } else if (tt < 8.2f) {
-        yaw_deg = 180.0f;
-      } else {
-        const float a = -1.5708f + (tt - 8.2f) * 750.0f / r;  // start at (cx, cy - r)
-        x = cx + r * std::cos(a); y = cy + r * std::sin(a);
-        yaw_deg = a * 57.2958f + 90.0f;
+        yaw_local = 180.0f;
+      } else {  // centre (-270, r): starts at the walk's start, counter-clockwise
+        const float a = -1.5708f + (tt - 8.2f) * 750.0f / r;
+        lx = -270.0f + r * std::cos(a); ly = r + r * std::sin(a);
+        yaw_local = a * 57.2958f + 90.0f;
       }
-      s.loc[0] = x - 270.0f;  // the straight part is centred on the point in front
-      s.loc[1] = y;
+      // Local +ly is the player's forward = tour_turn - 90 deg.
+      const float ct = std::cos(tour_turn), st = std::sin(tour_turn);
+      s.loc[0] = cx + lx * ct + ly * st;
+      s.loc[1] = cy + lx * st - ly * ct;
       s.loc[2] = cz;
-      s.rot[1] = static_cast<int32_t>(yaw_deg / 360.0f * 65536.0f) & 0xFFFF;
+      const float yaw_deg = yaw_local + tour_turn * 57.2958f;
+      // The local frame is mirrored (ly runs to the clockwise side of lx), so local turns flip.
+      const float mirrored = tour_turn * 57.2958f * 2.0f - yaw_deg;
+      s.rot[1] = static_cast<int32_t>(mirrored / 360.0f * 65536.0f) & 0xFFFF;
     }
     // 0.11.0 --rail: 3 s standing (PHYS_Walking), `rail` s on a skyline 250 units up (kMoveRail;
     // the physics a real skyline ride reads is not known yet, so 255 = not read), then 1 s falling

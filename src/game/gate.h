@@ -22,6 +22,14 @@ namespace it::game::gate {
 
 inline bool Running(bool known, bool active, int left) { return !known || (active && left > 0); }
 
+// 0.11.1: the OTHER game's wave, as the host reads it before giving the client an enemy. Its
+// counter has to have arrived first: seen 2026-12-14, an enemy went to the client 2.3 s after the
+// link came up, before the client's first wave message said whether its wave ran. Every protocol
+// 9 peer sends its counter on connect and on every change, so "not heard yet" only lasts a moment.
+inline bool OtherRunning(bool heard, bool known, bool active, int left) {
+  return heard && Running(known, active, left);
+}
+
 // Safety valve: enemies are alive and the game is not paused, but the counter says no wave runs
 // for this long (an arena whose Kismet counts differently). Then the enemies are trusted over
 // the counter until the counter says a wave runs again.

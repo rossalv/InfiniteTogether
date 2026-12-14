@@ -591,7 +591,7 @@ int main() {
           QueueOf(Type::Place) == Queue::Side && QueueOf(Type::Lobby) == Queue::Side &&
           QueueOf(Type::Player) == Queue::Side);
     CHECK(QueueOf(Type::Companion) == Queue::Companion && QueueOf(Type::Toss) == Queue::Companion);
-    CHECK(Type::Toss == static_cast<Type>(kLastType));
+    static_assert(Type::Toss == static_cast<Type>(kLastType));
   }
   {
     Hello h;

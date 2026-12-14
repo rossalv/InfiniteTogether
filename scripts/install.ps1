@@ -53,6 +53,14 @@ try {
   if (Test-Path $manifestPath) { try { $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json } catch { } }
   $before = if ($manifest -and $manifest.version) { $manifest.version } else { '' }
   $version = if ($info -and $info.version) { $info.version } else { 'developer build' }
+  if (-not ($info -and $info.version)) {
+    # A dev checkout: name the version from src\core\version.h, so Check.cmd says which build it is.
+    $versionH = Join-Path $PSScriptRoot '..\src\core\version.h'
+    if (Test-Path $versionH) {
+      $m = [regex]::Match((Get-Content -LiteralPath $versionH -Raw), 'kModVersion = "([0-9.]+)')
+      if ($m.Success) { $version = "$($m.Groups[1].Value) (developer build)" }
+    }
+  }
 
   $chainPath = Join-Path $bin 'dinput8_chain.dll'
   $bakPath = "$target.infinitetogether.bak"

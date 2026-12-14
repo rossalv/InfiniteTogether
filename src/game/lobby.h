@@ -241,8 +241,14 @@ inline bool FromIni(const std::string& arena, const std::string& value, Painting
   for (char c : p.target)
     if (c < 0x21 || c > 0x7E) return false;
   int section = 0;
+#ifdef _MSC_VER
+  // sscanf_s: same arguments here (no %s/%c/%[), and no C4996 under /W4.
+  if (sscanf_s(value.c_str() + bar, "|%d|%f|%f|%f|%d|%d", &section, &p.spot.loc[0], &p.spot.loc[1],
+               &p.spot.loc[2], &p.spot.pitch, &p.spot.yaw) != 6 ||
+#else
   if (std::sscanf(value.c_str() + bar, "|%d|%f|%f|%f|%d|%d", &section, &p.spot.loc[0], &p.spot.loc[1],
                   &p.spot.loc[2], &p.spot.pitch, &p.spot.yaw) != 6 ||
+#endif
       section < -1 || section > 127)
     return false;
   p.spot.section = static_cast<int8_t>(section);

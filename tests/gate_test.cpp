@@ -33,6 +33,12 @@ int main() {
   CHECK(gt::Running(true, true, 1));
   CHECK(gt::Running(false, false, 0));   // no counter (not an arena): nothing to wait for
   CHECK(gt::Running(false, true, 0));
+  // The other game's counter (host, before a hand-over): not heard yet = not running.
+  CHECK(!gt::OtherRunning(false, false, false, 0));
+  CHECK(!gt::OtherRunning(false, true, true, 5));
+  CHECK(gt::OtherRunning(true, true, true, 5));
+  CHECK(!gt::OtherRunning(true, true, false, 0));
+  CHECK(gt::OtherRunning(true, false, false, 0));  // heard: no counter there (not an arena)
 
   {  // The box, then Enter: closed while paused, opens kSettleMs after the wave runs.
     gt::Gate g;

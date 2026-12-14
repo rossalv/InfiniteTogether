@@ -412,6 +412,10 @@ DWORD WINAPI SamplerThread(LPVOID) {
       gt::Tick();
       HandleDump(last_dump);
       Sample(s);
+      // The ticks below read it (side::Tick returns without it). It used to be set only after
+      // them, so the whole side layer (weapons, money, places, following, the painting lock) never
+      // ran: found in the first in-game run of 0.10.0/0.11.0, 2026-12-14.
+      s.ue_ready = true;
       FeedNet(s);
       // Which floating sections exist here (game/sections.h): before anything places an actor.
       sections::NotePlayer(s.map, s.has_pawn, s.floating_section);

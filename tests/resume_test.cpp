@@ -24,7 +24,7 @@ int main() {
   CHECK(Judge(false, static_cast<uint32_t>(kClientKeepMs - 1), kClientKeepMs) == Link::Waiting);
   CHECK(Judge(false, static_cast<uint32_t>(kClientKeepMs), kClientKeepMs) == Link::Off);
   CHECK(Judge(false, static_cast<uint32_t>(kClientKeepMs), kHostKeepMs) == Link::Waiting);  // the host keeps longer
-  CHECK(kHostKeepMs > kClientKeepMs && kClientKeepMs > 60000);
+  static_assert(kHostKeepMs > kClientKeepMs && kClientKeepMs > 60000);
 
   // ---- the client's unanswered hits ----------------------------------------------------------
   {

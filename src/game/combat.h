@@ -42,6 +42,7 @@ struct Status {
   int wave_phase = 0;           // 0 none, 1 fighting, 2 cleared
   // The game's own wave counter (game/arena.h), here and on the other PC (protocol 7).
   arena::GameWave game, other_game;
+  bool other_game_heard = false;  // the other PC's counter arrived since the link came up
   // 0.9.3, the wave gate (game/gate.h): what the other player did to an enemy is applied here
   // only while this game's own wave runs, unpaused. `waiting`: host = the client's hits held
   // back, client = enemies the host killed whose copies here are not killed yet.

@@ -424,6 +424,7 @@ resume::RosterIn g_roster_in;   // client, sampler thread
 int g_roster_epoch = -1;        // client: the epoch of the host's last roster (-1 = none yet)
 uint32_t g_client_session = 0;  // client: the session our copies belong to
 bool g_link_waiting = false;    // both roles, sampler thread: the link is down, we keep what we know
+bool g_waited_as_host = false;  // the role we had while g_link_waiting (Disconnect drops "hosting")
 // Both roles: our own player's life, for PlayerEvent Died/Respawned.
 int g_life = -1;  // -1 unknown, 0 dead, 1 alive
 ULONGLONG g_dead_since = 0;
@@ -495,6 +496,7 @@ void NoteOtherWave(const arena::GameWave& g, const char* who) {
     std::lock_guard lock(g_mu);
     before = g_status.other_game;
     g_status.other_game = g;
+    g_status.other_game_heard = true;
   }
   if (g.known == before.known && g.wave == before.wave && g.active == before.active) return;
   if (g.known)
@@ -813,11 +815,14 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
   // client's game says its wave runs too (a client at "Prepare for battle" cannot fight them,
   // and at our own box nothing here moves). Our valve open: the counters are not trusted here.
   arena::GameWave other;
+  bool other_heard = false;
   {
     std::lock_guard lock(g_mu);
     other = g_status.other_game;
+    other_heard = g_status.other_game_heard;
   }
-  const bool other_running = g_gate.valve || gate::Running(other.known, other.active, other.left);
+  const bool other_running =
+      g_gate.valve || gate::OtherRunning(other_heard, other.known, other.active, other.left);
   const bool waves_on = g_gate.open && other_running;
   // The client's wave just started: hand-overs that failed while it waited are tried at once.
   if (other_running && !g_other_running)
@@ -2875,7 +2880,10 @@ void Tick(const PlayerSnapshot& s) {
   {
     std::lock_guard lock(g_mu);
     if (g_status.role != role) g_status.role = role;
-    if (!connected) g_status.other_game = {};
+    if (!connected) {
+      g_status.other_game = {};
+      g_status.other_game_heard = false;
+    }
     if (!active) {
       g_status.gate_open = true;
       g_status.gate_valve = false;
@@ -2888,16 +2896,26 @@ void Tick(const PlayerSnapshot& s) {
   }
   if (waiting != g_link_waiting) {
     g_link_waiting = waiting;
-    const unsigned secs = static_cast<unsigned>(keep_ms / 1000);
-    if (waiting && ns.hosting)
+    if (waiting) g_waited_as_host = ns.hosting;
+    // The wait ends by itself (timed out) or because this player pressed Disconnect / Leave, which
+    // also ends "hosting": the role and the wording come from the wait, not from now (seen
+    // 2026-12-14: a host's Disconnect showed the client's "the host did not come back").
+    const bool as_host = waiting ? ns.hosting : g_waited_as_host;
+    const bool timed_out = ns.down_ms >= keep_ms;
+    const unsigned secs = static_cast<unsigned>((as_host ? resume::kHostKeepMs : resume::kClientKeepMs) / 1000);
+    if (waiting && as_host)
       SetNotice("the link to the other player dropped: their place in the fight is kept for %u s", secs);
     else if (waiting)
       SetNotice("the link to the host dropped: its enemies wait here while the mod tries to get it back (up to "
                 "%u s)", secs);
-    else if (!connected && ns.hosting)
+    else if (!connected && as_host && timed_out)
       SetNotice("the other player did not come back in %u s: the fight here goes on without them", secs);
-    else if (!connected)
+    else if (!connected && as_host)
+      SetNotice("stopped waiting for the other player: the fight here goes on without them");
+    else if (!connected && timed_out)
       SetNotice("the host did not come back in %u s: the enemies here are your own game's again", secs);
+    else if (!connected)
+      SetNotice("stopped waiting for the host: the enemies here are your own game's again");
   }
   if (!active) {
     g_gate = {};
