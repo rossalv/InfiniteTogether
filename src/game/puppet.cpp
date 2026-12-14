@@ -1549,7 +1549,15 @@ const char* WhyNotShown(const net::Status& st, uint32_t now, bool was_hidden, in
   float d2 = 0;
   for (int i = 0; i < 3; ++i) d2 += (rs.loc[i] - me.loc[i]) * (rs.loc[i] - me.loc[i]);
   const float limit = was_hidden ? kShowAgainDist : kMaxShowDist;
-  if (!(d2 <= limit * limit)) return "the other player is in another part of the map (hub or arena)";
+  if (!(d2 <= limit * limit)) {
+    // Also inside one arena (seen 2026-12-14: a joiner far across the Zeal read "another part of
+    // the map"); the hub and the arenas are one map, far apart. Both threads call this.
+    thread_local char too_far[112];
+    std::snprintf(too_far, sizeof too_far,
+                  "the other player is too far away to show (%.0f units: another part of the map, or far across "
+                  "this one)", std::sqrt(d2));
+    return too_far;
+  }
   return nullptr;
 }
 

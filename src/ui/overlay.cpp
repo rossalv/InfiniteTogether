@@ -241,7 +241,7 @@ void DrawSideSection() {
     if (st.connected && st.other_wallet >= 0) std::snprintf(other, sizeof(other), "  |  other player: %d", st.other_wallet);
     ImGui::Text("  Your wallet: %d%s", st.wallet, other);
     if (st.connected && st.mode == proto::kMoneySharedIncome) {
-      ImGui::Text("  This session: you earned %lld, got %lld from the other player's income (%lld counted once: "
+      ImGui::Text("  Since you connected: you earned %lld, got %lld from the other player's income (%lld counted once: "
                   "both games paid it)",
                   static_cast<long long>(st.own_gained), static_cast<long long>(st.mirrored),
                   static_cast<long long>(st.matched));
