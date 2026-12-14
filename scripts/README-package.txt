@@ -2,19 +2,27 @@ InfiniteTogether {VERSION} - 2-player co-op mod for BioShock Infinite (Steam, Le
 =========================================================================================
 Work in progress: it connects the two games and, in Clash in the Clouds, shows the other
 player as a walking, running character (a stand-in body) with the gun that player holds and a
-muzzle flash when they shoot, in the hub and in the arena. In the first arena (The O.P.S. Zeal)
-the two players fight the host's wave together: the host's game runs the enemies, the joiner
-sees copies that follow them, and the joiner's hits and kills count on the host. Enemies nearer
-the joiner are handed to the joiner: they shoot or hit the joiner instead of the host.
+muzzle flash when they shoot, in the hub and in the arenas. The two players fight the host's
+waves together in all four arenas: the host's game runs the enemies, the joiner sees copies
+that follow them, and the joiner's hits and kills count on the host. Enemies nearer the joiner
+are handed to the joiner: they shoot or hit the joiner instead of the host. Enemies the host
+possessed, and tear allies, stay with the host.
 Lobby: at the main menu the mod shows its own lobby panel (Host, Join, names, Ready). Each
 player then starts Clash in the Clouds from the game's own menu. From the hub on, the joiner's
 game follows the host into the arena the host picks. Each player starts each wave in their own
 game; the top left corner says who has to start.
 Money: by default what one player earns, the other gets too (F8 > Player tab, "Silver Eagles";
 the host's choice counts). Wallets, purchases and loot stay each player's own.
+Elizabeth: each game keeps its own Elizabeth. When she throws you salts, health or ammo, the
+other player's corner says so (and the other way round).
+Skylines: the other player's character hangs from a skyline or hook while they ride.
+If the link drops, the joiner's game tries again by itself for 60 s; after that, Rejoin in the
+lobby panel (or F8 > Net) goes back to the same session.
 If a wave goes wrong, overlay (F8) > "Restart the arena on both PCs" restarts the room from
 wave 1 on both. (Esc > Restart Checkpoint takes you back to the hub.)
-Not shared yet: vigor effects, loot, Elizabeth and skylines.
+Not shared: vigor effects, loot, turrets and gun balloons, Elizabeth's position.
+Only the first arena and the hub have been tried between two PCs so far (version 0.9.2); the
+rest is new and may need fixes.
 TWO-PC-TEST.md in this folder is the step-by-step test script.
 
 INSTALL (each PC)
@@ -32,6 +40,14 @@ INSTALL (each PC)
 
 UNINSTALL
   Close the game, double-click Uninstall.cmd. The game folder is restored exactly.
+  To keep your settings (name, last host address, learned arena paintings) for a later
+  install: in a cmd window in this folder, run  Uninstall.cmd -KeepSettings
+
+CHECK
+  Check.cmd changes nothing. It shows the game folder, whether the game build matches, which
+  mod version is installed (with its SHA-256: both players should see the same one), the
+  settings, the firewall rule, the Tailscale address and errors in the last log. Send its
+  window's text to whoever helps you.
 
 PLAY
   Both PCs need the same game build (Steam keeps it current) and should run the same mod
@@ -80,6 +96,9 @@ TROUBLESHOOTING: joiner gets "host unreachable, closed or timed out"
   kills made meanwhile are counted once they start.
   The joiner did not follow into the arena: the joiner holds F on the same painting. The
   first time, the mod has to learn a painting from the host using it.
+  "still locked in your game": the host picked an arena the joiner has not unlocked yet. The
+  joiner unlocks it at its painting in the hub (it costs Silver Eagles); then the mod follows.
+  "Link lost": wait (the joiner's game tries again for 60 s), or F8 > Net > Rejoin.
   The other player is not visible in the arena: both go back to the hub once while connected.
   Something looks wrong with the other player's gun or flashes: F8 > Player tab > untick
   "Show what the other player holds and does".

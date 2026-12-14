@@ -6,9 +6,9 @@ One player hosts and the other joins, and you see each other in the game world. 
 the **Clash in the Clouds** arena DLC together, and one day the main campaign. The mod is a single
 `dinput8.dll` that you drop next to the game exe. It changes no game files and is removed just as easily.
 
-> **Early days.** Right now the two games connect and you can watch each other walk around the
-> Clash in the Clouds hub. Shooting, enemies, damage and progress are **not** shared yet. See
-> [Status](#status).
+> **Work in progress.** Two games connect, see each other and fight Clash in the Clouds waves
+> together; a first real two-PC run (version 0.9.2) worked for that. Much of what came after is
+> written and tested against a test peer but **not yet seen in the game**. See [Status](#status).
 
 ---
 
@@ -19,24 +19,35 @@ the **Clash in the Clouds** arena DLC together, and one day the main campaign. T
 | 1 | Loader DLL, in-game overlay (F8), crash-safe logging | ✅ Done |
 | 2 | Read the game's objects: player position, rotation, health, map | ✅ Done |
 | 3 | Networking: two games connect directly (LAN or Tailscale) and exchange player state | ✅ Done, tested between two PCs |
-| 4 | The other player appears as a character that walks, runs and sprints, with network smoothing | ✅ Done on one PC against a test peer, two-PC test in progress |
-| 5 | Clash in the Clouds combat: the host runs the enemies, both players can fight a wave | ⏳ Next |
-| 6 | Full Clash in the Clouds: waves, deaths and respawn, money, arena changes | Planned |
-| 7+ | Main campaign | Long term |
+| 4 | The other player appears as a character that walks, runs and sprints, with network smoothing | ✅ Done, seen between two PCs |
+| 5 | Clash in the Clouds combat: the host runs the enemies, both players fight a wave | ✅ First two-PC run worked (0.9.2): pairing, synced kills, restart |
+| 6 | Full Clash in the Clouds: lobby, all four arenas, money, Elizabeth, skylines, rejoin, installer | ⏳ Written (0.10.0, 0.11.0), checked in the cloud, in-game test next |
+| 7+ | Main campaign with saves | Long term |
 
 The detailed roadmap, verified findings and open questions are in [PLAN.md](PLAN.md).
 
-### What works today
+### Seen working between two PCs (0.9.2)
 - **Connect** two games directly by IP: on the same network, or over the internet with [Tailscale](https://tailscale.com) (no port forwarding).
-- **See the other player** in the Clash in the Clouds hub as a full character (body and head). The character plays idle, walk, run and sprint animations that match its speed, and faces where it is going. Movement is smoothed over the network: it is shown about 100 ms behind, with short extrapolation when a packet is late.
-- **Overlay (F8):** connection state, ping, both players' positions and health, and test tools.
-- **Safety:** the character can't be hit by bullets (no friendly fire, no crash). If the other player leaves the hub, disconnects or goes quiet, the character is removed, and it comes back on its own.
+- **See the other player** in the Clash in the Clouds hub as a full character that walks, runs and sprints, smoothed over the network.
+- **Fight a wave together** in The O.P.S. Zeal: the host's game runs the enemies, the joiner's game shows copies that follow them, kills count on both, and the overlay can restart the arena on both PCs.
+
+### Written, not yet seen in the game (0.9.3 to 0.11.0)
+- The other player in the arena too, with the gun they hold, muzzle flashes, melee swings and casts.
+- A wave gate: each player starts the wave in their own game, kills made before that are kept.
+- **Lobby panel** at the main menu (Host, Join, names, Ready); from the hub on, the joiner's game follows the host into the arena the host picks.
+- **All four arenas** (The O.P.S. Zeal, Duke and Dimwit Theater, Raven's Dome, Emporia Arcade), with a message when the host picks one that is still locked in the joiner's save.
+- **Shared income** (Silver Eagles), or separate wallets; the host's setting counts.
+- **Allies:** enemies the host possessed, and tear allies, stay with the host's game.
+- **Elizabeth:** each game keeps its own Elizabeth; what she throws to one player (salts, health, ammo) is shown to the other.
+- **Skylines:** the other player's character hangs from a skyline or hook and falls; enemies riding a skyline are not handed between the games mid-ride.
+- **Rejoin:** a dropped link comes back as the same player and the fight goes on (by itself for 60 s, or with the Rejoin button).
+- **Installer** with Check.cmd, a read-only report for when something does not work.
 
 ### Known limits
-- Only the Clash in the Clouds **hub**. Arenas with moving platforms are not handled yet.
-- Only position and facing are shared: no aiming, crouching, weapons or vigors.
-- The character only has forward animations, so it turns to face where it moves instead of walking backwards or sideways.
-- Each player's world is still their own: enemies, pickups and money are not shared.
+- Each game keeps its own Elizabeth, loot, vigor effects, turrets and gun balloons.
+- The joiner starts Clash in the Clouds from the menu by hand, and each player starts each wave in their own game.
+- Possession is only known to the host's game: the joiner's copy of a possessed enemy still acts as an enemy there.
+- The character's animations are forward only, so it turns to face where it moves.
 
 ---
 
@@ -54,18 +65,30 @@ someone who did. **Both PCs need the same mod version and the same game build.**
    Click into the game window, then **hold F8 for a moment** to open the overlay.
 
 To uninstall, close the game and double-click **`Uninstall.cmd`**. The game folder is restored
-exactly as it was.
+exactly as it was. `Uninstall.cmd -KeepSettings` keeps `InfiniteTogether.ini` (your name, the
+last host address, the arena paintings the mod learned) for a later install.
+
+**`Check.cmd`** changes nothing: it prints what is installed (mod version and its SHA-256, game
+build, settings, firewall rule, Tailscale address, errors in the last log). Both players can
+compare their lines when something does not work.
 
 The log is at `<game>\Binaries\Win32\InfiniteTogether.log`.
 
 ## Play together
 
-1. Both players start **Clash in the Clouds** (title screen → Downloadable Content → Clash in the Clouds) and wait in the hub.
-2. **Host:** overlay → **Net** → **Host** (UDP port 7777). Read out one of the addresses it lists:
+1. Both players start the game. At the main menu the mod's **lobby panel** opens by itself
+   (otherwise: hold F8 > **Net** > "Open the lobby panel").
+2. **Host:** type a name, press **Host** (UDP port 7777). Read out one of the addresses it lists:
    - same house / LAN: the `192.168.x.x` or `10.x.x.x` one
    - over the internet: the green `100.x.y.z` (Tailscale) one
-3. **Joiner:** overlay → **Net** → type the host's address → **Join**.
-4. "Connected" with a ping means it works. Close the overlay and you should see each other.
+3. **Joiner:** type a name and the host's address, press **Join**. "Connected" and the host's
+   name in the list mean it works.
+4. Both press **Ready**, close the panel (Esc) and start **Clash in the Clouds** from the game's
+   menu. In the hub the host takes an arena painting; the joiner's game follows by itself.
+5. In the arena each player starts the wave in their own game; the top left corner says who
+   has to.
+6. If the link drops, the joiner's game tries again by itself for 60 s; after that, **Rejoin**
+   in the lobby panel (or F8 > Net) goes back to the same session.
 
 ### Over the internet: Tailscale
 The mod connects directly by IP, and [Tailscale](https://tailscale.com) makes that work over the
@@ -117,8 +140,9 @@ and [ENet](https://github.com/lsalzman/enet).
 - **The other player** is drawn as game-spawned skeletal mesh actors (body and head). The body
   plays the game's own Morpheme animation clips through a standard UE3 AnimTree. It is not an
   AI pawn, so no AI or combat code runs for it.
-- **Host-authoritative plan (Phase 5+).** The host's game runs all enemies, damage and waves.
-  The joiner sends its actions and mirrors the host's world.
+- **Host-authoritative.** The host's game runs all enemies, damage and waves. The joiner's
+  game shows copies of the host's enemies and sends its hits; enemies near the joiner are
+  handed to the joiner's game so they fight the joiner there.
 
 ## Repository layout
 
@@ -129,8 +153,11 @@ src/ui       D3D11 Present hook, input blocking, ImGui overlay
 src/ue       UE3 names/objects, reflection, safe memory reads, dumpers
 src/game     player state, calling game functions, the other player's character
 src/net      ENet transport and protocol
-tests        unit tests (interpolation, crash logging)
-tools/fakepeer  a stand-alone test peer that hosts/joins and simulates a moving player
+tests        unit tests (protocol, smoothing, enemy hand-over, lobby, money, rejoin, allies,
+             Elizabeth, skylines, installer)
+tools/fakepeer  a stand-alone test peer that hosts or joins and plays a fake player, wave,
+             wallet, Elizabeth and skyline rides
+tools/linux  cloud checks: unit tests, syntax check, two test peers under wine
 tools/recon  read-only Python tools for reverse engineering (live process inspector, scanners)
 scripts      install / uninstall / firewall / package
 docs         every signature and how it was derived; field offsets

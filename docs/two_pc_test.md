@@ -1,8 +1,9 @@
-# Two-PC test (lobby, seeing each other, co-op wave, money): about 20 minutes
+# Two-PC test (lobby, seeing each other, co-op wave, money, Elizabeth, skylines, rejoin): about 30 minutes
 
 Two players: the **Host** (the PC that hosts) and the **Client** (the PC that joins). Both run
-the same package, `InfiniteTogether-0.10.0.zip` (the overlay title shows the version; 0.9.x and
-older do not connect to 0.10.0).
+the same package, `InfiniteTogether-0.11.0.zip` (the overlay title shows the version; 0.10.0
+and older do not connect to 0.11.0). Both can run `Check.cmd` from the zip first and compare
+the "Mod" lines: the SHA-256 must be the same on both PCs.
 
 The first run of this sheet was on 2026-12-12 with 0.9.2 (PLAN.md, "First two-PC run"). What
 it found, and what answers it:
@@ -15,6 +16,9 @@ it found, and what answers it:
 - "both go to dlc, then connect, then click painting at the same time": 0.10.0 has a lobby
   panel at the main menu, and the Client's game follows the Host into the arena (steps 2-6, 12);
 - money: what one player earns, both get (step 20).
+0.11.0 adds: the other arenas (extra checks), Elizabeth's throws told to the other player
+(step 19a), the other player hanging from a skyline (step 19b), and Rejoin after a dropped
+link (extra checks).
 
 Read a step out loud, both do it, then go on. Write down anything marked **Note:**.
 
@@ -92,6 +96,16 @@ Read a step out loud, both do it, then go on. Write down anything marked **Note:
 19. Clear the wave together. **Note:** does "Wave 1 over" appear on BOTH PCs? Both: the
     overlay line "Game's wave here: ... | other PC: ..." shows each game's own wave counter.
     **Note:** are the two the same (wave number and enemies left) during the fight and after it?
+19a. New in 0.11.0, Elizabeth. Each game keeps its own Elizabeth. When yours offers you
+    something (salts, health, ammo) and you catch it (F), the **other** player's top left
+    corner says "Elizabeth threw the other player salts (+75)" for a few seconds, or "The other
+    player missed Elizabeth's ..." if you let it go. **Note:** for each throw: what it was,
+    caught or not, and did the other PC's corner say the same?
+19b. New in 0.11.0, skylines. One player rides a skyline (and once hangs from a freight hook)
+    while the other watches. **Note:** does the watching PC show the rider hanging by the arms
+    (not walking in the air), falling when they jump off, and walking again after landing? Is
+    it roughly in the right place along the rail, or behind it? Also: an enemy that rides a
+    skyline: does it stay on the same PC's side (Combat line) until it is off?
 20. Money, new in 0.10.0 (F8 > Player tab, "Silver Eagles": the Host's choice rules; leave it
     on "shared income"). Both: write down your money before the wave and after it, and what
     the line "This session: you earned ..., got ... from the other player's income (...
@@ -115,6 +129,18 @@ Read a step out loud, both do it, then go on. Write down anything marked **Note:
 All of these are in the overlay (F8), Net tab, under the Combat line. Seen working on one PC
 against a test program (not yet between two real PCs): the death lines, the restart button,
 and a restart from the death screen being noticed.
+- **Rejoin (new in 0.11.0).** In the hub, the Client pulls the network cable or turns Wi-Fi off
+  for 10 s, then on again. The Client's game connects again by itself (corner: "Link lost ...",
+  then gone); the Host's overlay says the other player's link dropped and then that they are
+  back. Then once for longer than 60 s: the Client's corner says "Link lost. Press F8 and
+  Rejoin (Net tab) to go on where you were"; F8 > Net > **Rejoin**. **Note:** did both come
+  back, and is the other player shown again? Once more in the arena during a wave: does the
+  fight go on afterwards without a restart?
+- **Other arenas (new in 0.11.0).** Back in the hub, the Host picks another arena that is
+  unlocked in BOTH saves (Duke and Dimwit Theater $250, Raven's Dome $500, Emporia Arcade
+  $1000). The Client's game should follow. If the arena is still locked in the Client's save,
+  the Client's corner says so and names the price. **Note:** which arena, did the Client follow
+  (and land in front of the right painting), do the enemies pair (Combat line) and die on both?
 - **The Client cannot pick the arena (new in 0.10.0).** Back in the hub together, after one
   arena visit together: the Client holds F on the Zeppelin painting. Nothing should load; the
   Client's corner says "The host picks the arena. The host was asked to go to arena ZEP" and
@@ -151,7 +177,8 @@ and a restart from the death screen being noticed.
 
 ## Known limits in this build (not bugs to report)
 - The other player is a stand-in body that stands, walks and runs, with the other player's gun
-  in his hand and a muzzle flash. He has no jumping or skyline moves, no vigor in the left
+  in his hand and a muzzle flash. On a skyline or hook he holds one hanging pose, and one
+  falling pose in the air (no mount, dismount or landing moves). He has no vigor in the left
   hand, no sound of his shots, and mostly no reload or recoil moves. He is not shown while the
   two of you are in different places (one in the hub, one in an arena).
 - The lobby panel connects the two games at the main menu, but each player starts Clash in the
@@ -161,9 +188,8 @@ and a restart from the death screen being noticed.
   the other player is.
 - Money: with "shared income" each player keeps their own wallet and their own purchases; what
   one player's game pays out, the other gets too. Prices, upgrades and loot are each player's own.
-- After a dropped link inside an arena the fight goes on, but the other player is invisible
-  until both have been to the hub, and the two games can be one enemy apart: use the restart
-  button.
+- After a dropped link the joiner's game tries again for 60 s, then offers Rejoin. If the two
+  games end up one enemy apart, use the restart button.
 - While one player has the pause menu or a game box open, that game takes nothing from the
   other player: the kills are applied when it resumes. If the Host pauses, the enemies stop
   going to the Client until the Host is back.
@@ -178,4 +204,6 @@ and a restart from the death screen being noticed.
   not forced to match.
 - A restart from the game's own menu on one PC is announced on the other PC but not copied
   by itself; the button restarts both.
-- Vigor effects, Elizabeth, skylines and loot are not shared.
+- Vigor effects and loot are not shared. Each game keeps its own Elizabeth (only her throws are
+  told); turrets and gun balloons are each game's own. An enemy the Host possessed is the
+  Host's ally, but on the Client's screen its copy may still act as an enemy.
