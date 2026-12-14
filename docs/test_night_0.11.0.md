@@ -15,6 +15,7 @@ What is new in 0.11.0 (written in one overnight cloud run, 2026-12-14, on top of
 | Allies | possessed enemies and tear allies stay with the host | K |
 | Elizabeth | each game's throws are read and told to the other player | L |
 | Skylines | the stand-in hangs from a skyline or falls; riders are not handed over | M |
+| (recon) | can the mod start a wave by itself (for starting waves together later) | O |
 
 Checked in the cloud: 14 unit tests (new: `foe`, `liz`, `rails`; `installer` has 64 checks under
 PowerShell for Linux), the syntax check of every DLL file, fakepeer, and the two-fakepeer
@@ -36,8 +37,12 @@ before each restart of the game, named after the part (`log-part1.txt`, ...).
    down what it holds. Earlier sessions left `[Combat] CopyMode=2`, `[Dev] Commands=1` and
    `JoinHost=localhost` in it. For tonight set `[Dev] Commands=1` and **`[Combat] CopyMode=0`**
    (CopyMode=2 made the copies "walk" on their own in the 2026-12-12 two-PC run). The file is
-   put back in step 48.
-2. In the repo checkout on the PC: `git fetch origin
+   put back in step 50.
+   Also delete `<game>\DLC\DLCA\CookedPCConsole_FR\grep.exe.stackdump` (1,733 bytes, 2026-12-13
+   23:42): a crash note a research tool left there during the static recon. It is not a game
+   file and nothing reads it; deleting it puts the game folder back as it was. Say so in the report.
+2. In the repo checkout on the PC (on 2026-12-14 it was on `claude/project-thread-1qgjru`, with
+   0.9.3 installed; the recon worktree `dist\wt-recon` can be left alone): `git fetch origin
    claude/project-thread-s5aqak` and check out that branch (head = the commit this file came in,
    or newer).
 3. Build: `cmake -S . -B build -G "Visual Studio 17 2022" -A Win32`, then
@@ -145,7 +150,9 @@ before each restart of the game, named after the part (`log-part1.txt`, ...).
     button, facing it, and does the load start? Note: loaded / not loaded / wrong button.
     If BW loaded: log `[lobby] we are in arena BW; levels loaded: ...` and `learned: arena BW is
     entered through ...` (the spot is now a used one; the ini gets `Painting_BW`). **Copy both.**
-    Then back to the hub.
+    Then back to the hub. Note: the packages give BW's button a yaw of 16384 where ZEP, EMP and
+    TWN have -16384 (= 49152); the guess stands on the same side of the gallery wall for all four.
+    If our player ends up behind the wall or facing away at BW only, that is why: say so.
 28. Spawners, as **host** in the Zeal with `fakepeer join 127.0.0.1 --seconds 300`, wave 1
     running. Log:
     - `[combat] spawner: SpawnInfo.NameOfSpawner ok, ContainingLevelName ok, ...; side: Faction
@@ -225,8 +232,8 @@ before each restart of the game, named after the part (`log-part1.txt`, ...).
     - `has no full-body ... for the body's rig ... no skyline pose`: copy it; the stand-in then
       just walks (fail soft).
     - `the hang clip did not play on the body`: copy it with the lines before it.
-41. Riding enemies, as **host** in the Zeal (waves with skyline riders: the packages say the
-    Zeal's AI may use its rails): `fakepeer join 127.0.0.1 --seconds 600`. When an enemy rides:
+41. Riding enemies, as **host** (BW wave 1's shotgunners ride the DLCA_BW_SL skyline, if BW is
+    open in this save; the Zeal's AI has skyline jump points too): `fakepeer join 127.0.0.1 --seconds 600`. When an enemy rides:
     log `[combat] enemy #N rides a skyline: it stays with the host while it rides`, fakepeer
     `riding #N rides a skyline at z ...`, and no `enemy #N now targets the client` for it until
     `enemy #N is off the skyline`.
@@ -243,23 +250,35 @@ before each restart of the game, named after the part (`log-part1.txt`, ...).
     the frame rate stays, the stand-in tours, hangs and falls while the copies fight.
 44. Dev commands `combat`, `link` and `liz` at the end. Copy the log as `log-part3b.txt`.
 
+### Check O. Recon: can the mod start a wave? (5 min, for "waves start once both are ready")
+The packages say the armory door's chain ends in the op below, and that it can be fired through
+`SequenceOp.ForceActivateInput` (docs/recon/arenas_0.11.0.md, part 2e; inferred, never tried).
+45. Zeal, alone (no fakepeer needed; `god` helps), finish wave 1 and wait in the armory
+    **without** using the door. Dev command `trace 10`, then:
+    `call =DLCA_ZEP_Armory_Game.TheWorld.PersistentLevel.Main_Sequence.Prefabs.DLCA_InterstitialRoom_PFB_Seq.XSeqAct_ToggleReactiveActorUse_3 Engine.SequenceOp.ForceActivateInput InputIdx=1`
+    **Eyes:** does the screen fade, our player land at wave 2's start, "Wave 2" show and enemies
+    come? Log: the `[dev] call` result line. Copy the `[dev] trace` lines too.
+46. If 45 did nothing: the same `call` on `...DLCA_InterstitialRoom_PFB_Seq.XSeqAct_ActivateRemoteEvent_51`
+    with `InputIdx=0` (fires `StartNextWave` only: enemies, no teleport). Note what happened.
+    Either way, restart the room afterwards (death screen or the overlay's restart) before going on.
+
 ## Part 4. Wrap-up
-45. Send all the log copies and the noted results (the cloud thread turns them into fixes).
-46. Update PLAN.md "0.11.0": what was seen, what failed, the EPhysics list, the toss states, the
+47. Send all the log copies and the noted results (the cloud thread turns them into fixes).
+48. Update PLAN.md "0.11.0": what was seen, what failed, the EPhysics list, the toss states, the
     arena lock states of this save, and the recon of 0.10.0 steps 9 and 28.
-47. Package only if the parts that failed are switched off by default: `scripts\package.ps1`
+49. Package only if the parts that failed are switched off by default: `scripts\package.ps1`
     gives `dist\InfiniteTogether-0.11.0.zip` (step 19 made one already: make it again after fixes).
-48. **Put the ini back:** what step 1 noted, but with `[Combat] CopyMode=0` and `[Dev]
+50. **Put the ini back:** what step 1 noted, but with `[Combat] CopyMode=0` and `[Dev]
     Commands=0`, and without `JoinHost=localhost` or a test `[Lobby] Name`. The learned
     `[Lobby] Painting_XXX` lines may stay. Say in the report that this was done.
-49. Close the game (only the instance this run started).
+51. Close the game (only the instance this run started).
 
 ## Not covered tonight
 - Two real games together (pairing by real spawners on both sides, the same arena paintings on two
   PCs, Elizabeth throws on both sides, the other player on a real skyline): the two-PC run,
   docs/two_pc_test.md.
 - Pulling the joiner from the main menu into the hub, and starting waves together: not built;
-  0.10.0's steps 9 and 28 collect the traces they need.
+  0.10.0's steps 9 and 28 and Check O here collect what they need.
 - Possession shown on the joiner's copy (the copy does not know it is possessed), turrets and gun
   balloons (not pawns: not synced), coins from Elizabeth (CitC sets them to 0).
 - Elizabeth herself is not moved in the other game: each game keeps its own Elizabeth; only her
