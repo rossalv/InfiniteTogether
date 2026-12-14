@@ -1562,7 +1562,8 @@ def main(argv):
                     except Exception as e:  # noqa: BLE001
                         print("%s: ERROR %s" % (os.path.basename(path), e))
                         continue
-                    rel = os.path.relpath(path, GAME_DIR) if path.lower().startswith(GAME_DIR.lower()) else path
+                    np_, gd = os.path.normcase(os.path.normpath(path)), os.path.normcase(os.path.normpath(GAME_DIR))
+                    rel = os.path.relpath(os.path.normpath(path), os.path.normpath(GAME_DIR)) if np_.startswith(gd) else path
                     for i in range(len(p.exports)):
                         a = p.exports[i].arch
                         out.write("%s\t%d\t%s\t%s\t%s\n" % (rel, i + 1, p.export_class(i), p.full_path(i + 1),
