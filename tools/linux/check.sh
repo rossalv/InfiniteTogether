@@ -2,9 +2,9 @@
 # tools/linux/check.sh: a Windows-free check of InfiniteTogether for Linux (cloud/overnight).
 # Needs g++, git, mingw-w64 and wine (32-bit wine for the i686 builds); clang++ is optional.
 #
-#   tools/linux/check.sh              unit crash syntax fakepeer   (the default)
+#   tools/linux/check.sh              unit crash syntax fakepeer installer   (the default)
 #   tools/linux/check.sh all          the default, then the fakepeer pair scenarios (pair)
-#   tools/linux/check.sh <step>...    any of: setup deps unit crash syntax fakepeer pair
+#   tools/linux/check.sh <step>...    any of: setup deps unit crash syntax fakepeer installer pair
 #
 #   setup     apt-get install the toolchain (root; adds the i386 architecture for wine32)
 #   deps      clone MinHook / Dear ImGui / ENet at the tags CMakeLists.txt pins (cached)
@@ -17,6 +17,8 @@
 #             for files that g++ cannot parse because of MSVC-only constructs
 #   fakepeer  cross-compile tools/fakepeer (+ src/net, ENet) to static fakepeer.exe for i686
 #             and x86_64, and check that wine runs them
+#   installer tools/linux/installer_test.sh (install, update and uninstall on a fake game
+#             folder under PowerShell for Linux; SKIP when no pwsh is found)
 #   pair      tools/linux/fakepeer_pair.sh (two fakepeers on loopback, all scenarios)
 #
 # Works from any directory. Environment:
@@ -324,6 +326,20 @@ step_fakepeer() {
   done
 }
 
+step_installer() {
+  head1 "installer scripts"
+  local rc=0 out
+  out=$("$IT_LINUX_DIR/installer_test.sh" 2>&1) || rc=$?
+  if grep -q '^SKIP' <<<"$(sed 's/\x1b\[[0-9;]*m//g' <<<"$out")"; then
+    result SKIP "installer" "no PowerShell here (tools/linux/installer_test.sh says how to get one)"
+  elif ((rc == 0)); then
+    result PASS "installer" "$(grep -c 'PASS' <<<"$(sed '/== summary ==/,$d' <<<"$out")") checks on a fake game folder"
+  else
+    sed -n '/== summary ==/,$p' <<<"$out" | grep -v 'PASS' | cut -c1-300
+    result FAIL "installer" "installer_test.sh exit $rc (see above)"
+  fi
+}
+
 step_pair() {
   head1 "fakepeer pair scenarios"
   local rc=0
@@ -334,10 +350,10 @@ step_pair() {
 
 # ---- main ------------------------------------------------------------------------------------
 steps=("$@")
-((${#steps[@]})) || steps=(unit crash syntax fakepeer)
-[[ "${steps[*]}" == all ]] && steps=(unit crash syntax fakepeer pair)
+((${#steps[@]})) || steps=(unit crash syntax fakepeer installer)
+[[ "${steps[*]}" == all ]] && steps=(unit crash syntax fakepeer installer pair)
 for s in "${steps[@]}"; do
-  case "$s" in setup|deps|unit|crash|syntax|fakepeer|pair) ;; *)
+  case "$s" in setup|deps|unit|crash|syntax|fakepeer|installer|pair) ;; *)
     sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'
     exit 2 ;;
   esac
