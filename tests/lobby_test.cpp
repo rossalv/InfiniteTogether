@@ -48,6 +48,20 @@ int main() {
   CHECK(lb::ArenaOfLevel("DLCA_ZEP_Transition").empty());
   CHECK(lb::ArenaOfLevel("DLCA_ZEP_Tear_Ext").empty());
   CHECK(lb::ArenaOfLevel("DLCA__Game").empty() && lb::ArenaOfLevel("").empty() && lb::ArenaOfLevel("S_Game").empty());
+  // 0.11.0: an arena's own map counts too (four known arenas only), in any letter case.
+  CHECK(lb::ArenaOfLevel("DLCA_Zep_p") == "ZEP" && lb::ArenaOfLevel("DLCA_BW_P") == "BW" &&
+        lb::ArenaOfLevel("DLCA_Emp_p") == "EMP" && lb::ArenaOfLevel("DLCA_TWN_P") == "TWN");
+  CHECK(lb::ArenaOfLevel("DLCA_HUB_P").empty() && lb::ArenaOfLevel("DLCA_Master_P").empty() &&
+        lb::ArenaOfLevel("DLCA_RESET_LEVEL_P").empty() && lb::ArenaOfLevel("DLCA_XYZ_P").empty() &&
+        lb::ArenaOfLevel("DLCA__P").empty());
+  CHECK(lb::ArenaOfLevel("DLCA_TWN_Game") == "TWN");
+  CHECK(lb::ArenaOfLevel("DLCA_BW_Game2").empty() && lb::ArenaOfLevel("DLCA_EMP_GameB").empty() &&
+        lb::ArenaOfLevel("DLCA_BW_Armory_Game").empty());
+  // The arena table.
+  CHECK(lb::FindArena("bw") && lb::FindArena("bw")->price == 250 && lb::FindArena("TWN")->price == 500 &&
+        lb::FindArena("EMP")->price == 1000 && lb::FindArena("ZEP")->price == 0 && !lb::FindArena("HUB"));
+  CHECK(lb::ArenaLabel("EMP") == "Emporia Arcade (EMP)" && lb::ArenaLabel("XYZ") == "XYZ");
+  CHECK(std::string(lb::FindArena("ZEP")->unlock).empty() && !std::string(lb::FindArena("BW")->unlock).empty());
 
   CHECK(lb::Classify(false, "", {}).kind == PK::Loading);
   CHECK(lb::Classify(true, "XEntry_P", {}).kind == PK::Menu);
@@ -62,6 +76,23 @@ int main() {
     CHECK(lb::Classify(true, "DLCA_Master_P", both).kind == PK::Loading);
   }
   CHECK(lb::Classify(true, "S_Lighthouse_P", kHub).kind == PK::Unknown);  // the campaign
+  {
+    // 0.11.0: the other three arenas, as their maps stream in (docs/recon/arenas_0.11.0.md).
+    // EMP and TWN stream their game level in later: the map alone already says which arena.
+    CHECK(lb::Classify(true, "DLCA_Master_P", {"DLCA_Master_P", "DLCA_Emp_p", "DLCA_EMP_Transition",
+                                               "DLCA_Critical"}) == At(PK::Arena, "EMP"));
+    CHECK(lb::Classify(true, "DLCA_Master_P", {"DLCA_Master_P", "DLCA_EMP_P", "DLCA_EMP_Game", "DLCA_EMP_GameB",
+                                               "DLCA_EMP_Transition"}) == At(PK::Arena, "EMP"));
+    CHECK(lb::Classify(true, "DLCA_Master_P", {"DLCA_Master_P", "DLCA_Twn_p", "DLCA_TWN_Game",
+                                               "DLCA_TWN_Geo_Rooftops"}) == At(PK::Arena, "TWN"));
+    CHECK(lb::Classify(true, "DLCA_Master_P", {"DLCA_Master_P", "DLCA_Bw_p", "DLCA_BW_Game", "DLCA_BW_Game2",
+                                               "DLCA_BW_Armory_Game"}) == At(PK::Arena, "BW"));
+    // The restart hop between two tries of an arena: loading.
+    CHECK(lb::Classify(true, "DLCA_Master_P", {"DLCA_Master_P", "DLCA_RESET_LEVEL_P", "Elizabeth_Base"}).kind ==
+          PK::Loading);
+    // The hub has all four Transition levels loaded: still the hub.
+    CHECK(lb::Classify(true, "DLCA_Master_P", kHub).kind == PK::Hub);
+  }
   CHECK(lb::Describe(At(PK::Arena, "ZEP"), 3, 15) == "in arena ZEP, wave 3 of 15");
   CHECK(lb::Describe(At(PK::Hub)) == "in the hub" && lb::Describe(At(PK::Menu)) == "in the main menu");
 

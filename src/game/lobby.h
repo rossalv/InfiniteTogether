@@ -43,10 +43,54 @@ inline std::string Upper(std::string s) {
   return s;
 }
 
+// ---- the four arenas (0.11.0) ---------------------------------------------------------------
+// From the game's packages (static recon, docs/recon/arenas_0.11.0.md, 2026-12-14; not seen in
+// the running game except The O.P.S. Zeal): each arena is a sub-persistent map DLCA_<X>_P that
+// DLCA_Master_P swaps in, with a game level DLCA_<X>_Game (streamed in later by Kismet in EMP
+// and TWN). Its painting in the hub is an invisible GO TO button in DLCA_<X>_Transition; BW, EMP
+// and TWN also have an UNLOCK button a few units away, and their GO TO button stays disabled
+// (XReactiveActor.bUseDisabled) until it is bought. Nothing of this is needed to find an arena
+// (the paintings are still learned, see below): it names them for the player, and tells the
+// joiner's mod which button would only work once the arena is unlocked in that player's game.
+struct ArenaInfo {
+  const char* code;    // "ZEP": the <X> of its level names
+  const char* name;    // as its painting says it ("GO TO THE OPS ZEAL")
+  int price;           // to unlock it in the hub, in Silver Eagles (0 = opened by the starter items)
+  const char* go;      // full path of its GO TO button (what a player uses to enter it)
+  const char* unlock;  // full path of its UNLOCK button ("" = none)
+};
+inline constexpr ArenaInfo kArenas[] = {
+    {"ZEP", "The O.P.S. Zeal", 0, "DLCA_ZEP_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_3", ""},
+    {"BW", "Duke and Dimwit Theater", 250, "DLCA_BW_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_0",
+     "DLCA_BW_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_3"},
+    {"EMP", "Emporia Arcade", 1000, "DLCA_EMP_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_2",
+     "DLCA_EMP_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_1"},
+    {"TWN", "Raven's Dome", 500, "DLCA_TWN_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_0",
+     "DLCA_TWN_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_2"},
+};
+inline const ArenaInfo* FindArena(const std::string& code) {
+  const std::string u = Upper(code);
+  for (const ArenaInfo& a : kArenas)
+    if (u == a.code) return &a;
+  return nullptr;
+}
+// "Duke and Dimwit Theater (BW)", or the code alone for an arena the table does not know.
+inline std::string ArenaLabel(const std::string& code) {
+  const ArenaInfo* a = FindArena(code);
+  return a ? std::string(a->name) + " (" + a->code + ")" : code;
+}
+
 // "DLCA_ZEP_Game" -> "ZEP"; "" for a level that is not an arena's game level (the hub's own
-// DLCA_Hub_Game, DLCA_HUB_Gallery_Game and DLCA_Hub_LutLab_Game included).
+// DLCA_Hub_Game, DLCA_HUB_Gallery_Game and DLCA_Hub_LutLab_Game included). 0.11.0: also an
+// arena's own map, "DLCA_EMP_P" -> "EMP", for the four arenas of kArenas only (the hub's
+// DLCA_HUB_P, DLCA_Master_P and the restart hop DLCA_RESET_LEVEL_P are not arenas). The map is
+// in before the game level: EMP and TWN stream their game level in later.
 inline std::string ArenaOfLevel(const std::string& level) {
   const std::string u = Upper(level);
+  if (u.size() >= 8 && u.compare(0, 5, "DLCA_") == 0 && u.compare(u.size() - 2, 2, "_P") == 0) {
+    const std::string mid = u.substr(5, u.size() - 7);
+    return FindArena(mid) ? mid : "";
+  }
   if (u.size() < 11 || u.compare(0, 5, "DLCA_") != 0 || u.compare(u.size() - 5, 5, "_GAME") != 0) return "";
   const std::string mid = u.substr(5, u.size() - 10);
   if (mid.empty() || mid.find("HUB") != std::string::npos || mid.find('_') != std::string::npos) return "";
