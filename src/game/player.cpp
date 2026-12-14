@@ -10,6 +10,7 @@
 #include "game/sections.h"
 #include "game/devcmd.h"
 #include "game/combat.h"
+#include "game/liz.h"
 
 #include <windows.h>
 
@@ -349,6 +350,7 @@ DWORD WINAPI SamplerThread(LPVOID) {
       puppet::Tick(s);
       combat::Tick(s);
       side::Tick(s);
+      liz::Tick(s);
       devcmd::Tick(s);
     }
     HandleTap(s);

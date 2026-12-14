@@ -153,6 +153,12 @@ target_compile_options(foe_test PRIVATE /W4 /permissive- /utf-8)
 add_test(NAME foe COMMAND foe_test)
 set_tests_properties(foe PROPERTIES TIMEOUT 10)
 
+add_executable(liz_test tests/liz_test.cpp)
+target_include_directories(liz_test PRIVATE src)
+target_compile_options(liz_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME liz COMMAND liz_test)
+set_tests_properties(liz PROPERTIES TIMEOUT 10)
+
 add_executable(protocol_test tests/protocol_test.cpp src/net/protocol.cpp)
 target_include_directories(protocol_test PRIVATE src)
 target_compile_options(protocol_test PRIVATE /W4 /permissive- /utf-8)
@@ -193,7 +199,8 @@ add_library(infinitetogether SHARED
   src/game/kismet.cpp
   src/game/steer.cpp
   src/game/arena.cpp
-  src/game/side.cpp)
+  src/game/side.cpp
+  src/game/liz.cpp)
 
 set_target_properties(infinitetogether PROPERTIES OUTPUT_NAME dinput8)
 target_include_directories(infinitetogether PRIVATE src)

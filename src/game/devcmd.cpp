@@ -18,6 +18,7 @@
 #include "core/safe_read.h"
 #include "game/call.h"
 #include "game/combat.h"
+#include "game/liz.h"
 #include "game/game_thread.h"
 #include "game/steer.h"
 #include "net/net.h"
@@ -491,6 +492,15 @@ void Run(const std::string& line, const PlayerSnapshot& s) {
              n.down_ms, n.reconnecting ? " (trying again)" : "", n.retry, n.retry_left_ms, c.role.c_str(),
              c.link_waiting ? " (waiting for the link)" : "", c.keep_left_ms, c.resumes, c.hits_owed, c.hits_resent,
              c.hits_repeated, c.roster_died);
+  } else if (w[0] == "liz") {
+    const liz::Status z = liz::GetStatus();
+    LOG_INFO("[dev] liz: readable %d | ours %s%s, %.0f units away, offered %u caught %u missed %u | the other "
+             "player's %s%s, %u ms old, offered %u caught %u missed %u | last: %s / %s",
+             z.readable, z.own_there ? "here" : "not here", z.own_busy ? " (throwing)" : "", z.own_dist,
+             z.own_throws[1], z.own_throws[2], z.own_throws[3],
+             !z.other_known ? "not told" : z.other_there ? "there" : "not there", z.other_busy ? " (throwing)" : "",
+             z.other_age_ms, z.other_throws[1], z.other_throws[2], z.other_throws[3],
+             z.own_line.empty() ? "-" : z.own_line.c_str(), z.other_line.empty() ? "-" : z.other_line.c_str());
   } else if (w[0] == "console") {
     CmdConsole(line, s);
   } else if (w[0] == "god") {

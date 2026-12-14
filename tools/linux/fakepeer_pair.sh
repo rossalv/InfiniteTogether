@@ -59,6 +59,9 @@
 #              count
 #   full       a second join while the first is connected is told the session is full, and the
 #              first one's session is not disturbed
+#   liz        0.11.0: each side's fake Elizabeth throws (--toss-every): the other side hears she is
+#              there, every throw's stages in order (salts +75 caught, health +400 caught, ammo
+#              lost) and gets the overlay's line for each catch and miss
 #   allies     0.11.0: the host announces every enemy with its spawner and rank there; one enemy
 #              is the host's ally (kEnemyFriendly): the join is told, never owns it, and the host
 #              never gives it away; --no-spawner announces them as 0.10.0 did
@@ -72,7 +75,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 SCENARIOS=(connect wave ownership restart death request hostrequest gait nogait section player wavewait
            actions money moneymatch moneysep lobby going ask reject
-           resume resumekill hostdrop repeat leave full allies)
+           resume resumekill hostdrop repeat leave full allies liz)
 ARCH="${IT_PAIR_ARCH:-i686}"
 PORT="${IT_PAIR_PORT:-7777}"
 FP="${FAKEPEER:-$OUT/fakepeer/$ARCH/fakepeer.exe}"
@@ -186,6 +189,26 @@ ids() {  # file regex: the sorted distinct "#<n>" ids (first in each matching li
 }
 
 # ---- scenarios -------------------------------------------------------------------------------
+sc_liz() {
+  run_pair 22 16 --toss-every 3 -- --toss-every 4 || return 0
+  expect_rc 0 0
+  expect "$J" "^liz    the other player's Elizabeth is there$" "join: the host's Elizabeth is there"
+  expect "$H" "^liz    the other player's Elizabeth is there$" "host: the join's Elizabeth is there"
+  expect "$J" "^liz    the other player's Elizabeth: throw 1 salts offered$" "join: host's throw 1 offered"
+  expect "$J" "^liz    the other player's Elizabeth: throw 1 salts caught \(\+75\)$" "join: host's throw 1 caught, +75"
+  expect "$J" "^liz    line: Elizabeth threw the other player salts \(\+75\)$" "join: the overlay's line for it"
+  expect "$J" "^liz    the other player's Elizabeth: throw 2 health caught \(\+400\)$" "join: host's throw 2 (health)"
+  expect "$J" "^liz    the other player's Elizabeth: throw 3 ammo lost$" "join: host's throw 3 missed"
+  expect "$J" "^liz    line: The other player missed Elizabeth's ammo$" "join: the line for a miss"
+  expect "$H" "^liz    the other player's Elizabeth: throw 2 health caught \(\+400\)$" "host: the join's throws too"
+  # Every stage once, in order: offered before caught for each throw.
+  local o c
+  o=$(grep -nE "^liz    the other player's Elizabeth: throw 1 salts offered$" "$J" | head -n1 | cut -d: -f1)
+  c=$(grep -nE "^liz    the other player's Elizabeth: throw 1 salts caught" "$J" | head -n1 | cut -d: -f1)
+  expect_num "join: throw 1 offered before caught (lines $o, $c)" "$(( ${c:-0} > ${o:-0} ? 1 : 0 ))" -eq 1
+  expect_num "join: throw 1 caught once" "$(cnt "$J" "^liz    the other player's Elizabeth: throw 1 salts caught")" -eq 1
+}
+
 sc_allies() {
   # #1 is the client's; #2 is the host's ally; #3..#5 stay with the host.
   run_pair 20 14 --enemies "$WAVE" --target-client 1 --friendly 1 -- || return 0

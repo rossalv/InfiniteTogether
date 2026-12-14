@@ -371,8 +371,8 @@ struct Player {
 
 // ---- Protocol 9: Elizabeth (game/liz.h) ------------------------------------------------------
 // Each game has its own Elizabeth, and each one looks after her own player. What she does for
-// one player is told to the other PC, so both games agree on it: where the host's Elizabeth is
-// (the client's follows her), and every throw.
+// one player is told to the other PC, so both games agree on it: where each one is (0.11.0 shows
+// it; nothing is moved), and every stage of every throw.
 inline constexpr uint8_t kCompanionThere = 1;    // the sender has an Elizabeth (else nothing below counts)
 inline constexpr uint8_t kCompanionBusy = 2;     // she is in the middle of a throw or opening a tear
 inline constexpr uint8_t kCompanionKnownFlags = 3;

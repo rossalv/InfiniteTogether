@@ -24,6 +24,9 @@
 //   steer <mask>                       game/steer.h options for suspended copies (kOpt* bits, not saved)
 //   combat                             logs the combat and steering status (what the overlay shows)
 //   ai off [tick|freeze|both] | ai on  AI enemies' brains off (re-applied every second) / on
+//   droplink | rejoin | autoreconnect <s> | link   0.11.0: cut the link without a goodbye (as a dead
+//                                      line would), Rejoin, the joiner's retry time, log the link status
+//   liz                                0.11.0: logs what is known of both Elizabeths and their throws
 //
 // Targets: pc | pawn | weapon | =Full.Path | #GObjectsIndex | near:<Class> | first:<Class>
 // Values: numbers, objects (target syntax), names (n:Name), vectors (v:x,y,z), rotators

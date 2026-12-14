@@ -15,6 +15,7 @@
 #include "game/combat.h"
 #include "game/game_thread.h"
 #include "game/gate.h"
+#include "game/liz.h"
 #include "game/player.h"
 #include "game/puppet.h"
 #include "game/side.h"
@@ -60,6 +61,9 @@ void DrawBadge() {
   const ULONGLONG tick = GetTickCount64();
   const bool notice = side.connected && !side.notice.empty() && tick - side.notice_tick < 15000;
   const bool follow = side.connected && !side.follow.empty() && tick - side.follow_tick < 15000;
+  // 0.11.0: what the other player's Elizabeth threw (8 s).
+  const game::liz::Status liz = game::liz::GetStatus();
+  const bool liz_news = side.connected && !liz.other_line.empty() && tick - liz.other_tick < 8000;
   // Waves start per player: say when one of the two is waiting for the other.
   // Only while both are in an arena, and only once it has lasted (a wave ends on both PCs within
   // a moment of each other).
@@ -143,7 +147,7 @@ void DrawBadge() {
       std::snprintf(link_hint, sizeof(link_hint), "Connected again: the session continues");
     }
   }
-  if (!mismatch && !startup && !notice && !follow && !wave_hint[0] && !link_hint[0]) return;
+  if (!mismatch && !startup && !notice && !follow && !wave_hint[0] && !link_hint[0] && !liz_news) return;
   ImGui::SetNextWindowPos({10, 10});
   ImGui::SetNextWindowBgAlpha(0.6f);
   ImGui::Begin("##it_badge", nullptr,
@@ -157,6 +161,7 @@ void DrawBadge() {
   if (notice) ImGui::TextColored({1.f, 0.8f, 0.3f, 1.f}, "Co-op: %s", side.notice.c_str());
   if (follow) ImGui::Text("Co-op: %s", side.follow.c_str());
   if (wave_hint[0]) ImGui::TextColored({1.f, 0.8f, 0.3f, 1.f}, "Co-op: %s", wave_hint);
+  if (liz_news) ImGui::Text("Co-op: %s", liz.other_line.c_str());
   if (link_hint[0])
     ImGui::TextColored(link_bad ? ImVec4{1.f, 0.8f, 0.3f, 1.f} : ImVec4{0.4f, 1.f, 0.4f, 1.f}, "Co-op: %s", link_hint);
   ImGui::End();
@@ -249,6 +254,28 @@ void DrawSideSection() {
     }
   }
   if (!st.last.empty()) ImGui::TextWrapped("  %s", st.last.c_str());
+
+  // 0.11.0: Elizabeth. Each game has its own; what each one throws is told to the other PC.
+  const game::liz::Status lz = game::liz::GetStatus();
+  ImGui::Text("Elizabeth");
+  if (!lz.readable) {
+    ImGui::TextDisabled("  Her throws cannot be read in this game version (see the log)");
+  } else {
+    char dist[48] = "";
+    if (lz.own_there && lz.own_dist >= 0.f) std::snprintf(dist, sizeof(dist), ", %.0f units from you", lz.own_dist);
+    ImGui::Text("  Yours: %s%s%s  |  throws offered %u, caught %u, missed %u", lz.own_there ? "here" : "not here",
+                lz.own_busy ? ", throwing" : "", dist, lz.own_throws[1], lz.own_throws[2], lz.own_throws[3]);
+    if (!lz.own_line.empty() && tick - lz.own_tick < 20000) ImGui::Text("  %s", lz.own_line.c_str());
+  }
+  if (st.connected) {
+    if (!lz.other_known)
+      ImGui::TextDisabled("  The other player's: not told yet (a mod before 0.11.0 does not tell)");
+    else
+      ImGui::Text("  The other player's: %s%s  |  throws offered %u, caught %u, missed %u",
+                  lz.other_there ? "with them" : "not there", lz.other_busy ? ", throwing" : "", lz.other_throws[1],
+                  lz.other_throws[2], lz.other_throws[3]);
+    if (!lz.other_line.empty() && tick - lz.other_tick < 20000) ImGui::Text("  %s", lz.other_line.c_str());
+  }
 }
 
 void DrawPlayerTab() {

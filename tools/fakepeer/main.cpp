@@ -97,6 +97,10 @@
 //   lines). Join mode remembers every hit the host has not answered, sends those again after a
 //   rejoin ("resent" lines), and marks the copies dead whose ids the roster does not list.
 //
+// 0.11.0 Elizabeth (either mode): with --toss-every <s> our fake Elizabeth is there (Companion
+//   twice a second) and throws every s seconds: Offered, then 1 s later Caught (salts +75,
+//   health +400, ammo) or, every third throw, Lost. Both modes print what the other PC's
+//   Elizabeth does ("liz" lines, and the line the overlay would show).
 // 0.11.0 behaviour (protocol 9 fields):
 //   host mode announces each fake enemy with a spawner, the way a real host reads it from the
 //   pawn: level "DCLA_FAKE_Wave1", spawner "XAIRandomAppearanceGroupSpawner_<idx % 2>", and its
@@ -129,6 +133,7 @@
 #include <algorithm>
 
 #include "core/version.h"
+#include "game/liz.h"
 #include "game/lobby.h"
 #include "game/money.h"
 #include "game/resume.h"
@@ -160,7 +165,9 @@ void Usage() {
       "         --away <s> (join, with --drop-after: stay away s seconds, then Rejoin)\n"
       "         --repeat-every <n> (join, with --shoot: every n-th hit is sent twice)\n"
       "0.11.0:  --friendly <n> (host: n enemies after the client's are the host's allies)\n"
-      "         --no-spawner (host: announce enemies without their spawner, like 0.10.0)");
+      "         --no-spawner (host: announce enemies without their spawner, like 0.10.0)\n"
+      "         --toss-every <s> (either: our Elizabeth throws salts, health, ammo in turn; every\n"
+      "         third one is missed)");
 }
 
 // ---- protocol 8: the players' own side --------------------------------------------------------
@@ -182,6 +189,7 @@ struct SideOpts {
   int ask_after = 0;
   std::string name;
   int ready_after = -1;
+  int toss_every = 0;  // 0.11.0: our fake Elizabeth throws every n seconds (0 = she is not there)
 };
 
 bool ParsePlace(const std::string& text, it::game::lobby::Where& out) {
@@ -241,6 +249,8 @@ class SideSim {
       next_melee_ = o_.melee_every ? now + 3000 + static_cast<ULONGLONG>(o_.melee_every) * 1000 : 0;
       next_cast_ = o_.cast_every ? now + 3000 + static_cast<ULONGLONG>(o_.cast_every) * 1000 : 0;
       next_earn_ = o_.earn_every ? now + static_cast<ULONGLONG>(o_.earn_every) * 1000 : 0;
+      next_toss_ = o_.toss_every ? now + static_cast<ULONGLONG>(o_.toss_every) * 1000 : 0;
+      next_companion_ = now;
       asked_ = false;
       ready_ = false;
       SendPlayer();
@@ -253,6 +263,10 @@ class SideSim {
       SendMoney(0);
       if (hosting_ && own_.kind == p::PlaceKind::Arena) SendGoing();
     }
+    // 0.11.0: our fake Elizabeth (--toss-every): where she is, and a throw every n seconds in the
+    // order salts, health, ammo; every third one is missed. Each throw: Offered, then 1 s later
+    // Caught (with what it gave) or Lost.
+    Elizabeth(now, now_ms);
     // What the other PC says.
     for (const auto& m : it::net::TakeSide()) {
       const auto type = p::PeekType(m.data(), m.size());
@@ -354,6 +368,69 @@ class SideSim {
         std::printf("action the other player fired %u shots (%u in all)\n", fires_seen_ - fires_reported_, fires_seen_);
         fires_reported_ = fires_seen_;
       }
+    }
+  }
+
+  void Elizabeth(ULONGLONG now, uint32_t now_ms) {
+    namespace p = it::net::proto;
+    namespace liz = it::game::liz;
+    for (const auto& m : it::net::TakeCompanion()) {
+      const auto type = p::PeekType(m.data(), m.size());
+      if (type == p::Type::Companion) {
+        p::Companion c;
+        if (!p::Decode(m.data(), m.size(), c)) continue;
+        const bool there = (c.flags & p::kCompanionThere) != 0;
+        ++companions_seen_;
+        if (there != other_liz_there_ || companions_seen_ == 1) {
+          other_liz_there_ = there;
+          std::printf("liz    the other player's Elizabeth is %s\n", there ? "there" : "not there");
+        }
+      } else if (type == p::Type::Toss) {
+        p::Toss t;
+        if (!p::Decode(m.data(), m.size(), t)) continue;
+        const char* stage = t.stage == p::TossStage::Offered ? "offered" : t.stage == p::TossStage::Caught ? "caught" : "lost";
+        const std::string plus = t.stage == p::TossStage::Caught && t.amount > 0 ? " (+" + std::to_string(t.amount) + ")" : "";
+        std::printf("liz    the other player's Elizabeth: throw %u %s %s%s\n", t.seq, liz::KindName(t.kind), stage,
+                    plus.c_str());
+        const std::string line = liz::OtherLine(t);
+        if (!line.empty()) std::printf("liz    line: %s\n", line.c_str());
+      }
+    }
+    if (!o_.toss_every) return;
+    if (now >= next_companion_) {
+      next_companion_ = now + 500;
+      p::Companion c;
+      c.time_ms = now_ms;
+      c.flags = static_cast<uint8_t>(p::kCompanionThere | (toss_open_ ? p::kCompanionBusy : 0));
+      c.section = 0;
+      it::net::SendGame(p::Encode(c), false);
+    }
+    if (toss_open_ && now >= toss_end_) {
+      toss_open_ = false;
+      p::Toss t;
+      t.seq = toss_seq_;
+      t.kind = toss_kind_;
+      const bool missed = toss_seq_ % 3 == 0;
+      t.stage = missed ? p::TossStage::Lost : p::TossStage::Caught;
+      t.amount = missed ? 0 : toss_kind_ == p::TossKind::Salts ? 75 : toss_kind_ == p::TossKind::Health ? 400 : 0;
+      t.time_ms = now_ms;
+      it::net::SendGame(p::Encode(t), true);
+      std::printf("liz    sent: throw %u %s %s\n", t.seq, liz::KindName(t.kind), missed ? "lost" : "caught");
+    }
+    if (next_toss_ && now >= next_toss_ && !toss_open_) {
+      next_toss_ = now + static_cast<ULONGLONG>(o_.toss_every) * 1000;
+      static const p::TossKind kinds[] = {p::TossKind::Salts, p::TossKind::Health, p::TossKind::Ammo};
+      toss_kind_ = kinds[toss_seq_ % 3];
+      ++toss_seq_;
+      toss_open_ = true;
+      toss_end_ = now + 1000;
+      p::Toss t;
+      t.seq = toss_seq_;
+      t.kind = toss_kind_;
+      t.stage = p::TossStage::Offered;
+      t.time_ms = now_ms;
+      it::net::SendGame(p::Encode(t), true);
+      std::printf("liz    sent: throw %u %s offered\n", t.seq, liz::KindName(t.kind));
     }
   }
 
@@ -462,6 +539,10 @@ class SideSim {
   uint8_t host_mode_ = 0;
   bool was_connected_ = false, moved_ = false, asked_ = false, ready_ = false;
   ULONGLONG session_start_ = 0, next_fire_ = 0, next_reload_ = 0, next_melee_ = 0, next_cast_ = 0, next_earn_ = 0;
+  ULONGLONG next_toss_ = 0, next_companion_ = 0, toss_end_ = 0;  // 0.11.0: our fake Elizabeth
+  uint32_t toss_seq_ = 0, companions_seen_ = 0;
+  bool toss_open_ = false, other_liz_there_ = false;
+  it::net::proto::TossKind toss_kind_ = it::net::proto::TossKind::Unknown;
   ULONGLONG follow_at_ = 0, next_report_ = 0;
   std::string follow_arena_;
   uint32_t money_seq_ = 0, fires_sent_ = 0, fires_seen_ = 0, fires_reported_ = 0;
@@ -567,6 +648,7 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--no-spawner")) no_spawner = true;
     else if (!std::strcmp(argv[i], "--name") && i + 1 < argc) side_opts.name = argv[++i];
     else if (!std::strcmp(argv[i], "--ready-after") && i + 1 < argc) side_opts.ready_after = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--toss-every") && i + 1 < argc) side_opts.toss_every = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--place") && i + 1 < argc) {
       it::game::lobby::Where w;
       side_opts.place = argv[++i];
