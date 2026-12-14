@@ -47,6 +47,14 @@ DWORD WINAPI InitThread(LPVOID) {
   // Network thread (idle until Host/Join from the overlay). The peer must run the same exe.
   net::SetLogger(&NetLog);
   if (!net::Start({core::kModVersion, st.exe_hash})) LOG_ERROR("Net: failed to start");
+  {
+    // 0.11.0: how long a joiner tries again by itself after its link dropped ([Net]
+    // AutoReconnect, seconds; 0 = never, Rejoin in the lobby panel still works).
+    const UINT secs = GetPrivateProfileIntW(L"Net", L"AutoReconnect", 60,
+                                            (core::paths::SelfDir() + L"\\InfiniteTogether.ini").c_str());
+    net::SetAutoReconnect(secs > 600 ? 60 : secs);  // "-1" reads as a huge number: taken as a typo
+    LOG_INFO("Net: a dropped link is tried again for %u s", net::AutoReconnect());
+  }
 
   game::StartSampler();  // finds GNames/GObjects and samples the player (read-only)
 

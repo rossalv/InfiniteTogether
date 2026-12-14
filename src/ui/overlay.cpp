@@ -115,7 +115,35 @@ void DrawBadge() {
       std::snprintf(wave_hint, sizeof(wave_hint),
                     "Your wave %d is running. The other player's is not: they have to start it", own.wave);
   }
-  if (!mismatch && !startup && !notice && !follow && !wave_hint[0]) return;
+  // 0.11.0: the link. While it is down, say what happens with it; for a moment after it came
+  // back, say that the session went on.
+  char link_hint[200] = "";
+  bool link_bad = false;
+  {
+    static uint32_t seen_session = 0;
+    static ULONGLONG back_tick = 0;
+    const net::Status ns = net::GetStatus();
+    if (ns.phase == net::Phase::Connected && ns.session != seen_session) {
+      seen_session = ns.session;
+      back_tick = ns.resumed ? tick : 0;
+    }
+    if (ns.phase != net::Phase::Connected && ns.down_ms > 0) {
+      link_bad = true;
+      if (ns.hosting)
+        std::snprintf(link_hint, sizeof(link_hint),
+                      "The other player's link dropped (%u s ago). Waiting for them; your fight goes on",
+                      ns.down_ms / 1000);
+      else if (ns.reconnecting)
+        std::snprintf(link_hint, sizeof(link_hint), "Link lost. Connecting again (try %d, %u s left)...",
+                      ns.retry + 1, ns.retry_left_ms / 1000);
+      else
+        std::snprintf(link_hint, sizeof(link_hint),
+                      "Link lost. Press F8 and Rejoin (Net tab) to go on where you were");
+    } else if (back_tick && tick - back_tick < 8000) {
+      std::snprintf(link_hint, sizeof(link_hint), "Connected again: the session continues");
+    }
+  }
+  if (!mismatch && !startup && !notice && !follow && !wave_hint[0] && !link_hint[0]) return;
   ImGui::SetNextWindowPos({10, 10});
   ImGui::SetNextWindowBgAlpha(0.6f);
   ImGui::Begin("##it_badge", nullptr,
@@ -129,6 +157,8 @@ void DrawBadge() {
   if (notice) ImGui::TextColored({1.f, 0.8f, 0.3f, 1.f}, "Co-op: %s", side.notice.c_str());
   if (follow) ImGui::Text("Co-op: %s", side.follow.c_str());
   if (wave_hint[0]) ImGui::TextColored({1.f, 0.8f, 0.3f, 1.f}, "Co-op: %s", wave_hint);
+  if (link_hint[0])
+    ImGui::TextColored(link_bad ? ImVec4{1.f, 0.8f, 0.3f, 1.f} : ImVec4{0.4f, 1.f, 0.4f, 1.f}, "Co-op: %s", link_hint);
   ImGui::End();
 }
 
@@ -326,6 +356,20 @@ void DrawPlayerTab() {
                   cs.hits_applied, cs.deaths_sent, cs.kills_by_client, cs.fire_blocked);
     else
       ImGui::TextUnformatted("Combat: off (not connected)");
+    // 0.11.0: a dropped link (game/resume.h).
+    if (cs.role == "host" && cs.link_waiting)
+      ImGui::TextColored(ImVec4(1.f, 0.8f, 0.2f, 1.f),
+                         "  Link down: your enemies keep their numbers for the other player for %u s more",
+                         cs.keep_left_ms / 1000);
+    if (cs.role == "client" && cs.link_waiting)
+      ImGui::TextColored(ImVec4(1.f, 0.8f, 0.2f, 1.f),
+                         "  Link down: the host's enemies stand still here for up to %u s more; your hits are kept "
+                         "for the host (%u so far)", cs.keep_left_ms / 1000, cs.hits_owed);
+    if (cs.role == "host" && cs.resumes > 0)
+      ImGui::TextDisabled("  Link picked up again %u time(s) | hits that came twice: %u", cs.resumes, cs.hits_repeated);
+    if (cs.role == "client" && cs.resumes > 0)
+      ImGui::TextDisabled("  Link picked up again %u time(s) | hits sent again: %u | enemies that died meanwhile: %u",
+                          cs.resumes, cs.hits_resent, cs.roster_died);
     if (cs.role == "client" && cs.wave > 0)
       ImGui::Text("  Host's wave %d: %s, %d enemies left", cs.wave,
                   cs.wave_phase == 1 ? "fighting" : cs.wave_phase == 2 ? "cleared" : "-", cs.wave_left);
@@ -559,6 +603,23 @@ void DrawHostJoin(const net::Status& st) {
   ImGui::BeginDisabled(st.phase == net::Phase::Idle);
   if (ImGui::Button("Disconnect")) net::Disconnect();
   ImGui::EndDisabled();
+  // 0.11.0: a dropped link. The joiner goes back to the same host as the same player; while
+  // the mod is still trying by itself the button only saves the wait.
+  if (st.down_ms > 0 && st.phase != net::Phase::Connected) {
+    if (st.hosting) {
+      ImGui::TextColored(kYellow, "The other player's link dropped %u s ago. Their place is kept: they can join "
+                         "again without anything starting over.", st.down_ms / 1000);
+    } else {
+      if (ImGui::Button("Rejoin")) net::Rejoin();
+      ImGui::SameLine();
+      if (st.reconnecting)
+        ImGui::TextColored(kYellow, "Link lost %u s ago: trying again by itself (try %d, %u s left)",
+                           st.down_ms / 1000, st.retry + 1, st.retry_left_ms / 1000);
+      else
+        ImGui::TextColored(kYellow, "Link lost %u s ago: Rejoin goes back to %s:%u as the same player",
+                           st.down_ms / 1000, st.last_host.c_str(), st.last_port);
+    }
+  }
 }
 
 void DrawNetTab() {
@@ -578,6 +639,16 @@ void DrawNetTab() {
   if (ImGui::Button("Open the lobby panel")) OpenLobbyByHand();
   ImGui::TextDisabled("Host listens on all interfaces (Windows may ask to allow the game "
                       "through the firewall once).");
+  {
+    int secs = static_cast<int>(net::AutoReconnect());
+    ImGui::SetNextItemWidth(90);
+    if (ImGui::InputInt("seconds: after a dropped link, try again by itself this long (0 = never)", &secs, 0)) {
+      secs = secs < 0 ? 0 : (secs > 600 ? 600 : secs);
+      net::SetAutoReconnect(static_cast<uint32_t>(secs));
+      if (!WritePrivateProfileStringW(L"Net", L"AutoReconnect", std::to_wstring(secs).c_str(), IniPath().c_str()))
+        LOG_WARN("Net: could not save AutoReconnect");
+    }
+  }
   ImGui::Separator();
 
   if (st.phase == net::Phase::Connected || st.phase == net::Phase::Handshake) {
@@ -586,6 +657,8 @@ void DrawNetTab() {
     ImGui::Text("Ping: %u ms   state packets sent %u / received %u", st.ping_ms, st.sent,
                 st.received);
   }
+  if (st.phase == net::Phase::Connected && st.resumed)
+    ImGui::TextDisabled("This session continues the one before the link dropped (session %u).", st.session);
   if (st.phase == net::Phase::Connected) {
     if (!st.has_remote) {
       ImGui::TextUnformatted("Other player: (no state yet)");

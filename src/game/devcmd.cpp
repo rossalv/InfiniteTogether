@@ -475,6 +475,22 @@ void Run(const std::string& line, const PlayerSnapshot& s) {
     net::Join(w[1], static_cast<uint16_t>(w.size() > 2 ? std::atoi(w[2].c_str()) : net::kDefaultPort));
   } else if (w[0] == "disconnect") {
     net::Disconnect();
+  } else if (w[0] == "droplink") {  // tests (0.11.0): the link dies without a goodbye
+    net::TestDropLink();
+  } else if (w[0] == "rejoin") {
+    net::Rejoin();
+  } else if (w[0] == "autoreconnect" && w.size() > 1) {
+    net::SetAutoReconnect(static_cast<uint32_t>(std::max(0, std::atoi(w[1].c_str()))));
+    LOG_INFO("[dev] a dropped link is tried again for %u s", net::AutoReconnect());
+  } else if (w[0] == "link") {
+    const net::Status n = net::GetStatus();
+    const combat::Status c = combat::GetStatus();
+    LOG_INFO("[dev] link: %s (%s) | session %u%s | down %u ms%s, try %d, %u ms left | combat %s%s, %u ms kept "
+             "| resumes %u, hits owed %u, resent %u, repeated %u, died while away %u",
+             net::PhaseName(n.phase), n.detail.c_str(), n.session, n.resumed ? " (continues the one before)" : "",
+             n.down_ms, n.reconnecting ? " (trying again)" : "", n.retry, n.retry_left_ms, c.role.c_str(),
+             c.link_waiting ? " (waiting for the link)" : "", c.keep_left_ms, c.resumes, c.hits_owed, c.hits_resent,
+             c.hits_repeated, c.roster_died);
   } else if (w[0] == "console") {
     CmdConsole(line, s);
   } else if (w[0] == "god") {
