@@ -65,6 +65,9 @@
 #   allies     0.11.0: the host announces every enemy with its spawner and rank there; one enemy
 #              is the host's ally (kEnemyFriendly): the join is told, never owns it, and the host
 #              never gives it away; --no-spawner announces them as 0.10.0 did
+#   skyline    0.11.0: each side's player rides a skyline, falls and lands (--rail): the other
+#              side sees every change (rail, air, ground); enemies #2 and #3 ride (--riding 2):
+#              the join is told, and for #2, which it owns, its OwnedStates say its copy rides
 #
 # Environment: IT_PAIR_ARCH (i686 = the game's bitness, default; or x86_64), IT_PAIR_PORT
 # (default 7777), FAKEPEER (a fakepeer.exe to use; default: the one check.sh fakepeer builds,
@@ -75,7 +78,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 SCENARIOS=(connect wave ownership restart death request hostrequest gait nogait section player wavewait
            actions money moneymatch moneysep lobby going ask reject
-           resume resumekill hostdrop repeat leave full allies liz)
+           resume resumekill hostdrop repeat leave full allies liz skyline)
 ARCH="${IT_PAIR_ARCH:-i686}"
 PORT="${IT_PAIR_PORT:-7777}"
 FP="${FAKEPEER:-$OUT/fakepeer/$ARCH/fakepeer.exe}"
@@ -207,6 +210,31 @@ sc_liz() {
   c=$(grep -nE "^liz    the other player's Elizabeth: throw 1 salts caught" "$J" | head -n1 | cut -d: -f1)
   expect_num "join: throw 1 offered before caught (lines $o, $c)" "$(( ${c:-0} > ${o:-0} ? 1 : 0 ))" -eq 1
   expect_num "join: throw 1 caught once" "$(cnt "$J" "^liz    the other player's Elizabeth: throw 1 salts caught")" -eq 1
+}
+
+sc_skyline() {
+  # #1 and #2 are the client's (#1 stands; #2 circles and rides); #3 rides at the host.
+  run_pair 24 18 --enemies "$WAVE" --target-client 2 --riding 2 --rail 2 -- --rail 3 || return 0
+  expect_rc 0 0
+  expect "$J" '^move   the other player rides a skyline \(physics 255\)$' "join: the host rides a skyline"
+  expect "$J" '^move   the other player is in the air \(physics 2\)$' "join: the host falls off it"
+  expect "$J" '^move   the other player is on the ground \(physics 1\)$' "join: the host lands"
+  expect "$H" '^move   the other player rides a skyline \(physics 255\)$' "host: the join rides a skyline"
+  expect "$H" '^move   the other player is in the air \(physics 2\)$' "host: the join falls off it"
+  expect_num "join: the host's rides seen more than once" "$(cnt "$J" '^move   the other player rides a skyline')" -ge 2
+  # Order: rail, then air, then ground (the first of each after the first rail).
+  local r a g
+  r=$(grep -nE '^move   the other player rides a skyline' "$J" | head -n1 | cut -d: -f1)
+  a=$(grep -nE '^move   the other player is in the air' "$J" | head -n1 | cut -d: -f1)
+  g=$(awk -v r="${r:-0}" 'NR > r && /^move   the other player is on the ground/ {print NR; exit}' "$J")
+  expect_num "join: rail ($r) before air ($a) before ground ($g)" "$(( ${r:-0} < ${a:-0} && ${a:-0} < ${g:-0} ? 1 : 0 ))" -eq 1
+  expect "$J" '^riding #2 rides a skyline at z [0-9-]+ \(ours\)$' "join: #2 (ours) rides"
+  expect "$J" '^riding #3 rides a skyline at z ' "join: #3 (the host's) rides"
+  expect "$J" '^riding #3 is off the skyline' "join: #3 gets off again"
+  expect_none "$J" '^riding #[145] ' "join: no other enemy rides"
+  expect "$H" '^riding #2 \(client-driven\): the client.s copy rides a skyline$' "host: the client's copy of #2 rides"
+  expect "$H" '^riding #2 \(client-driven\): the client.s copy is off the skyline$' "host: and gets off"
+  expect_none "$J" '^owner  #2 back to the host' "join keeps #2 while it rides"
 }
 
 sc_allies() {

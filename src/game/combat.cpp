@@ -28,6 +28,7 @@
 #include "game/ident.h"
 #include "game/interp.h"
 #include "game/killers.h"
+#include "game/rails.h"
 #include "game/kismet.h"
 #include "game/resume.h"
 #include "game/sections.h"
@@ -79,6 +80,8 @@ struct Resolved {
   Prop faction_id, mes_id;                    // XPawn.FactionID / MesmerizedFactionID (ByteProperty)
   Prop mes_level;                             // XPawn.CurrentMesmerizedLevel (FloatProperty)
   Prop state_flags;                           // XPawn.PawnStateFlags (8 bytes; bit 55 = EPS_Suiciding)
+  Prop physics, base;                         // Actor.Physics / Actor.Base (optional: skyline riders)
+  std::vector<std::string> physics_names;     // Engine.Actor.EPhysics by value (empty = not read)
 } r;
 
 bool BoolMask(uintptr_t cls, const char* name, Prop& p, uint32_t& mask) {
@@ -148,6 +151,13 @@ bool Resolve() {
     if (!rf::FindProp(x.xpawn, "PawnStateFlags", x.state_flags) || x.state_flags.elem_size != 8) x.state_flags = {};
   }
   if (actor && (!rf::FindProp(actor, "Owner", x.owner) || x.owner.type != "ObjectProperty")) x.owner = {};
+  if (actor && (!rf::FindProp(actor, "Physics", x.physics) || x.physics.type != "ByteProperty")) x.physics = {};
+  if (actor && (!rf::FindProp(actor, "Base", x.base) || x.base.type != "ObjectProperty")) x.base = {};
+  if (const uintptr_t e = obj::FindByPath("Engine.Actor.EPhysics", "Enum")) {  // UEnum.Names, docs/offsets.md
+    ue::TArrayRaw names{};
+    if (core::SafeRead(e + 0x2C, names) && names.data && names.num && names.num <= 64 && names.max >= names.num)
+      for (uint32_t i = 0; i < names.num; ++i) x.physics_names.push_back(ue::names::Get(ue::RI32(names.data + i * 8u)));
+  }
   if (!props) {
     LOG_WARN("[combat] reflection lookup failed (try %d): combat sync disabled for now", tries);
     return false;
@@ -238,6 +248,20 @@ Origin OriginOf(uintptr_t pawn) {
   return Origin{};
 }
 
+// 0.11.0: the pawn rides a skyline or hangs from a hook (game/rails.h): by its physics value's
+// name, or by what it hangs from. Such an enemy stays with the host (its copy is only placed).
+bool Riding(uintptr_t pawn) {
+  if (r.physics.offset > 0) {
+    const uint8_t ph = Field<uint8_t>(pawn, r.physics);
+    if (ph < r.physics_names.size() && rails::RideOf(r.physics_names[ph])) return true;
+  }
+  if (r.base.offset > 0) {
+    const uintptr_t base = Field<uintptr_t>(pawn, r.base);
+    if (base && obj::IsValid(base) && rails::RideOf(obj::NameOf(base), true)) return true;
+  }
+  return false;
+}
+
 // 0.11.0: whose side a pawn is on now (game/foe.h). Cheap: a few guarded reads.
 foe::Sample FoeOf(uintptr_t pawn) {
   foe::Sample s;
@@ -264,6 +288,7 @@ struct Enemy {
   uint16_t rank = 0;      // n-th enemy of that spawner
   uint8_t faction = 255;  // FactionID when first seen
   bool friendly = false;  // the host player's ally right now (possessed, or a tear's): kEnemyFriendly
+  bool riding = false;    // on a skyline or a hook (here, or the client's copy that leads it): kEnemyRiding
   float health_max = 0;
   bool alive = true;
   bool targets_client = false;  // Phase 6: given to the client player (see kEnemyTargetsClient)
@@ -277,6 +302,7 @@ struct Enemy {
   float owned_vel[3] = {};
   proto::Gait owned_gait;     // protocol 7: how the client's copy walks
   bool owned_crouched = false;
+  bool owned_riding = false;  // 0.11.0: the client's copy rides a skyline
   int owned_section = -1;
   ULONGLONG owned_at = 0;  // GetTickCount64 of the newest report (0 = none for this owner)
   // Not dead yet: its pawn vanished (not killed) at this time. Held ~1 s to tell a wave restart
@@ -922,6 +948,13 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
                                                  : "an enemy again");
     }
     if (e.friendly) en.flags |= proto::kEnemyFriendly;
+    // 0.11.0: a skyline rider (ours, or the client's copy that leads it) stays with the host.
+    const bool riding = led_by_client ? e.owned_riding : Riding(e.ref.ptr);
+    if (riding != e.riding) {
+      e.riding = riding;
+      SetLast("enemy #%u %s", e.id, riding ? "rides a skyline: it stays with the host" : "is off the skyline");
+    }
+    if (e.riding) en.flags |= proto::kEnemyRiding;
     // A health drop the client's hits do not explain is the host's (or the world's) doing.
     if (e.prev_health >= 0.f && health < e.prev_health - 0.5f && now - e.hit_by_client > 400)
       e.hit_by_host = now;
@@ -944,7 +977,8 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
       a.since_ms = live[i]->target_since;
       a.last_hit_by_host_ms = live[i]->hit_by_host;
       a.last_hit_by_client_ms = live[i]->hit_by_client;
-      a.pinned = live[i]->friendly || (entries[i].flags & proto::kEnemyRiding);
+      a.pinned = live[i]->friendly;
+      a.keep = live[i]->riding;
       in.push_back(a);
     }
     assign::Players pl;
@@ -1272,6 +1306,7 @@ void HandleClientMessages(uintptr_t pc, const std::string& map) {
         std::memcpy(e->owned_vel, o.vel, sizeof(o.vel));
         e->owned_gait = o.gait;
         e->owned_crouched = (o.flags & proto::kEnemyCrouched) != 0;
+        e->owned_riding = (o.flags & proto::kEnemyRiding) != 0;
         e->owned_section = o.section;
         e->owned_at = now;
       }
@@ -1367,6 +1402,7 @@ struct Copy {  // sampler thread
   float vel[3] = {};  // the host's Actor.Velocity for it (copy animation)
   proto::Gait gait;   // protocol 7: how the host's enemy walks, whether it crouches, its section
   bool crouched = false;
+  bool riding = false;  // 0.11.0: it rides a skyline on the host (kEnemyRiding): only placed here
   int section = -1;
   Interp track;       // host positions on the host's clock (EnemyStates.time_ms)
   std::string archetype;
@@ -1427,6 +1463,7 @@ struct Drive {
   float vel[3] = {};
   proto::Gait gait;
   bool crouched = false;
+  bool riding = false;  // 0.11.0
   int section = -1;
   Interp track;
 };
@@ -1925,6 +1962,10 @@ void ClientFrame() {
       // A copy that fights us turns to aim at us itself; only the held ones copy the yaw.
       const int moved_to = MoveCopy(p, d.id, loc, section, crouch, d.targets_client ? nullptr : &yaw);
       if (d.targets_client) continue;
+      if (d.riding) {  // 0.11.0: on a skyline on the host: placed along it, no steps on the ground
+        Stand(p, now);
+        continue;
+      }
       if (moved_to >= 0) {
         WriteVelocity(p, d.vel);                              // CopyMode 1
         Steer(p, loc, d.vel, yaw, d.gait, now, moved_to);     // CopyMode 2
@@ -2153,6 +2194,7 @@ void HandleHostMessages(const std::string& map) {
           std::memcpy(c.vel, e.vel, sizeof(c.vel));
           c.gait = e.gait;
           c.crouched = (e.flags & proto::kEnemyCrouched) != 0;
+          c.riding = (e.flags & proto::kEnemyRiding) != 0;
           c.section = e.section;
           Pose pose;
           std::memcpy(pose.loc, e.loc, sizeof(pose.loc));
@@ -2267,6 +2309,7 @@ void SendOwned() {
     o.section = gait::WireSection(walk.section);
     sections::See(walk.section);
     if (walk.crouched) o.flags |= proto::kEnemyCrouched;
+    if (Riding(p)) o.flags |= proto::kEnemyRiding;
     os.enemies.push_back(o);
     if (os.enemies.size() == proto::kMaxEnemiesPerPacket) flush();
   }
@@ -2431,6 +2474,7 @@ void ClientTick(const PlayerSnapshot& s, bool has_pawn, uint32_t session, bool c
     std::memcpy(d.vel, c.vel, sizeof(d.vel));
     d.gait = c.gait;
     d.crouched = c.crouched;
+    d.riding = c.riding;
     d.section = c.section;
     d.track = c.track;
     drive.push_back(d);

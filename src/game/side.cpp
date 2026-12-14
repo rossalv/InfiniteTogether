@@ -1548,6 +1548,11 @@ MeleeClip GetMeleeClip() {
   std::lock_guard lock(g_mu);
   return g_melee_clip;
 }
+bool BodyClipUsable(uintptr_t set, int32_t clip) {
+  if (!r.ok || clip <= 0 || !obj::IsValid(set)) return false;
+  const uintptr_t body = obj::FindByPath(kBodySet);
+  return SameRig(set, body) && SetWithClip({set}, clip) == set;
+}
 
 uint8_t MoneyMode() { return g_money_mode; }
 void SetMoneyMode(uint8_t m) {

@@ -19,6 +19,7 @@
 #include "game/gait.h"
 #include "game/game_thread.h"
 #include "game/interp.h"
+#include "game/rails.h"
 #include "game/sections.h"
 #include "game/side.h"
 #include "net/net.h"
@@ -64,6 +65,18 @@ enum Gait { kIdle, kWalk, kRun, kSprint, kGaits };
 constexpr const char* kClips[kGaits] = {"IdleBase_untitled", "WalkFwd_untitled", "RunFwd_untitled",
                                         "SprintFwd_untitled"};
 constexpr const char* kGaitNames[kGaits] = {"idle", "walk", "run", "sprint"};
+// 0.11.0 (game/rails.h): held poses, in Anim::gait after the gaits. The hang is the T-bar's only
+// full-body loop (riding idles are additive and no base pose); the fall loop is in the walking
+// set itself. Both sets are made for the body's rig and loaded in the hub and every arena
+// (docs/recon/classes_0.11.0.md, "Animation clips"), checked again by side::BodyClipUsable.
+enum { kPoseHang = 10, kPoseFall = 11 };
+constexpr const char* kSkylineSet = "GenMale_Unarmed_Animations.GenMale_UA_SkyLine_AnimSet";
+constexpr const char* kHangClip = "Tbar_StoppedIdle_untitled";
+constexpr const char* kFallClip = "Falling_Controlled_Base_untitled";
+const char* GaitName(int gait) {
+  if (gait >= 0 && gait < kGaits) return kGaitNames[gait];
+  return gait == kPoseHang ? "hang (skyline)" : gait == kPoseFall ? "fall" : "?";
+}
 // Ground speed (units/s) at which each moving clip's feet don't slide, at play rate 1.
 // Measured 2026-12-11 with the foot probe (planted foot in component space, CL 29795):
 // WalkFwd ~185, RunFwd ~420, SprintFwd ~580.
@@ -133,6 +146,10 @@ struct Anim {
   int est_n[4]{};
   float pelvis_min[2]{}, pelvis_max[2]{};
   uint32_t est_log_ms{};
+  // 0.11.0: a held pose while the other player rides a skyline or is in the air.
+  rails::PoseFilter pose_filter;
+  rails::Pose pose{rails::Pose::Ground};
+  bool hang_bad{}, fall_bad{};  // the clip did not play on this body: not tried again
 };
 
 // What the other player holds and does, shown on its puppet (game thread). The gun is the
@@ -187,6 +204,10 @@ uint32_t g_serial = 0;    // game thread
 uint32_t g_walk_gen = 0;  // game thread: only the newest walk test may move the puppet
 Interp g_track;           // game thread
 uint32_t g_track_recv = 0;
+uint8_t g_remote_move = 0;  // game thread: the other player's proto::State.move (0.11.0)
+// 0.11.0: the held poses' clips (sampler thread resolves, game thread plays; 0/-1 = not usable).
+std::atomic<uintptr_t> g_hang_set{0};
+std::atomic<int32_t> g_hang_clip{-1}, g_fall_clip{-1};
 
 void SetLast(const std::string& s) {
   {
@@ -518,7 +539,7 @@ void Publish() {
   g_status.anim.clear();
   if (alive && current.anim.node && current.anim.gait >= 0) {
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%s x%.2f at %.0f u/s", kGaitNames[current.anim.gait],
+    std::snprintf(buf, sizeof(buf), "%s x%.2f at %.0f u/s", GaitName(current.anim.gait),
                   current.anim.rate, std::hypot(current.anim.vel[0], current.anim.vel[1]));
     g_status.anim = buf;
   }
@@ -751,16 +772,24 @@ float SeqLength(uintptr_t node) {
 
 // Switches the node to a gait's clip, keeping the step phase between moving clips (each
 // cycle is two steps; assumed to start on the same foot).
+bool SetClipOn(Anim& a, int32_t name, float rate, bool keep_phase);
 bool SetGait(Anim& a, int gait, float rate) {
+  if (!SetClipOn(a, g_clip_name[gait], rate, a.gait > kIdle && a.gait < kGaits && gait > kIdle)) return false;
+  a.gait = gait;
+  a.rate = rate;
+  return true;
+}
+// Plays clip `name` (an FName index; it must be in the component's AnimSets) in a loop.
+bool SetClipOn(Anim& a, int32_t name, float rate, bool keep_phase) {
   if (!obj::IsValid(a.node)) return false;
   float phase = 0;
-  if (a.gait > kIdle && gait > kIdle) {
+  if (keep_phase) {
     float t = 0;
     const float len = SeqLength(a.node);
     if (len > 0 && core::SafeRead(a.node + static_cast<uintptr_t>(r.node_time.offset), t))
       phase = std::fmod(std::max(t, 0.f) / len, 1.f);
   }
-  const int32_t clip[2] = {g_clip_name[gait], 0};
+  const int32_t clip[2] = {name, 0};
   call::Params sa(*r.set_anim);
   if (!sa.Set("Sequence", clip) || !call::Invoke(a.node, sa)) return false;
   const float len = SeqLength(a.node);
@@ -768,8 +797,6 @@ bool SetGait(Anim& a, int gait, float rate) {
   call::Params pa(*r.play_anim);
   if (!pa.Set("bLoop", 1u) || !pa.Set("InRate", rate) || !pa.Set("StartTime", phase * len) ||
       !call::Invoke(a.node, pa)) return false;
-  a.gait = gait;
-  a.rate = rate;
   return true;
 }
 
@@ -852,7 +879,7 @@ void ProbeFeet(Puppet& p, uint32_t now) {
     return;
   const int planted = f[0].z <= f[1].z ? 0 : 1;
   const float dt = static_cast<float>(now - a.prev_ms) / 1000.f;
-  if (a.prev_ms && planted == a.planted && dt > 0.f && dt < 0.1f && a.gait > kIdle && a.rate > 0.f &&
+  if (a.prev_ms && planted == a.planted && dt > 0.f && dt < 0.1f && a.gait > kIdle && a.gait < kGaits && a.rate > 0.f &&
       std::fabs(f[planted].z - f[1 - planted].z) > 4.f) {
     const float d = std::hypot(f[planted].x - a.foot[planted].x, f[planted].y - a.foot[planted].y);
     a.est_sum[a.gait] += d / dt / a.rate;
@@ -876,6 +903,34 @@ void ProbeFeet(Puppet& p, uint32_t now) {
       a.est_n[g] = 0;
     }
   }
+}
+
+bool EnsureSet(Puppet& p, uintptr_t set);
+
+// 0.11.0: the hang or fall clip on the body instead of a gait (game/rails.h). False if it cannot
+// be shown (not resolved, or the clip does not play on this body): the caller walks instead.
+bool ShowPose(Puppet& p, rails::Pose pose) {
+  Anim& a = p.anim;
+  const bool hang = pose == rails::Pose::Hang;
+  const int want = hang ? kPoseHang : kPoseFall;
+  if (a.gait == want) return true;
+  bool& bad = hang ? a.hang_bad : a.fall_bad;
+  const int32_t clip = hang ? g_hang_clip.load() : g_fall_clip.load();
+  const uintptr_t set = hang ? g_hang_set.load() : 0;
+  if (bad || clip <= 0 || (hang && !obj::IsValid(set))) return false;
+  p.gear.clip = 0;  // a held pose ends any one-shot clip
+  if (hang && !EnsureSet(p, set)) return false;  // no slot now: try again next frame
+  core::crash::last = "puppet.pose";
+  if (!SetClipOn(a, clip, 1.f, false)) {
+    bad = true;
+    a.gait = -1;  // whatever the node plays now, a gait goes back on below
+    LOG_WARN("Puppet: the %s clip did not play on the body; the stand-in walks instead", hang ? "hang" : "fall");
+    return false;
+  }
+  a.gait = want;
+  a.rate = 1.f;
+  Publish();
+  return true;
 }
 
 // Once per frame after the puppet was (or was not) moved: measure its ground speed and pick
@@ -905,6 +960,13 @@ void Animate(Puppet& p, uint32_t now) {
   }
   const float rate =
       gait == kIdle ? 1.f : std::clamp(speed / std::max(g_clip_speed[gait].load(), 1.f), 0.5f, 1.8f);
+  // 0.11.0: on a skyline or a hook, or in the air, the other player's body holds a pose.
+  const rails::Pose pose = p.net ? a.pose_filter.Step(g_remote_move, now) : rails::Pose::Ground;
+  if (pose != a.pose) {
+    a.pose = pose;
+    LOG_INFO("Puppet: the other player is %s", rails::PoseName(pose));
+  }
+  if (pose != rails::Pose::Ground && ShowPose(p, pose)) return;
   // A one-shot action clip plays to its end; only a swing keeps playing while the body moves.
   if (GearState& g = p.gear; g.clip) {
     const bool soft = g.clip != static_cast<int>(actions::Doing::Melee);
@@ -1098,6 +1160,7 @@ Played PlayClip(Puppet& p, actions::Doing what, uintptr_t set, int32_t clip, uin
   Anim& a = p.anim;
   GearState& g = p.gear;
   if (!a.node || !obj::IsValid(a.node) || clip <= 0 || !obj::IsValid(set)) return Played::NotNow;
+  if (a.gait == kPoseHang || a.gait == kPoseFall) return Played::NotNow;  // 0.11.0: a held pose wins
   core::crash::last = "puppet.clip";
   if (!EnsureSet(p, set)) return Played::NotNow;
   const int32_t name[2] = {clip, 0};
@@ -1484,6 +1547,7 @@ void DriveFromNet() {
   if (!why) {
     if (st.remote_recv_ms != g_track_recv) {
       g_track_recv = st.remote_recv_ms;
+      g_remote_move = rs.move;
       Pose in{{rs.loc[0], rs.loc[1], rs.loc[2]}, rs.rot[1] & 0xFFFF};
       in.section = to;
       g_track.Push(rs.time_ms, st.remote_recv_ms, in);
@@ -1641,6 +1705,43 @@ void RequestRemove() {
 bool FollowNet() { return g_follow; }
 void SetFollowNet(bool on) { g_follow = on; }
 
+// 0.11.0, sampler thread: the hang and fall clips, looked up again every 5 s while one is not
+// usable or its set went away with the map.
+void ResolvePoses() {
+  static ULONGLONG next = 0;
+  static bool said_hang = false, said_fall = false;
+  const ULONGLONG tick = GetTickCount64();
+  const bool hang_ok = g_hang_clip > 0 && obj::IsValid(g_hang_set);
+  if ((hang_ok && g_fall_clip > 0) || tick < next) return;
+  next = tick + 5000;
+  if (!hang_ok) {
+    g_hang_clip = -1;
+    g_hang_set = 0;
+    const uintptr_t set = obj::FindByPath(kSkylineSet, "MorphemeAnimSet");
+    const int32_t clip = set ? ue::names::IndexOf(kHangClip) : -1;
+    if (set && side::BodyClipUsable(set, clip)) {
+      g_hang_set = set;
+      g_hang_clip = clip;
+      LOG_INFO("Puppet: skyline pose ready: %s of %s", kHangClip, kSkylineSet);
+    } else if (set && !said_hang) {
+      said_hang = true;
+      LOG_WARN("Puppet: %s has no full-body %s for the body's rig (or it is not checked yet): no skyline pose",
+               kSkylineSet, kHangClip);
+    }
+  }
+  if (g_fall_clip <= 0) {
+    const uintptr_t loco = obj::FindByPath(kLocoSet, "MorphemeAnimSet");
+    const int32_t clip = loco ? ue::names::IndexOf(kFallClip) : -1;
+    if (loco && side::BodyClipUsable(loco, clip)) {
+      g_fall_clip = clip;
+      LOG_INFO("Puppet: fall pose ready: %s", kFallClip);
+    } else if (loco && !said_fall) {
+      said_fall = true;
+      LOG_WARN("Puppet: %s has no full-body %s (or it is not checked yet): no fall pose", kLocoSet, kFallClip);
+    }
+  }
+}
+
 void Tick(const PlayerSnapshot& s) {
   static bool loaded = false;
   if (!loaded) {
@@ -1673,6 +1774,7 @@ void Tick(const PlayerSnapshot& s) {
       default: break;
     }
   }
+  ResolvePoses();
   MaybeSpawnNetPuppet(s);
 }
 

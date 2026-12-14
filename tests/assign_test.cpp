@@ -262,6 +262,25 @@ int main() {
     as::Update(v, P(1000), t0 + 10);
     CHECK(AtClient(v) == 3 && v[0].to_client && !v[1].to_client);
   }
+  {
+    // Rule 8: a kept enemy (on a skyline) does not change hands either way, but counts.
+    std::vector<as::Enemy> v{E(1, 990, 0, false), E(2, 10, 0, true), E(3, 980), E(4, 970)};
+    v[0].keep = true;  // at the host, right next to the client
+    v[1].keep = true;  // at the client, right next to the host
+    as::Update(v, P(1000), t0);
+    CHECK(!v[0].to_client && v[1].to_client);
+    CHECK(AtClient(v) == 3);  // 4 alive: cap 3; #2 counts, so #3 and #4 fill it
+    // Kept and pinned (a possessed rider): it stays where it is until it is down.
+    v[1].pinned = true;
+    as::Update(v, P(1000), t0 + 5000);
+    CHECK(v[1].to_client);
+    v[1].keep = false;  // down again: now it comes back
+    as::Update(v, P(1000), t0 + 5010);
+    CHECK(!v[1].to_client);
+    // The client goes away: every enemy comes back, kept or not (rule 2).
+    as::Update(v, P(1000, false), t0 + 6000);
+    CHECK(AtClient(v) == 0);
+  }
   if (g_failed) return 1;
   std::puts("assign: all checks passed");
   return 0;

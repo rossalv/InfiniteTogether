@@ -6,6 +6,7 @@
 #include "ui/d3d11_hook.h"
 #include "ui/overlay.h"
 #include "game/puppet.h"
+#include "game/rails.h"
 #include "game/side.h"
 #include "game/sections.h"
 #include "game/devcmd.h"
@@ -26,6 +27,7 @@
 #include "core/safe_read.h"
 #include "net/net.h"
 #include "ue/mem.h"
+#include "ue/names.h"
 #include "ue/objects.h"
 #include "ue/reflection.h"
 #include "ue/ue.h"
@@ -46,6 +48,10 @@ struct Cache {
   Prop pawn, location, rotation;
   Prop base;  // Actor.Base (optional; offset 0 = not found)
   Prop section;  // Actor.XFloatingSectionIndex (optional)
+  Prop physics;  // Actor.Physics (optional, 0.11.0)
+  Prop crouched; // Pawn.bIsCrouched (optional, 0.11.0)
+  uint32_t crouched_mask = 0;
+  std::vector<std::string> physics_names;  // Engine.Actor.EPhysics, by value (empty = not read)
   uintptr_t pc = 0;
   uintptr_t pawn_class = 0;
   std::vector<Prop> stats;
@@ -83,6 +89,23 @@ bool SetupCache() {
     c.base = {};
   }
   if (!ue::reflection::FindProp(actor, "XFloatingSectionIndex", c.section)) c.section = {};
+  // 0.11.0: how the pawn moves (game/rails.h). Physics is named by the game's own enum, read
+  // here once (UEnum.Names is the TArray<FName> after UField, docs/offsets.md).
+  if (!ue::reflection::FindProp(actor, "Physics", c.physics) || c.physics.type != "ByteProperty") c.physics = {};
+  if (const uintptr_t pawn_cls = obj::FindByPath("Engine.Pawn", "Class");
+      !pawn_cls || !ue::reflection::FindBool(pawn_cls, "bIsCrouched", c.crouched, c.crouched_mask))
+    c.crouched = {}, c.crouched_mask = 0;
+  if (const uintptr_t e = obj::FindByPath("Engine.Actor.EPhysics", "Enum")) {
+    ue::TArrayRaw names{};
+    if (core::SafeRead(e + 0x2C, names) && names.data && names.num && names.num <= 64 && names.max >= names.num)
+      for (uint32_t i = 0; i < names.num; ++i) c.physics_names.push_back(ue::names::Get(ue::RI32(names.data + i * 8u)));
+  }
+  {
+    std::string list;
+    for (size_t i = 0; i < c.physics_names.size(); ++i) list += (i ? " " : "") + std::to_string(i) + "=" + c.physics_names[i];
+    LOG_INFO("Player: Actor.Physics %s, Pawn.bIsCrouched %s; EPhysics: %s", c.physics.offset > 0 ? "ok" : "missing",
+             c.crouched_mask ? "ok" : "missing", list.empty() ? "not read" : list.c_str());
+  }
   LOG_INFO("Player: Controller.Pawn @+0x%X (%s), Actor.%s @+0x%X, Actor.%s @+0x%X",
            c.pawn.offset, c.pawn.type.c_str(), c.location.name.c_str(), c.location.offset,
            c.rotation.name.c_str(), c.rotation.offset);
@@ -207,6 +230,30 @@ void Sample(PlayerSnapshot& s) {
     const uintptr_t base = ue::RPtr(pawn + c.base.offset);
     if (obj::IsValid(base)) s.base = obj::NameOf(base);
   }
+  // 0.11.0: skyline, hook, air, crouch (game/rails.h). Every new physics value, and every new
+  // kind of base while it is not walking, is logged once: the names the test night looks for.
+  if (c.physics.offset > 0) {
+    uint8_t ph = 255;
+    if (core::SafeRead(pawn + static_cast<uintptr_t>(c.physics.offset), ph)) {
+      s.physics = ph;
+      s.physics_name = ph < c.physics_names.size() ? c.physics_names[ph] : "";
+    }
+  }
+  if (c.crouched_mask && c.crouched.offset > 0) {
+    uint32_t bits = 0;
+    s.crouched = core::SafeRead(pawn + static_cast<uintptr_t>(c.crouched.offset), bits) && (bits & c.crouched_mask);
+  }
+  s.move = rails::MoveOf(s.physics_name, s.base, s.crouched);
+  {
+    static uint8_t last_physics = 255, last_move = 0;
+    if (s.physics != last_physics || s.move != last_move) {
+      LOG_INFO("Player: physics %u (%s), base %s, crouched %d => move 0x%02X", s.physics,
+               s.physics_name.empty() ? "?" : s.physics_name.c_str(), s.base.empty() ? "none" : s.base.c_str(),
+               s.crouched, s.move);
+      last_physics = s.physics;
+      last_move = s.move;
+    }
+  }
   bool have_x = false, have_xmax = false;  // Infinite's XHealth wins over Pawn.Health
   for (const auto& p : c.stats) {
     s.stats.emplace_back(p.name, ReadValue(pawn, p));
@@ -243,6 +290,8 @@ void FeedNet(const PlayerSnapshot& s) {
     }
     st.health = s.health;
     st.health_max = s.health_max;
+    st.physics = s.physics;
+    st.move = s.move;
     // The peer drops packets with non-finite floats; never send a torn/garbage read.
     for (float* f : {&st.loc[0], &st.loc[1], &st.loc[2], &st.health, &st.health_max})
       if (!std::isfinite(*f)) *f = 0;

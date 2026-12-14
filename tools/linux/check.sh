@@ -47,6 +47,7 @@ UNIT_TESTS=(
   "tests/resume_test.cpp src/net/protocol.cpp"
   "tests/foe_test.cpp"
   "tests/liz_test.cpp"
+  "tests/rails_test.cpp"
 )
 UNIT_FLAGS=(-std=c++20 -Wall -Wextra -Wpedantic -Isrc)
 # The DLL target's compile definitions (CMakeLists.txt, target infinitetogether).

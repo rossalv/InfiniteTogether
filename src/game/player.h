@@ -23,6 +23,12 @@ struct PlayerSnapshot {
   std::string base;  // name of Actor.Base (what the pawn stands on), "" = none/world
   bool has_health = false;
   float health = 0, health_max = 0;
+  // 0.11.0 (game/rails.h): Actor.Physics as read (255 = not read), its name in the game's
+  // EPhysics enum, Pawn.bIsCrouched, and the judgement sent as proto::State.move.
+  uint8_t physics = 255;
+  std::string physics_name;
+  bool crouched = false;
+  uint8_t move = 0;
   std::vector<std::pair<std::string, std::string>> stats;  // health-like properties
   std::string last_dump;                                   // result of the last dump request
 };

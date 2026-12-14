@@ -159,6 +159,12 @@ target_compile_options(liz_test PRIVATE /W4 /permissive- /utf-8)
 add_test(NAME liz COMMAND liz_test)
 set_tests_properties(liz PROPERTIES TIMEOUT 10)
 
+add_executable(rails_test tests/rails_test.cpp)
+target_include_directories(rails_test PRIVATE src)
+target_compile_options(rails_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME rails COMMAND rails_test)
+set_tests_properties(rails PROPERTIES TIMEOUT 10)
+
 add_executable(protocol_test tests/protocol_test.cpp src/net/protocol.cpp)
 target_include_directories(protocol_test PRIVATE src)
 target_compile_options(protocol_test PRIVATE /W4 /permissive- /utf-8)

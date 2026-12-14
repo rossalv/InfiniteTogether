@@ -52,6 +52,11 @@ struct MeleeClip {
   int32_t clip = -1;  // FName index
 };
 MeleeClip GetMeleeClip();
+// 0.11.0: whether `clip` (an FName index) of `set` may play on the stand-in's body: the set is
+// made for the same rig as the body's walking set, and the clip is one of its full-body (not
+// additive) clips. False until this module has resolved its fields. Guarded reads only: any
+// thread.
+bool BodyClipUsable(uintptr_t set, int32_t clip);
 
 // ---- money ----------------------------------------------------------------------------------
 uint8_t MoneyMode();            // our own setting ([Money] Share), proto::kMoney*

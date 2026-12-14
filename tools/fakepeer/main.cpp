@@ -108,6 +108,13 @@
 //   first --target-client ones are flagged kEnemyFriendly (the host player's allies) and never
 //   given to the client. Join mode prints the spawner with every spawn, and "friend" lines when an
 //   enemy becomes or stops being the host's ally; it never takes a friendly enemy as its own.
+// 0.11.0 skylines (protocol 9 State.move, kEnemyRiding): --rail <s> (either mode): our fake player
+//   stands 3 s, rides a skyline s seconds (State.move kMoveRail, 250 units higher), falls 1 s
+//   (kMoveAir, physics 2 = PHYS_Falling) and lands, over and over. Both modes print the other
+//   player's move changes ("move" lines). --riding <n> (host): enemies #1..#n of the wave (idx 1..n)
+//   ride a skyline 4 s of every 8 (kEnemyRiding, 250 units higher). The join prints "riding"
+//   lines and, for an enemy it owns, says in its OwnedStates that its copy rides too; the host
+//   prints what the client says.
 // Protocol 7 behaviour:
 //   every enemy entry carries a Gait: kGaitAccel, plus kGaitBraking while the fake enemy is not
 //   walking (no movement-model part: fakepeer has no pedal or move type), and the floating
@@ -167,7 +174,9 @@ void Usage() {
       "0.11.0:  --friendly <n> (host: n enemies after the client's are the host's allies)\n"
       "         --no-spawner (host: announce enemies without their spawner, like 0.10.0)\n"
       "         --toss-every <s> (either: our Elizabeth throws salts, health, ammo in turn; every\n"
-      "         third one is missed)");
+      "         third one is missed)\n"
+      "         --rail <s> (either: our player rides a skyline s seconds, falls, stands, again)\n"
+      "         --riding <n> (host: enemies 1..n ride a skyline 4 s of every 8)");
 }
 
 // ---- protocol 8: the players' own side --------------------------------------------------------
@@ -585,6 +594,8 @@ int main(int argc, char** argv) {
   int repeat_every = 0;          // protocol 9, join: every n-th hit goes out twice
   int friendly = 0;              // 0.11.0, host: this many enemies (after the client's) are our allies
   bool no_spawner = false;       // 0.11.0, host: announce enemies without a spawner
+  int rail = 0;                  // 0.11.0, either: our player rides a skyline this many seconds a cycle
+  int riding = 0;                // 0.11.0, host: enemies idx 1..riding ride a skyline 4 s of every 8
 
   int i = 2;
   if (mode == "join") {
@@ -646,6 +657,8 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--repeat-every") && i + 1 < argc) repeat_every = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--friendly") && i + 1 < argc) friendly = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--no-spawner")) no_spawner = true;
+    else if (!std::strcmp(argv[i], "--rail") && i + 1 < argc) rail = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--riding") && i + 1 < argc) riding = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--name") && i + 1 < argc) side_opts.name = argv[++i];
     else if (!std::strcmp(argv[i], "--ready-after") && i + 1 < argc) side_opts.ready_after = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--toss-every") && i + 1 < argc) side_opts.toss_every = std::max(0, std::atoi(argv[++i]));
@@ -703,6 +716,7 @@ int main(int argc, char** argv) {
     bool crouched = false;
     int section = -1;  // protocol 7: the floating section the host says it is in (-1 not said)
     bool friendly = false;  // 0.11.0: kEnemyFriendly
+    bool riding = false;    // 0.11.0: kEnemyRiding
   };
   std::map<uint16_t, Seen> enemies;
   uint32_t hit_seq = 0, hits_sent = 0, deaths = 0;
@@ -720,6 +734,7 @@ int main(int argc, char** argv) {
   bool dropped = false, link_was_up = false;
   ULONGLONG next_hit = start + 3000;
   ULONGLONG next_owned = 0, last_owned_tick = 0;
+  int remote_move = -1;  // 0.11.0: the other player's State.move we printed last (-1 = none)
   float my_loc[3] = {};  // the State we sent last (owned enemies walk toward it)
   int32_t last_wave = 0;  // from the host's WaveState
   // --die-after: 0 alive, 1 dead (Respawned due at respawn_at), 2 respawned.
@@ -743,6 +758,8 @@ int main(int argc, char** argv) {
     float owned_loc[3] = {}, owned_vel[3] = {};
     int32_t owned_yaw = 0;
     int owned_braking = -1;  // protocol 7: the client's gait for it
+    int owned_riding = -1;   // 0.11.0: the client's copy rides (kEnemyRiding in OwnedStates)
+    bool riding = false;     // 0.11.0: --riding, what we said last
   };
   // Protocol 7: a fake enemy's gait: it "accelerates" unless it is not walking.
   auto fake_gait = [&](bool walking) {
@@ -937,6 +954,12 @@ int main(int argc, char** argv) {
             x.friendly = ally;
             std::printf("friend #%u is %s\n", e.id, ally ? "the host's ally (stays with the host)" : "an enemy again");
           }
+          const bool rides = (e.flags & p::kEnemyRiding) != 0;
+          if (rides != x.riding) {
+            x.riding = rides;
+            std::printf("riding #%u %s at z %.0f%s\n", e.id, rides ? "rides a skyline" : "is off the skyline",
+                        e.loc[2], x.owned ? " (ours)" : "");
+          }
           const bool crouched = (e.flags & p::kEnemyCrouched) != 0;
           if (crouched != x.crouched) {
             x.crouched = crouched;
@@ -1071,6 +1094,12 @@ int main(int argc, char** argv) {
             std::printf("gait   #%u (client-driven) %s (flags 0x%02X, section %d)\n", f->id,
                         braking < 0 ? "none sent" : braking ? "braking" : "walking", e.gait.flags, e.section);
           }
+          const int rides = (e.flags & p::kEnemyRiding) ? 1 : 0;
+          if (rides != f->owned_riding) {
+            f->owned_riding = rides;
+            std::printf("riding #%u (client-driven): the client's copy %s\n", f->id,
+                        rides ? "rides a skyline" : "is off the skyline");
+          }
         }
       }
     }
@@ -1179,6 +1208,16 @@ int main(int argc, char** argv) {
           en.flags = p::kEnemyAlive;
           if (to_client) en.flags |= p::kEnemyTargetsClient;
           if (crouched) en.flags |= p::kEnemyCrouched;
+          // --riding: idx 1..n ride a skyline 4 s of every 8 (250 units up), on the host's clock.
+          // A client-driven one keeps the client's position; the client echoes the flag in its
+          // OwnedStates (printed above as "the client's copy rides").
+          const bool rides = f.idx >= 1 && f.idx <= static_cast<size_t>(riding) && std::fmod(tt, 8.0f) >= 4.0f;
+          if (rides && !driven) en.loc[2] += 250.0f;
+          if (rides) en.flags |= p::kEnemyRiding;
+          if (rides != f.riding) {
+            f.riding = rides;
+            std::printf("riding #%u %s (we say)\n", f.id, rides ? "rides a skyline" : "is off the skyline");
+          }
           if (f.idx >= static_cast<size_t>(target_client) &&
               f.idx < static_cast<size_t>(target_client) + static_cast<size_t>(friendly))
             en.flags |= p::kEnemyFriendly;
@@ -1319,6 +1358,7 @@ int main(int argc, char** argv) {
         e.yaw = x.own_yaw;
         std::memcpy(e.vel, x.own_vel, sizeof(e.vel));
         e.gait = fake_gait(dist > 150.0f);  // protocol 7: walking until it is 150 units from us
+        if (x.riding) e.flags |= p::kEnemyRiding;  // 0.11.0: our copy rides with the host's
         // Its position stays in the floating section the host has it in (0.9.1 always said 0,
         // though The O.P.S. Zeal's enemies ride section 1).
         e.section = static_cast<int8_t>(std::clamp(x.section, -1, 127));
@@ -1457,6 +1497,39 @@ int main(int argc, char** argv) {
       s.loc[1] = y;
       s.loc[2] = cz;
       s.rot[1] = static_cast<int32_t>(yaw_deg / 360.0f * 65536.0f) & 0xFFFF;
+    }
+    // 0.11.0 --rail: 3 s standing (PHYS_Walking), `rail` s on a skyline 250 units up (kMoveRail;
+    // the physics a real skyline ride reads is not known yet, so 255 = not read), then 1 s falling
+    // back down (kMoveAir, PHYS_Falling), again.
+    if (rail > 0) {
+      namespace p = net::proto;
+      const float cycle = 4.0f + static_cast<float>(rail);
+      const float u = std::fmod(static_cast<float>(now - start) / 1000.0f, cycle);
+      if (u < 3.0f) {
+        s.physics = 1;
+      } else if (u < 3.0f + static_cast<float>(rail)) {
+        s.physics = 255;
+        s.move = p::kMoveRail;
+        s.loc[2] += 250.0f;
+      } else {
+        s.physics = 2;
+        s.move = p::kMoveAir;
+        s.loc[2] += 250.0f * (cycle - u);
+      }
+    }
+    {  // 0.11.0: the other player's move changes (skyline, air, ground)
+      const net::Status sm = net::GetStatus();
+      const int now_move = sm.has_remote && sm.remote.has_pawn ? sm.remote.move : -1;
+      if (now_move != remote_move && now_move >= 0) {
+        namespace p = net::proto;
+        const char* what = (now_move & p::kMoveRail)   ? "rides a skyline"
+                           : (now_move & p::kMoveHook) ? "hangs from a hook"
+                           : (now_move & p::kMoveAir)  ? "is in the air"
+                                                       : "is on the ground";
+        std::printf("move   the other player %s%s (physics %u)\n", what,
+                    (now_move & p::kMoveCrouched) ? ", crouched" : "", static_cast<unsigned>(sm.remote.physics));
+      }
+      remote_move = now_move;
     }
     s.health = s.health_max = 1600.0f;
     if (death_phase == 1) s.health = 0.0f;  // --die-after: dead until Respawned
