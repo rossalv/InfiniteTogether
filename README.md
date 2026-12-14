@@ -21,7 +21,7 @@ the **Clash in the Clouds** arena DLC together, and one day the main campaign. T
 | 3 | Networking: two games connect directly (LAN or Tailscale) and exchange player state | ✅ Done, tested between two PCs |
 | 4 | The other player appears as a character that walks, runs and sprints, with network smoothing | ✅ Done, seen between two PCs |
 | 5 | Clash in the Clouds combat: the host runs the enemies, both players fight a wave | ✅ First two-PC run worked (0.9.2): pairing, synced kills, restart |
-| 6 | Full Clash in the Clouds: lobby, all four arenas, money, Elizabeth, skylines, rejoin, installer | ⏳ Written (0.10.0, 0.11.0), checked in the cloud, in-game test next |
+| 6 | Full Clash in the Clouds: lobby, all four arenas, money, Elizabeth, skylines, rejoin, installer | ⏳ Written (0.10.0 to 0.11.1), tested in one game against the test peer (2026-12-14); two-PC run next |
 | 7+ | Main campaign with saves | Long term |
 
 The detailed roadmap, verified findings and open questions are in [PLAN.md](PLAN.md).
@@ -31,7 +31,7 @@ The detailed roadmap, verified findings and open questions are in [PLAN.md](PLAN
 - **See the other player** in the Clash in the Clouds hub as a full character that walks, runs and sprints, smoothed over the network.
 - **Fight a wave together** in The O.P.S. Zeal: the host's game runs the enemies, the joiner's game shows copies that follow them, kills count on both, and the overlay can restart the arena on both PCs.
 
-### Written, not yet seen in the game (0.9.3 to 0.11.0)
+### Seen in one game against the test peer, not yet between two PCs (0.9.3 to 0.11.1)
 - The other player in the arena too, with the gun they hold, muzzle flashes, melee swings and casts.
 - A wave gate: each player starts the wave in their own game, kills made before that are kept.
 - **Lobby panel** at the main menu (Host, Join, names, Ready); from the hub on, the joiner's game follows the host into the arena the host picks.
