@@ -50,6 +50,8 @@ struct Cache {
   Prop section;  // Actor.XFloatingSectionIndex (optional)
   Prop physics;  // Actor.Physics (optional, 0.11.0)
   Prop crouched; // Pawn.bIsCrouched (optional, 0.11.0)
+  Prop tbar;     // XPawn.TBarActor: the skyline or hook ridden (optional, 0.11.0)
+  Prop archetype;  // Object.ObjectArchetype (to tell a hook from a skyline; optional)
   uint32_t crouched_mask = 0;
   std::vector<std::string> physics_names;  // Engine.Actor.EPhysics, by value (empty = not read)
   uintptr_t pc = 0;
@@ -92,6 +94,12 @@ bool SetupCache() {
   // 0.11.0: how the pawn moves (game/rails.h). Physics is named by the game's own enum, read
   // here once (UEnum.Names is the TArray<FName> after UField, docs/offsets.md).
   if (!ue::reflection::FindProp(actor, "Physics", c.physics) || c.physics.type != "ByteProperty") c.physics = {};
+  if (const uintptr_t xpawn = obj::FindByPath("XCore.XPawn", "Class");
+      !xpawn || !ue::reflection::FindProp(xpawn, "TBarActor", c.tbar) || c.tbar.type != "ObjectProperty")
+    c.tbar = {};
+  if (const uintptr_t object = obj::FindByPath("Core.Object", "Class");
+      !object || !ue::reflection::FindProp(object, "ObjectArchetype", c.archetype) || c.archetype.type != "ObjectProperty")
+    c.archetype = {};
   if (const uintptr_t pawn_cls = obj::FindByPath("Engine.Pawn", "Class");
       !pawn_cls || !ue::reflection::FindBool(pawn_cls, "bIsCrouched", c.crouched, c.crouched_mask))
     c.crouched = {}, c.crouched_mask = 0;
@@ -103,8 +111,9 @@ bool SetupCache() {
   {
     std::string list;
     for (size_t i = 0; i < c.physics_names.size(); ++i) list += (i ? " " : "") + std::to_string(i) + "=" + c.physics_names[i];
-    LOG_INFO("Player: Actor.Physics %s, Pawn.bIsCrouched %s; EPhysics: %s", c.physics.offset > 0 ? "ok" : "missing",
-             c.crouched_mask ? "ok" : "missing", list.empty() ? "not read" : list.c_str());
+    LOG_INFO("Player: Actor.Physics %s, Pawn.bIsCrouched %s, XPawn.TBarActor %s; EPhysics: %s",
+             c.physics.offset > 0 ? "ok" : "missing", c.crouched_mask ? "ok" : "missing",
+             c.tbar.offset > 0 && c.archetype.offset > 0 ? "ok" : "missing", list.empty() ? "not read" : list.c_str());
   }
   LOG_INFO("Player: Controller.Pawn @+0x%X (%s), Actor.%s @+0x%X, Actor.%s @+0x%X",
            c.pawn.offset, c.pawn.type.c_str(), c.location.name.c_str(), c.location.offset,
@@ -243,13 +252,23 @@ void Sample(PlayerSnapshot& s) {
     uint32_t bits = 0;
     s.crouched = core::SafeRead(pawn + static_cast<uintptr_t>(c.crouched.offset), bits) && (bits & c.crouched_mask);
   }
-  s.move = rails::MoveOf(s.physics_name, s.base, s.crouched);
+  // The rail or hook ridden (XPawn.TBarActor), by its archetype's name: hooks are made from
+  // Arc_XZiplines.XTBarSplineActor_Hangpoint (docs/recon/classes_0.11.0.md, 1b).
+  std::string ridden;
+  if (c.tbar.offset > 0 && c.archetype.offset > 0) {
+    const uintptr_t tbar = ue::RPtr(pawn + static_cast<uintptr_t>(c.tbar.offset));
+    if (tbar && obj::IsValid(tbar)) {
+      const uintptr_t arch = ue::RPtr(tbar + static_cast<uintptr_t>(c.archetype.offset));
+      ridden = arch && obj::IsValid(arch) ? obj::NameOf(arch) : obj::NameOf(tbar);
+    }
+  }
+  s.move = rails::MoveOf(s.physics_name, s.base, s.crouched, ridden);
   {
     static uint8_t last_physics = 255, last_move = 0;
     if (s.physics != last_physics || s.move != last_move) {
-      LOG_INFO("Player: physics %u (%s), base %s, crouched %d => move 0x%02X", s.physics,
+      LOG_INFO("Player: physics %u (%s), base %s, rides %s, crouched %d => move 0x%02X", s.physics,
                s.physics_name.empty() ? "?" : s.physics_name.c_str(), s.base.empty() ? "none" : s.base.c_str(),
-               s.crouched, s.move);
+               ridden.empty() ? "nothing" : ridden.c_str(), s.crouched, s.move);
       last_physics = s.physics;
       last_move = s.move;
     }

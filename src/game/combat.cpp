@@ -81,6 +81,7 @@ struct Resolved {
   Prop mes_level;                             // XPawn.CurrentMesmerizedLevel (FloatProperty)
   Prop state_flags;                           // XPawn.PawnStateFlags (8 bytes; bit 55 = EPS_Suiciding)
   Prop physics, base;                         // Actor.Physics / Actor.Base (optional: skyline riders)
+  Prop tbar_use;                              // XPawn.AITBarPathObjectUseStatus (ByteProperty, optional)
   std::vector<std::string> physics_names;     // Engine.Actor.EPhysics by value (empty = not read)
 } r;
 
@@ -149,6 +150,7 @@ bool Resolve() {
     typed("MesmerizedFactionID", "ByteProperty", x.mes_id);
     typed("CurrentMesmerizedLevel", "FloatProperty", x.mes_level);
     if (!rf::FindProp(x.xpawn, "PawnStateFlags", x.state_flags) || x.state_flags.elem_size != 8) x.state_flags = {};
+    typed("AITBarPathObjectUseStatus", "ByteProperty", x.tbar_use);
   }
   if (actor && (!rf::FindProp(actor, "Owner", x.owner) || x.owner.type != "ObjectProperty")) x.owner = {};
   if (actor && (!rf::FindProp(actor, "Physics", x.physics) || x.physics.type != "ByteProperty")) x.physics = {};
@@ -173,11 +175,14 @@ bool Resolve() {
            r.health.offset, r.shield.offset, r.controller.offset, r.archetype.offset,
            r.killed_by ? "ok" : "missing", r.killed_killer, r.killed_pawn);
   LOG_INFO("[combat] spawner: SpawnInfo.NameOfSpawner %s, ContainingLevelName %s, Actor.Owner %s; side: Faction %s, "
-           "MesmerizedFaction %s, FactionID %s, MesmerizedFactionID %s, CurrentMesmerizedLevel %s, PawnStateFlags %s",
+           "MesmerizedFaction %s, FactionID %s, MesmerizedFactionID %s, CurrentMesmerizedLevel %s, PawnStateFlags %s; "
+           "riding: Physics %s (%zu names), Base %s, AITBarPathObjectUseStatus %s",
            r.spawn_name >= 0 ? "ok" : "missing", r.spawn_level >= 0 ? "ok" : "missing", r.owner.offset > 0 ? "ok" : "missing",
            r.faction.offset > 0 ? "ok" : "missing", r.mes_faction.offset > 0 ? "ok" : "missing",
            r.faction_id.offset > 0 ? "ok" : "missing", r.mes_id.offset > 0 ? "ok" : "missing",
-           r.mes_level.offset > 0 ? "ok" : "missing", r.state_flags.offset > 0 ? "ok" : "missing");
+           r.mes_level.offset > 0 ? "ok" : "missing", r.state_flags.offset > 0 ? "ok" : "missing",
+           r.physics.offset > 0 ? "ok" : "missing", r.physics_names.size(), r.base.offset > 0 ? "ok" : "missing",
+           r.tbar_use.offset > 0 ? "ok" : "missing");
   return true;
 }
 
@@ -251,6 +256,12 @@ Origin OriginOf(uintptr_t pawn) {
 // 0.11.0: the pawn rides a skyline or hangs from a hook (game/rails.h): by its physics value's
 // name, or by what it hangs from. Such an enemy stays with the host (its copy is only placed).
 bool Riding(uintptr_t pawn) {
+  // An AI pawn's skyline phase (XPawn.EAITBarUseStatus, docs/recon/classes_0.11.0.md 1b):
+  // 1 jumping to a rail, 2 riding, 3 rail to rail, 4 jumping off; 0 none, 5 accident.
+  if (r.tbar_use.offset > 0) {
+    const uint8_t use = Field<uint8_t>(pawn, r.tbar_use);
+    if (use >= 1 && use <= 4) return true;
+  }
   if (r.physics.offset > 0) {
     const uint8_t ph = Field<uint8_t>(pawn, r.physics);
     if (ph < r.physics_names.size() && rails::RideOf(r.physics_names[ph])) return true;
@@ -948,11 +959,15 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
                                                  : "an enemy again");
     }
     if (e.friendly) en.flags |= proto::kEnemyFriendly;
-    // 0.11.0: a skyline rider (ours, or the client's copy that leads it) stays with the host.
+    // 0.11.0: a skyline rider (ours, or the client's copy that leads it) is not handed over
+    // while it rides (game/assign.h rule 8): it stays with whichever game runs it now.
     const bool riding = led_by_client ? e.owned_riding : Riding(e.ref.ptr);
     if (riding != e.riding) {
       e.riding = riding;
-      SetLast("enemy #%u %s", e.id, riding ? "rides a skyline: it stays with the host" : "is off the skyline");
+      SetLast("enemy #%u %s", e.id,
+              riding ? (led_by_client ? "rides a skyline (the client's copy): it stays with the client while it rides"
+                                      : "rides a skyline: it stays with the host while it rides")
+                     : "is off the skyline");
     }
     if (e.riding) en.flags |= proto::kEnemyRiding;
     // A health drop the client's hits do not explain is the host's (or the world's) doing.

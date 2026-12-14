@@ -32,6 +32,23 @@ int main() {
   CHECK(rails::MoveOf("PHYS_Walking", "Railing_7", false) == 0);  // a railing is not a rail
   CHECK(rails::MoveOf("PHYS_Walking", "StaticMeshActor_120", false) == 0);
   CHECK(rails::MoveOf("", "", false) == 0 && rails::MoveOf("?", "", false) == 0);
+  // The names the game's own packages have (docs/recon/classes_0.11.0.md, 1b): 16 PHYS_XTBar on
+  // a skyline or hook, 17 PHYS_XTBarToGround for the drop, XPawn.TBarActor's archetype for hooks.
+  CHECK(rails::MoveOf("PHYS_XTBar", "", false) == proto::kMoveRail);
+  CHECK(rails::MoveOf("PHYS_XTBar", "", false, "ZiplineSplineActorBasic") == proto::kMoveRail);
+  CHECK(rails::MoveOf("PHYS_XTBar", "", false, "XTBarSplineActor_Hangpoint") == proto::kMoveHook);
+  CHECK(rails::MoveOf("PHYS_XTBar", "", true, "HangPoint_Small_Arc4") == proto::kMoveHook);  // no crouch
+  CHECK(rails::MoveOf("PHYS_XTBar", "", false, "Hangpoint_Prefab_Arc5") == proto::kMoveHook);
+  CHECK(rails::MoveOf("PHYS_XTBarToGround", "", false) == proto::kMoveAir);
+  CHECK(rails::MoveOf("PHYS_XTBarToGround", "", false, "ZiplineSplineActorBasic") == proto::kMoveAir);
+  CHECK(rails::IsDrop("PHYS_XTBarToGround") && !rails::IsDrop("PHYS_XTBar") && !rails::IsDrop("PHYS_Falling"));
+  // The ridden actor alone (physics walking) says nothing: TBarActor may lag behind a dismount.
+  CHECK(rails::MoveOf("PHYS_Walking", "", false, "XTBarSplineActor_Hangpoint") == 0);
+  CHECK(rails::RideOf("XTBarSplineActor_Hangpoint", true) == proto::kMoveHook);
+  CHECK(rails::RideOf("XTBarSplineActor_4", true) == proto::kMoveRail);
+  CHECK(rails::RideOf("ZiplineSplineActorBasic", true) == proto::kMoveRail);
+  // An enemy dropping from a rail still counts as riding for the hand-over rule (RideOf on the name).
+  CHECK(rails::RideOf("PHYS_XTBarToGround") == proto::kMoveRail);
 
   {  // A ride: on, a gap of one odd sample, off into the air, landing.
     rails::PoseFilter f;

@@ -9,15 +9,19 @@
 // so tests/rails_test.cpp can exercise it.
 //
 // The sender judges how its player moves (proto::State.move) from what it reads of its pawn:
-//  - Actor.Physics, by the NAME of its value in the game's own EPhysics enum (read at run time,
-//    so a value this file does not know is still named in the log): a value named for a skyline,
-//    a T-bar, a rail or a spline means riding a skyline; one named for a hook means hanging
-//    from a freight hook; PHYS_Falling means in the air (a jump, a fall, a dismount).
-//  - Actor.Base, the actor it hangs from or stands on, by name: the same words, for a build
-//    whose rider keeps another physics value.
+//  - Actor.Physics, by the NAME of its value in the game's own EPhysics enum (read at run time).
+//    The game's script packages (docs/recon/classes_0.11.0.md, part 1b, static read) have
+//    16 PHYS_XTBar while on a skyline or a freight hook, 17 PHYS_XTBarToGround during the drop
+//    from a rail to the ground, and 2 PHYS_Falling for jumps and falls. A value named for a
+//    skyline, a T-bar, a rail or a spline means riding; "...ToGround" means the drop (in the air).
+//  - XPawn.TBarActor, the rail or hook ridden, by its archetype's name: freight hooks are
+//    XTBarSplineActors made from Arc_XZiplines.XTBarSplineActor_Hangpoint (and prefabs named
+//    Hangpoint_* / HangPoint_*), skylines from ZiplineSplineActorBasic.
+//  - Actor.Base, the actor it hangs from or stands on, by name, for a build whose rider keeps
+//    another physics value.
 //  - Pawn.bIsCrouched.
-// None of the skyline names is confirmed in the running game yet (docs/test_night_0.11.0.md
-// has the step that logs them); until then a rider may show as plain walking or falling.
+// None of this is confirmed in the running game yet (docs/test_night_0.11.0.md has the step that
+// logs it); until then a rider may show as plain walking or falling.
 //
 // The receiver's stand-in (game/puppet.cpp) then holds a pose instead of walking: the T-bar
 // hang clip on a skyline or hook, the falling loop in the air. PoseFilter keeps a short jump or
@@ -39,21 +43,37 @@ inline bool HasAny(const std::string& upper, std::initializer_list<const char*> 
 }
 
 // What a physics value's name or a base actor's name says: kMoveRail, kMoveHook, or 0. An
-// actor's name comes from its class ("XTBarSpline_3"); "rail" alone is not trusted there (a
-// railing mesh actor), only in a physics value's name.
+// actor's name comes from its class ("XTBarSplineActor_3"); "rail" alone is not trusted there (a
+// railing mesh actor), only in a physics value's name. A hook is an XTBarSplineActor too, so an
+// actor named for a hang point or bollard counts as a hook first.
 inline uint8_t RideOf(const std::string& name, bool is_actor = false) {
   const std::string u = Upper(name);
   if (u.empty()) return 0;
-  if (HasAny(u, {"SKYLINE", "SKY_LINE", "TBAR", "T_BAR", "SPLINE"}) || (!is_actor && HasAny(u, {"RAIL"})))
+  if (is_actor && HasAny(u, {"HANGPOINT", "HANG_POINT", "BOLLARD"})) return proto::kMoveHook;
+  if (HasAny(u, {"SKYLINE", "SKY_LINE", "TBAR", "T_BAR", "SPLINE", "ZIPLINE"}) ||
+      (!is_actor && HasAny(u, {"RAIL"})))
     return proto::kMoveRail;
   if (HasAny(u, {"HOOK"})) return proto::kMoveHook;
   return 0;
 }
 
-inline uint8_t MoveOf(const std::string& physics_name, const std::string& base_name, bool crouched) {
-  uint8_t move = RideOf(physics_name);
-  if (!move) move = RideOf(base_name, true);
-  if (!move && Upper(physics_name) == "PHYS_FALLING") move = proto::kMoveAir;
+// The drop from a rail to the ground (PHYS_XTBarToGround): in the air, not hanging.
+inline bool IsDrop(const std::string& physics_name) {
+  return HasAny(Upper(physics_name), {"TOGROUND", "TO_GROUND"});
+}
+
+// `ridden` = the archetype name of the actor XPawn.TBarActor points to ("" = none or not read).
+inline uint8_t MoveOf(const std::string& physics_name, const std::string& base_name, bool crouched,
+                      const std::string& ridden = "") {
+  uint8_t move = 0;
+  if (IsDrop(physics_name)) {
+    move = proto::kMoveAir;
+  } else if ((move = RideOf(physics_name)) != 0) {
+    // A skyline physics value: a hook when the ridden actor is one.
+    if (RideOf(ridden, true) == proto::kMoveHook) move = proto::kMoveHook;
+  } else if ((move = RideOf(base_name, true)) == 0 && Upper(physics_name) == "PHYS_FALLING") {
+    move = proto::kMoveAir;
+  }
   if (crouched && !(move & (proto::kMoveRail | proto::kMoveHook))) move |= proto::kMoveCrouched;
   return move;
 }
