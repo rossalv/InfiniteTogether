@@ -125,8 +125,13 @@ void Send(const std::vector<uint8_t>& bytes, uint8_t channel, bool reliable) {
   SendTo(t_peer, bytes, channel, reliable);
 }
 
-void CloseHost() {
-  if (t_peer) enet_peer_disconnect_now(t_peer, 0);
+// What a deliberate goodbye carries (the `data` of ENet's disconnect): the sender left on
+// purpose (Disconnect, Host or Join pressed, a tool ending) and is not coming back to this
+// session. A link that just dies carries nothing: that player is expected back.
+constexpr uint32_t kByeLeft = 1;
+
+void CloseHost(uint32_t bye = 0) {
+  if (t_peer) enet_peer_disconnect_now(t_peer, bye);
   if (t_host) {
     enet_host_flush(t_host);
     enet_host_destroy(t_host);
@@ -178,7 +183,7 @@ void PublishLink() {
 
 void DoHost(uint16_t port, const std::string& bind_ip) {
   core::crash::last = "net.DoHost";
-  CloseHost();
+  CloseHost(kByeLeft);
   ForgetLink();
   t_rejected = false;
   t_reject_reason.clear();
@@ -243,9 +248,9 @@ bool StartConnect(bool again, std::string& why) {
   return true;
 }
 
-void DoJoin(const std::string& host, uint16_t port) {
+void DoJoin(const std::string& host, uint16_t port, bool rejoin = false) {
   core::crash::last = "net.DoJoin";
-  CloseHost();
+  CloseHost(rejoin ? 0 : kByeLeft);
   t_rejected = false;
   t_reject_reason.clear();
   // The same host as before: a dropped session there can still be picked up (the link id we
@@ -466,7 +471,8 @@ void OnReceive(ENetPeer* peer, const uint8_t* data, size_t size) {
   }
 }
 
-void OnDisconnect(ENetPeer* peer) {
+// `bye`: what the other side's goodbye carried (kByeLeft), 0 for a link that died.
+void OnDisconnect(ENetPeer* peer, uint32_t bye = 0) {
   core::crash::last = "net.OnDisconnect";
   if (peer == t_challenger) {
     t_challenger = nullptr;
@@ -474,6 +480,7 @@ void OnDisconnect(ENetPeer* peer) {
   }
   if (peer != t_peer) return;  // an extra connection we refused
   const bool was_live = t_live;
+  const bool left = bye == kByeLeft;
   t_live = false;
   PeerGone();
   if (t_hosting) {
@@ -484,11 +491,13 @@ void OnDisconnect(ENetPeer* peer) {
     if (t_rejected)
       SetPhase(Phase::Hosting, "waiting on UDP port " + port +
                                    " (last player rejected: " + t_reject_reason + ")");
-    else if (was_live) {
+    else if (was_live && !left) {
       if (!t_down_since) t_down_since = GetTickCount64();
       SetPhase(Phase::Hosting, "the other player's link dropped; waiting for them on UDP port " + port);
-    } else
+    } else {
+      t_down_since = 0;  // it left on purpose (or never got in): nobody is expected back
       SetPhase(Phase::Hosting, "player left; waiting on UDP port " + port);
+    }
     t_rejected = false;
     return;
   }
@@ -496,6 +505,10 @@ void OnDisconnect(ENetPeer* peer) {
   if (t_rejected) {  // the Error phase and its reason are already set
     ForgetLink();
     return;
+  }
+  if (left) {  // the host stopped hosting on purpose: nothing to go back to
+    ForgetLink();
+    return SetPhase(Phase::Error, "the host ended the session");
   }
   // A session that was live is tried again by itself (and every try that fails plans the next
   // one); a first connection that never came up is an error as before.
@@ -524,11 +537,11 @@ void ProcessCommands() {
       case Command::kJoin: DoJoin(c.host, c.port); break;
       case Command::kRejoin:
         if (t_hosting || t_join_host.empty()) break;  // only a joiner has somewhere to go back to
-        DoJoin(t_join_host, t_join_port);
+        DoJoin(std::string(t_join_host), t_join_port, true);
         break;
       case Command::kDisconnect:
         core::crash::last = "net.disconnect";
-        CloseHost();
+        CloseHost(kByeLeft);
         ForgetLink();
         t_rejected = false;
         t_reject_reason.clear();
@@ -610,7 +623,7 @@ DWORD WINAPI NetThread(LPVOID) {
           OnReceive(ev.peer, ev.packet->data, ev.packet->dataLength);
           enet_packet_destroy(ev.packet);
           break;
-        case ENET_EVENT_TYPE_DISCONNECT: OnDisconnect(ev.peer); break;
+        case ENET_EVENT_TYPE_DISCONNECT: OnDisconnect(ev.peer, ev.data); break;
         default: break;
       }
       if (!t_host) break;  // a handler closed the host
@@ -620,7 +633,7 @@ DWORD WINAPI NetThread(LPVOID) {
     if (t_host) SendGameQueued();
     if (t_host) SendStateIfDue();
   }
-  CloseHost();
+  CloseHost(kByeLeft);
   enet_deinitialize();
   Log(0, "Network thread stopped");
   return 0;

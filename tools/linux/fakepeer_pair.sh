@@ -44,6 +44,21 @@
 #              the painting, follows after 3 s, and the host sees it in the arena
 #   ask        join --ask zep: the host is asked for the arena
 #   reject     join --hash 000...: the exe mismatch is rejected, the host keeps listening
+#   Protocol 9 (0.11.0), a link that can be picked up again:
+#   resume     join --shoot --drop-after 6: its link dies, it connects again by itself within
+#              seconds while the host still holds the dead connection: the session continues,
+#              same enemy ids, the hits made meanwhile arrive afterwards, none is applied twice
+#   resumekill host --kill-every 4 vs join --drop-after 5 --away 6: the host kills while the
+#              join is away; after its Rejoin the roster tells the join which copies died
+#   hostdrop   host --drop-after 6 vs join --shoot: the join shoots into a dead line until its
+#              own timeout, connects again, and sends those hits again; each is applied once
+#   repeat     join --shoot --repeat-every 3: every third hit arrives twice, the host applies
+#              each once
+#   leave      the join ends on purpose: the host says "player left" and expects nobody back; a
+#              second join after it starts a NEW session and its hits (numbered from 1 again)
+#              count
+#   full       a second join while the first is connected is told the session is full, and the
+#              first one's session is not disturbed
 #
 # Environment: IT_PAIR_ARCH (i686 = the game's bitness, default; or x86_64), IT_PAIR_PORT
 # (default 7777), FAKEPEER (a fakepeer.exe to use; default: the one check.sh fakepeer builds,
@@ -53,7 +68,8 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 SCENARIOS=(connect wave ownership restart death request hostrequest gait nogait section player wavewait
-           actions money moneymatch moneysep lobby going ask reject)
+           actions money moneymatch moneysep lobby going ask reject
+           resume resumekill hostdrop repeat leave full)
 ARCH="${IT_PAIR_ARCH:-i686}"
 PORT="${IT_PAIR_PORT:-7777}"
 FP="${FAKEPEER:-$OUT/fakepeer/$ARCH/fakepeer.exe}"
@@ -61,8 +77,12 @@ WAVE="DLCA_Arc_Pistol.DLCA_PistolBeta_Pawn:3,DLCA_Arc_Melee.DLCA_Melee_Pawn:2"
 
 # ---- running a pair --------------------------------------------------------------------------
 SC=""      # current scenario
-D="" H="" J=""   # its output dir, host and join output
-HRC=0 JRC=0      # exit codes
+D="" H="" J="" X=""  # its output dir, host and join output, a second join's
+HRC=0 JRC=0 XRC=0    # exit codes
+# A second join for the next run_pair only: started EXTRA_AFTER seconds after the first one,
+# running EXTRA_SECONDS, with EXTRA_ARGS; its output is $X.
+EXTRA_AFTER="" EXTRA_SECONDS=0
+EXTRA_ARGS=()
 HOST_UP=no       # the host printed "Hosting: waiting"
 trap 'kill $(jobs -p) 2>/dev/null || true' EXIT  # only the fakepeers this script started
 
@@ -85,7 +105,8 @@ run_pair() {
   printf 'wine %s %s\nwine %s %s\n' "$FP" "${hcmd[*]}" "$FP" "${jcmd[*]}" >"$D/commands.txt"
   say "  host: fakepeer ${hcmd[*]}"
   say "  join: fakepeer ${jcmd[*]}"
-  HRC=0 JRC=0 HOST_UP=no
+  HRC=0 JRC=0 XRC=0 HOST_UP=no
+  X="$D/join2.txt"
   timeout $((hs + 60)) wine "$FP" "${hcmd[@]}" >"$H" 2>&1 &
   local hpid=$! waited=0
   until grep -q 'Hosting: waiting' "$H" 2>/dev/null; do
@@ -101,11 +122,21 @@ run_pair() {
   done
   HOST_UP=yes
   timeout $((js + 60)) wine "$FP" "${jcmd[@]}" >"$J" 2>&1 &
-  local jpid=$!
+  local jpid=$! xpid=""
+  if [[ -n $EXTRA_AFTER ]]; then
+    local -a xcmd=(join 127.0.0.1 "$PORT" --seconds "$EXTRA_SECONDS" "${EXTRA_ARGS[@]}")
+    printf 'after %s s: wine %s %s\n' "$EXTRA_AFTER" "$FP" "${xcmd[*]}" >>"$D/commands.txt"
+    say "  second join, $EXTRA_AFTER s later: fakepeer ${xcmd[*]}"
+    (sleep "$EXTRA_AFTER"; exec timeout $((EXTRA_SECONDS + 60)) wine "$FP" "${xcmd[@]}") >"$X" 2>&1 &
+    xpid=$!
+  fi
   wait "$jpid" || JRC=$?
+  if [[ -n $xpid ]]; then wait "$xpid" || XRC=$?; fi
   wait "$hpid" || HRC=$?
   sed -i 's/\r$//' "$H" "$J"  # wine's console output has CRLF line ends
-  say "  exit codes: host $HRC, join $JRC (output in $D)"
+  [[ -n $xpid ]] && sed -i 's/\r$//' "$X"
+  say "  exit codes: host $HRC, join $JRC${xpid:+, second join $XRC} (output in $D)"
+  EXTRA_AFTER="" EXTRA_SECONDS=0 EXTRA_ARGS=()
 }
 
 # ---- checks ----------------------------------------------------------------------------------
@@ -113,7 +144,9 @@ SC_FAILS=0
 ok() { result PASS "$SC: $1" "${2:-}"; }
 bad() { result FAIL "$SC: $1" "${2:-}"; SC_FAILS=$((SC_FAILS + 1)); }
 cnt() { grep -cE -- "$2" "$1" || true; }  # file regex
-side() { [[ $1 == "$H" ]] && echo host || echo join; }
+side() {
+  if [[ $1 == "$H" ]]; then echo host; elif [[ $1 == "$X" ]]; then echo "second join"; else echo join; fi
+}
 expect() {  # file regex what
   if grep -qE -- "$2" "$1"; then ok "$3" "$(grep -m1 -E -- "$2" "$1" | cut -c1-90)"
   else bad "$3" "no $(side "$1") line matches /$2/"; fi
@@ -461,6 +494,141 @@ sc_reject() {
   expect "$J" '^\[net ERR\] Error: (rejected peer|the other player rejected us): ' "join ends in Error"
   expect "$H" 'Hosting: waiting on UDP port [0-9]+ \(last player rejected: ' "host keeps listening, shows why"
   expect_none "$H" 'Connected: ' "host never reaches Connected"
+}
+
+# ---- protocol 9: a link that can be picked up again -------------------------------------------
+BIG="--hp 30000"  # nobody dies in these runs: every hit of 100 must show in the health
+no_hit_twice() {  # the host applied no hit number twice
+  local dup
+  dup=$(grep -oE '^hit    #[0-9]+ on #[0-9]+:' "$H" | sort | uniq -d | wc -l)
+  expect_num "host applies no hit twice" "$dup" -eq 0
+}
+hits_all_applied() {  # every hit the join made was applied by the host (the very last may be in flight)
+  local made applied
+  made=$(cnt "$1" '^hit    #[0-9]+ on #[0-9]+ for ')
+  applied=$(cnt "$H" '^hit    #[0-9]+ on #[0-9]+: 100 \+ 0 shield')
+  expect_num "host applied the join's $made hits (all, or all but the last)" "$applied" -ge $((made - 1))
+  expect_num "and no more than it made" "$applied" -le "$made"
+}
+
+sc_resume() {
+  run_pair 30 22 --enemies "$WAVE" $BIG -- --shoot 100 --every 300 --drop-after 6 || return 0
+  expect_rc 0 0
+  expect "$J" '^link   session 1 is a new one$' "join: the first session is new"
+  expect "$J" '^link   --drop-after: we cut the link; the network layer tries again by itself$' "join cuts its link"
+  expect "$J" '^link   down: the same player is expected back' "join: link down, everything kept"
+  expect "$J" '^\[net INF\] Connecting: link lost: connecting again to 127\.0\.0\.1:[0-9]+ \(try 1\)' "join tries again by itself"
+  expect "$J" '^link   session 2 continues the one before \(resumed\)$' "join: the session continues"
+  expect "$H" 'A second connection from 127\.0\.0\.1:[0-9]+ while a player is connected' "host: a second connection while it still holds the dead one"
+  expect "$H" 'Our player is back on a new connection' "host: it is our player, the old connection is dropped"
+  expect "$H" '^link   session 2 continues the one before \(resumed\)$' "host: the session continues"
+  expect "$H" '^roster sent: epoch 0, 5 alive \(the session continues\)$' "host sends its 5 live enemies"
+  expect "$J" '^roster epoch 0, 5 alive on the host; we held 5$' "join: all 5 of its copies are still alive there"
+  expect_none "$J" '^roster #[0-9]+ died' "join: nothing died meanwhile"
+  expect_none "$J" 'enemy table cleared' "join keeps its enemy table"
+  local spawned
+  spawned=$(ids "$J" '^spawn  #[0-9]+')
+  if [[ "$spawned" == "1 2 3 4 5" ]]; then ok "the enemies keep their ids #1-#5 over the rejoin"
+  else bad "the enemies keep their ids #1-#5 over the rejoin" "got: $spawned"; fi
+  expect_num "host announced them twice (start, rejoin)" "$(cnt "$J" '^spawn  #[0-9]+')" -eq 10
+  expect_num "join made hits while the link was down" "$(cnt "$J" 'link down: kept for the rejoin')" -ge 2
+  expect_num "join sent unanswered hits again" "$(cnt "$J" '^hit    #[0-9]+ on #[0-9]+ resent')" -ge 2
+  no_hit_twice
+  hits_all_applied "$J"
+  expect_last "$J" 'sessions 2 \(resumed 1\)' "join's final tally: 2 sessions, 1 resumed"
+  expect_last "$J" 'unanswered [0-2]$' "join: (almost) nothing unanswered at the end"
+}
+
+sc_resumekill() {
+  run_pair 36 26 --enemies "$WAVE" --kill-every 4 -- --drop-after 5 --away 6 || return 0
+  expect_rc 0 0
+  expect "$J" '^link   --drop-after: we cut the link; Rejoin follows \(--away\)$' "join cuts its link and stays away"
+  expect "$J" '^\[net ERR\] Error: link lost\. Press Rejoin to connect again' "join: no retry by itself (AutoReconnect 0)"
+  expect "$J" '^link   Rejoin$' "join presses Rejoin"
+  expect "$J" '^link   session 2 continues the one before \(resumed\)$' "join: the session continues"
+  expect "$H" '^link   session 2 continues the one before \(resumed\)$' "host: the session continues"
+  # The host killed #2 before the cut (seen by the join) and at least #3 while the join was away.
+  expect "$J" '^death  #2 killer host$' "join saw the kill before the cut"
+  local away rost before seen
+  sed -n '1,/^link   session 2/p' "$H" >"$D/host_until_rejoin.txt"
+  sed -n '1,/^link   --drop-after/p' "$J" >"$D/join_until_cut.txt"
+  before=$(cnt "$D/host_until_rejoin.txt" '^death  #[0-9]+ killed by the host$')
+  seen=$(cnt "$D/join_until_cut.txt" '^death  #[0-9]+ killer host$')
+  away=$((before - seen))
+  expect_num "host killed while the join was away ($before before the rejoin, the join saw $seen)" "$away" -ge 1
+  rost=$(cnt "$J" '^roster #[0-9]+ died while the link was down$')
+  expect_num "join learns those deaths from the roster" "$rost" -eq "$away"
+  expect "$H" "^roster sent: epoch 0, $((5 - before)) alive \\(the session continues\\)\$" "host's roster lists who is left"
+  # By the end the host has killed #2-#5; the join knows all four (and #1 lives).
+  expect_num "host killed 4 in all" "$(cnt "$H" '^death  #[0-9]+ killed by the host$')" -eq 4
+  expect_last "$J" 'enemies 5 \(owned 0\), deaths 4,' "join's final tally: 4 of 5 dead"
+  expect_last "$J" "roster deaths $rost," "join's tally counts the roster deaths"
+}
+
+sc_hostdrop() {
+  run_pair 34 26 --enemies "$WAVE" $BIG --drop-after 6 -- --shoot 100 --every 300 || return 0
+  expect_rc 0 0
+  expect "$H" '^link   --drop-after: we cut the link; we wait for the other player$' "host cuts the link"
+  expect "$H" 'Hosting: the other player.s link dropped; waiting for them' "host waits for the same player"
+  expect "$H" '^link   down: the same player is expected back' "host keeps everything"
+  expect "$J" '^\[net INF\] Connecting: link lost: trying again in a moment' "join notices by its own timeout and tries again"
+  expect "$J" '^link   session 2 continues the one before \(resumed\)$' "join: the session continues"
+  expect "$H" '^link   session 2 continues the one before \(resumed\)$' "host: the session continues"
+  expect_none "$H" 'A second connection' "host had already let the dead connection go"
+  expect_num "join sent again what it shot into the dead line" "$(cnt "$J" '^hit    #[0-9]+ on #[0-9]+ resent')" -ge 5
+  no_hit_twice
+  hits_all_applied "$J"
+  expect_last "$J" 'sessions 2 \(resumed 1\)' "join's final tally: 2 sessions, 1 resumed"
+}
+
+sc_repeat() {
+  run_pair 20 14 --enemies "$WAVE" $BIG -- --shoot 100 --every 300 --repeat-every 3 || return 0
+  expect_rc 0 0
+  local twice rep
+  twice=$(cnt "$J" '^hit    #[0-9]+ on #[0-9]+ sent twice')
+  rep=$(cnt "$H" '^hit    #[0-9]+ on #[0-9]+ repeated: not applied again$')
+  expect_num "join sent hits twice" "$twice" -ge 5
+  expect_num "host refused each repeat" "$rep" -ge $((twice - 1))
+  expect_num "and nothing else" "$rep" -le "$twice"
+  no_hit_twice
+  hits_all_applied "$J"
+}
+
+sc_leave() {
+  EXTRA_AFTER=12 EXTRA_SECONDS=10 EXTRA_ARGS=(--shoot 100 --every 300)
+  run_pair 30 8 --enemies "$WAVE" $BIG -- --shoot 100 --every 300 || return 0
+  expect_rc 0 0
+  expect_num "second join exit code" "$XRC" -eq 0
+  expect "$H" 'Hosting: player left; waiting on UDP port' "host: the join left on purpose"
+  expect "$H" '^link   down: nobody is expected back$' "host expects nobody back"
+  expect "$H" '^link   session 2 is a new one$' "host: the second join starts a new session"
+  expect "$X" '^link   session 1 is a new one$' "second join: a new session"
+  expect "$H" '^roster sent: epoch 0, 5 alive \(a new session\)$' "host tells the new player its live enemies"
+  local spawned
+  spawned=$(ids "$X" '^spawn  #[0-9]+')
+  if [[ "$spawned" == "1 2 3 4 5" ]]; then ok "second join gets the wave under the ids it has (#1-#5)"
+  else bad "second join gets the wave under the ids it has (#1-#5)" "got: $spawned"; fi
+  # Both joins number their hits from 1: the second one's must count too.
+  expect_num "host applied hit #1 of both joins" "$(cnt "$H" '^hit    #1 on #1: 100 \+ 0 shield')" -eq 2
+  expect_none "$H" 'repeated: not applied again' "host takes none of the second join's hits for a repeat"
+  local made applied
+  made=$(($(cnt "$J" '^hit    #[0-9]+ on #[0-9]+ for ') + $(cnt "$X" '^hit    #[0-9]+ on #[0-9]+ for ')))
+  applied=$(cnt "$H" '^hit    #[0-9]+ on #[0-9]+: 100 \+ 0 shield')
+  expect_num "host applied both joins' $made hits (all, or all but each one's last)" "$applied" -ge $((made - 2))
+}
+
+sc_full() {
+  EXTRA_AFTER=5 EXTRA_SECONDS=8 EXTRA_ARGS=()
+  run_pair 22 16 --enemies "$WAVE" -- || return 0
+  expect_rc 0 0
+  expect_num "second join exits 3 (ends in Error)" "$XRC" -eq 3
+  expect "$H" 'Extra connection from 127\.0\.0\.1:[0-9]+ refused \(session full\)' "host refuses the second join"
+  expect "$X" '^\[net ERR\] Error: the other player rejected us: session full' "second join is told why"
+  expect_num "host had one session" "$(cnt "$H" '^link   session ')" -eq 1
+  expect_num "join had one session" "$(cnt "$J" '^link   session ')" -eq 1
+  expect_none "$J" '^link   down' "the first join's link was never down"
+  expect_none "$H" '^link   down: the same' "host never lost its player before the end"
+  expect_last "$J" 'enemies 5 ' "the first join still has its 5 enemies at the end"
 }
 
 # ---- main ------------------------------------------------------------------------------------

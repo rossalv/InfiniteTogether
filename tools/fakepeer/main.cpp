@@ -82,6 +82,20 @@
 //                             player still at the "Prepare for battle" box). A real host gives
 //                             such a client no enemies; join mode also holds its --shoot hits
 //                             back that long.
+//   Protocol 9 (0.11.0), a link that can be picked up again (game/resume.h):
+//            --drop-after <s> either mode: s seconds after the first session began, forget the
+//                             other side once without telling it, as a dead line would
+//                             (net::TestDropLink). A joiner then connects again by itself, as
+//                             the game does; a host goes on with its wave alone and waits.
+//            --away <s>       join only, with --drop-after: do not try again by itself; stay
+//                             away s seconds, then Rejoin (the lobby panel's button)
+//            --repeat-every <n>  join only, with --shoot: every n-th hit is sent twice (the
+//                             same number), as after a rejoin when the host had taken it but
+//                             its answer was lost: the host must apply it once
+//   Host mode sends its list of live enemies (Roster) at every session start, announces the
+//   living ones again under their old ids after a rejoin, and takes each hit once ("repeated"
+//   lines). Join mode remembers every hit the host has not answered, sends those again after a
+//   rejoin ("resent" lines), and marks the copies dead whose ids the roster does not list.
 //
 // Protocol 7 behaviour:
 //   every enemy entry carries a Gait: kGaitAccel, plus kGaitBraking while the fake enemy is not
@@ -110,6 +124,7 @@
 #include "core/version.h"
 #include "game/lobby.h"
 #include "game/money.h"
+#include "game/resume.h"
 #include "net/net.h"
 
 namespace {
@@ -133,7 +148,10 @@ void Usage() {
       "         --going <target|section|x|y|z|pitch|yaw> (host: the painting we took)\n"
       "         --follow <s> (join: follow the host's Going after s seconds; 0 = never)\n"
       "         --ask <XXX> --ask-after <s> (join: ask the host for an arena)\n"
-      "         --name <text> --ready-after <s> (the lobby panel: our name, and Ready)");
+      "         --name <text> --ready-after <s> (the lobby panel: our name, and Ready)\n"
+      "protocol 9: --drop-after <s> (either: cut the link once, as a dead line would)\n"
+      "         --away <s> (join, with --drop-after: stay away s seconds, then Rejoin)\n"
+      "         --repeat-every <n> (join, with --shoot: every n-th hit is sent twice)");
 }
 
 // ---- protocol 8: the players' own side --------------------------------------------------------
@@ -472,6 +490,9 @@ int main(int argc, char** argv) {
   bool player_section_same = false;  // --player-section same: the other player's
   int wave_wait = 0;             // --wave-wait: seconds our fake game's wave counter says "not started"
   SideOpts side_opts;            // protocol 8: what our fake player holds, does, has and where it is
+  int drop_after = 0;            // protocol 9: seconds after the first session began; 0 = never
+  int away = 0;                  // protocol 9, join: seconds away before Rejoin; 0 = retry by itself
+  int repeat_every = 0;          // protocol 9, join: every n-th hit goes out twice
 
   int i = 2;
   if (mode == "join") {
@@ -528,6 +549,9 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--follow") && i + 1 < argc) side_opts.follow_s = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--ask") && i + 1 < argc) side_opts.ask = argv[++i];
     else if (!std::strcmp(argv[i], "--ask-after") && i + 1 < argc) side_opts.ask_after = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--drop-after") && i + 1 < argc) drop_after = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--away") && i + 1 < argc) away = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--repeat-every") && i + 1 < argc) repeat_every = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--name") && i + 1 < argc) side_opts.name = argv[++i];
     else if (!std::strcmp(argv[i], "--ready-after") && i + 1 < argc) side_opts.ready_after = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--place") && i + 1 < argc) {
@@ -558,6 +582,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "ENet failed to initialize\n");
     return 1;
   }
+  if (mode == "join" && drop_after > 0 && away > 0) net::SetAutoReconnect(0);  // we Rejoin ourselves
   if (mode == "host") net::Host(port, bind);
   else net::Join(ip, port);
   SideSim side(side_opts, mode == "host");
@@ -585,6 +610,18 @@ int main(int argc, char** argv) {
   };
   std::map<uint16_t, Seen> enemies;
   uint32_t hit_seq = 0, hits_sent = 0, deaths = 0;
+  // Protocol 9 (game/resume.h), join mode: our hits the host has not answered, and its roster.
+  game::resume::HitLog hit_log;
+  game::resume::RosterIn roster_in;
+  int roster_epoch = -1;
+  uint32_t hits_resent = 0, roster_died = 0, sessions = 0, resumes = 0;
+  // Host mode: every hit once, and how often our enemy list was replaced.
+  game::resume::SeqFilter seq_filter;
+  uint16_t epoch = 0;
+  uint32_t hits_repeated = 0, roster_session = 0;
+  // --drop-after / --away.
+  ULONGLONG first_session_at = 0, rejoin_at = 0;
+  bool dropped = false, link_was_up = false;
   ULONGLONG next_hit = start + 3000;
   ULONGLONG next_owned = 0, last_owned_tick = 0;
   float my_loc[3] = {};  // the State we sent last (owned enemies walk toward it)
@@ -662,15 +699,69 @@ int main(int argc, char** argv) {
   }
   for (;;) {
     const ULONGLONG now = GetTickCount64();
-    bool fresh_session = false;
+    bool fresh_session = false, resumed_session = false;
     {
       const net::Status stw = net::GetStatus();
       if (stw.phase != net::Phase::Connected) {
         connected_since = 0;
+        if (link_was_up) {
+          link_was_up = false;
+          std::printf("link   down: %s\n", stw.down_ms ? "the same player is expected back, everything is kept"
+                                                        : "nobody is expected back");
+        }
       } else if (!connected_since || stw.session != connected_session) {
         connected_since = now;
         connected_session = stw.session;
         fresh_session = true;
+        resumed_session = stw.resumed;
+        link_was_up = true;
+        ++sessions;
+        if (resumed_session) ++resumes;
+        if (!first_session_at) first_session_at = now;
+        std::printf("link   session %u %s\n", stw.session,
+                    resumed_session ? "continues the one before (resumed)" : "is a new one");
+      }
+      // --drop-after: once, s seconds after the first session began.
+      if (drop_after > 0 && !dropped && first_session_at && stw.phase == net::Phase::Connected &&
+          now - first_session_at >= static_cast<ULONGLONG>(drop_after) * 1000) {
+        dropped = true;
+        net::TestDropLink();
+        std::printf("link   --drop-after: we cut the link%s\n",
+                    mode == "join" ? (away > 0 ? "; Rejoin follows (--away)" : "; the network layer tries again by itself")
+                                   : "; we wait for the other player");
+        if (mode == "join" && away > 0) rejoin_at = now + static_cast<ULONGLONG>(away) * 1000;
+      }
+      if (rejoin_at && now >= rejoin_at) {
+        rejoin_at = 0;
+        net::Rejoin();
+        std::printf("link   Rejoin\n");
+      }
+    }
+    if (mode == "join" && fresh_session) {
+      // What the real client does (game/combat.cpp ClientTick). A session that does not continue
+      // the last one: another host run, so what we held is void. One that does: send the hits
+      // again that the host has not answered, in the order they were made.
+      namespace p = net::proto;
+      if (!resumed_session) {
+        if (sessions > 1 && !enemies.empty()) {
+          enemies.clear();
+          std::printf("link   a new session: enemy table cleared\n");
+        }
+        hit_log.Clear();
+        roster_epoch = -1;
+        roster_in = game::resume::RosterIn{};
+      } else {
+        for (const auto& h : hit_log.Unanswered()) {
+          p::Hit again;
+          again.seq = h.seq;
+          again.id = h.id;
+          again.health_damage = h.health_damage;
+          again.shield_damage = h.shield_damage;
+          again.flags = h.flags;
+          net::SendGame(p::Encode(again), true);
+          ++hits_resent;
+          std::printf("hit    #%u on #%u resent (not answered before the link dropped)\n", h.seq, h.id);
+        }
       }
     }
     const bool wave_waiting = wave_wait > 0 && connected_since &&
@@ -701,6 +792,7 @@ int main(int argc, char** argv) {
                         e.last_hit_seq);
           x.health = e.health;
           x.acked = e.last_hit_seq;
+          hit_log.Acked(e.id, e.last_hit_seq);
           std::memcpy(x.loc, e.loc, sizeof(x.loc));
           if (e.section != x.section) {
             if (e.section >= 0 && x.section >= 0)
@@ -738,15 +830,47 @@ int main(int argc, char** argv) {
         p::EnemyDeath d;
         if (!p::Decode(m.data(), m.size(), d)) continue;
         enemies[d.id].alive = false;
+        hit_log.Forget(d.id);
         if (enemies[d.id].owned) {
           enemies[d.id].owned = false;
           std::printf("owner  #%u released (dead)\n", d.id);
         }
         ++deaths;
         std::printf("death  #%u killer %s\n", d.id, d.killer == 1 ? "client (us)" : d.killer == 0 ? "host" : "other");
+      } else if (type == p::Type::Roster && mode == "join") {
+        // Protocol 9: the host's live enemies. A copy we hold that is not listed died while the
+        // link was down; another epoch means the list was replaced (nothing died).
+        p::Roster r;
+        if (!p::Decode(m.data(), m.size(), r) || !roster_in.Add(r)) continue;
+        std::vector<uint16_t> held;
+        for (const auto& [id, x] : enemies)
+          if (x.alive) held.push_back(id);
+        const auto diff = game::resume::ReadRoster(held, roster_in.Ids(), roster_in.Epoch(), roster_epoch);
+        roster_epoch = roster_in.Epoch();
+        std::printf("roster epoch %u, %zu alive on the host; we held %zu\n", roster_in.Epoch(), roster_in.Ids().size(),
+                    held.size());
+        if (diff.replaced) {
+          enemies.clear();
+          hit_log.Clear();
+          std::printf("roster the host's list was replaced: enemy table cleared\n");
+        }
+        for (const uint16_t id : diff.died) {
+          Seen& x = enemies[id];
+          x.alive = false;
+          x.owned = false;
+          hit_log.Forget(id);
+          ++roster_died;
+          ++deaths;
+          std::printf("roster #%u died while the link was down\n", id);
+        }
       } else if (type == p::Type::Hit && !wave.empty()) {
         p::Hit h;
         if (!p::Decode(m.data(), m.size(), h)) continue;
+        if (!seq_filter.Fresh(h.id, h.seq)) {  // sent again after a rejoin: answered, not applied
+          ++hits_repeated;
+          std::printf("hit    #%u on #%u repeated: not applied again\n", h.seq, h.id);
+          continue;
+        }
         for (Fake& f : wave) {
           if (f.id != h.id) continue;
           f.acked = std::max(f.acked, h.seq);
@@ -789,6 +913,7 @@ int main(int argc, char** argv) {
         if (ev.kind != p::PlayerEventKind::Died && ev.kind != p::PlayerEventKind::Respawned) {
           if (mode == "join") {  // the host starts over or resets its list: drop our copies
             enemies.clear();
+            hit_log.Clear();
             std::printf("event  enemy table cleared\n");
           } else if (ev.kind != p::PlayerEventKind::EnemiesReset) {
             peer_restart = true;  // host: follow it (below), like the real host would
@@ -823,6 +948,20 @@ int main(int argc, char** argv) {
       namespace p = net::proto;
       const net::Status st = net::GetStatus();
       const bool connected = st.phase == net::Phase::Connected;
+      if (connected && st.session != roster_session) {
+        // Protocol 9: a session begins (or is picked up again): our live enemies first, so the
+        // client can tell which of its copies died meanwhile. A client that is not the one we
+        // had numbers its hits from 1 again.
+        roster_session = st.session;
+        if (!st.resumed) seq_filter.Clear();
+        std::vector<uint16_t> live;
+        if (wave_started)
+          for (const Fake& f : wave)
+            if (f.alive) live.push_back(f.id);
+        for (const auto& r : game::resume::MakeRoster(live, epoch)) net::SendGame(p::Encode(r), true);
+        std::printf("roster sent: epoch %u, %zu alive (%s)\n", epoch, live.size(),
+                    st.resumed ? "the session continues" : "a new session");
+      }
       if (connected && st.session != wave_session && wave_started) {  // a rejoin: announce again
         wave_session = st.session;
         for (const Fake& f : wave) {
@@ -977,6 +1116,10 @@ int main(int argc, char** argv) {
                     : restart_kind == p::PlayerEventKind::RestartRequest ? "RestartRequest"
                                                                          : "EnemiesReset",
                     kWaveNumber);
+        // Protocol 9: our list is replaced, not killed: a new epoch, told before the new wave.
+        ++epoch;
+        seq_filter.Clear();
+        for (const auto& r : game::resume::MakeRoster({}, epoch)) net::SendGame(p::Encode(r), true);
         const uint16_t id_base = static_cast<uint16_t>(wave.size());
         for (Fake& f : wave) {
           f.id = static_cast<uint16_t>(f.id + id_base);
@@ -1125,9 +1268,18 @@ int main(int argc, char** argv) {
         h.id = id;
         h.health_damage = shoot;
         h.flags = x.health > 0 && x.health <= shoot ? 1 : 0;
-        net::SendGame(net::proto::Encode(h), true);
+        // Remembered until the host answers it; while the link is down it is only remembered
+        // (the real client holds its hits back then) and sent after the rejoin.
+        hit_log.Sent({h.seq, h.id, h.health_damage, h.shield_damage, h.flags});
+        const bool up = net::GetStatus().phase == net::Phase::Connected;
+        if (up) net::SendGame(net::proto::Encode(h), true);
+        if (up && repeat_every > 0 && h.seq % static_cast<uint32_t>(repeat_every) == 0) {
+          net::SendGame(net::proto::Encode(h), true);
+          std::printf("hit    #%u on #%u sent twice (--repeat-every)\n", h.seq, id);
+        }
         ++hits_sent;
-        std::printf("hit    #%u on #%u for %.0f (host showed %.0f)\n", h.seq, id, shoot, x.health);
+        std::printf("hit    #%u on #%u for %.0f (host showed %.0f)%s\n", h.seq, id, shoot, x.health,
+                    up ? "" : " (link down: kept for the rejoin)");
         break;
       }
     }
@@ -1221,9 +1373,13 @@ int main(int argc, char** argv) {
         for (const Fake& f : wave) driven += f.client_driven ? 1 : 0;
         std::printf(" | client-driven %zu, ignored owned %u", driven, owned_ignored);
       }
+      if (drop_after > 0 || repeat_every > 0 || sessions > 1)
+        std::printf(" | sessions %u (resumed %u), hits resent %u repeated %u, roster deaths %u, unanswered %zu",
+                    sessions, resumes, hits_resent, hits_repeated, roster_died, hit_log.Size());
       std::printf("\n");
       std::fflush(stdout);
-      if (st.phase == net::Phase::Error && mode == "join") exit_code = 3;
+      // A join that ENDS in Error exits 3 (one that was in Error and came back, e.g. --away, 0).
+      exit_code = st.phase == net::Phase::Error && mode == "join" ? 3 : 0;
     }
     if (seconds && now - start >= static_cast<ULONGLONG>(seconds) * 1000) break;
     Sleep(10);
