@@ -835,6 +835,7 @@ bool ScanMenu(ULONGLONG now) {
 void LoadPaintings() {
   const std::wstring ini = IniPath();
   std::lock_guard lock(g_mu);
+  // The ini first (spots really used), then the table's guesses for the rest.
   for (const wchar_t* arena : {L"ZEP", L"BW", L"EMP", L"TWN"}) {
     wchar_t buf[256] = {};
     GetPrivateProfileStringW(L"Lobby", (std::wstring(L"Painting_") + arena).c_str(), L"", buf, 255, ini.c_str());
@@ -844,7 +845,44 @@ void LoadPaintings() {
     lobby::Painting p;
     if (lobby::FromIni(name, value, p)) g_paintings.Learn(p);
   }
-  if (!g_paintings.list.empty()) LOG_INFO("[lobby] %zu painting(s) known from earlier sessions", g_paintings.list.size());
+  const size_t seen = g_paintings.list.size();
+  for (const lobby::ArenaInfo& a : lobby::kArenas) g_paintings.Learn(lobby::GuessPainting(a));
+  LOG_INFO("[lobby] paintings: %zu known from earlier sessions, %zu from the arena table", seen,
+           g_paintings.list.size() - seen);
+}
+
+// Is the GO TO button `target` disabled in our game (an arena not unlocked yet)? 1 locked, 0 open,
+// -1 cannot tell (not loaded, or not a reactive actor). Sampler thread, guarded reads only.
+// XReactiveActor.bUseDisabled: False = the button can be used (docs/recon/arenas.md, the Transition
+// levels' Kismet enables it when the arena is bought). The bit is found by reflection on the
+// actor's own class.
+int PaintingLocked(const std::string& target) {
+  static std::string last_target;
+  static uintptr_t button = 0, button_cls = 0, mask = 0;
+  static Prop flag;
+  if (target.empty()) return -1;
+  if (target != last_target || !obj::IsValid(button)) {
+    last_target = target;
+    button = obj::FindByPath(target.c_str());
+    if (!obj::IsValid(button)) {
+      button = 0;
+      return -1;
+    }
+  }
+  const uintptr_t cls = obj::ClassOf(button);
+  if (cls != button_cls) {
+    button_cls = cls;
+    uint32_t m = 0;
+    if (!rf::FindBool(cls, "bUseDisabled", flag, m) || flag.offset <= 0) {
+      flag = Prop{};
+      m = 0;
+      LOG_WARN("[lobby] %s has no bUseDisabled: cannot tell if its arena is locked", target.c_str());
+    }
+    mask = m;
+  }
+  uint32_t v = 0;
+  if (!mask || !core::SafeRead(button + static_cast<uintptr_t>(flag.offset), v)) return -1;
+  return (v & mask) ? 1 : 0;
 }
 
 void SavePainting(const lobby::Painting& p) {
@@ -1061,7 +1099,8 @@ void HandlePlayer(const proto::Player& m) {
 void HandleLobby(const proto::Lobby& m, bool we_host, uint32_t now_ms) {
   if (m.kind == proto::LobbyKind::Ask) {
     if (we_host)
-      SetNotice("The other player would like to go to arena " + m.arena + ": take that painting to go there together");
+      SetNotice("The other player would like to go to " + lobby::ArenaLabel(m.arena) +
+                ": take that painting to go there together");
     return;
   }
   if (we_host) return;  // only the host leads
@@ -1072,12 +1111,20 @@ void HandleLobby(const proto::Lobby& m, bool we_host, uint32_t now_ms) {
   std::memcpy(p.spot.loc, m.loc, sizeof(p.spot.loc));
   p.spot.pitch = m.pitch;
   p.spot.yaw = m.yaw;
+  // The host's mod may only know the table's guess too (it says the same spot), or no painting at
+  // all (an empty target): then the table's guess is ours as well.
+  if (const lobby::ArenaInfo* info = lobby::FindArena(p.arena)) {
+    const lobby::Painting guess = lobby::GuessPainting(*info);
+    if (p.target.empty() || (p.target == guess.target && lobby::SameSpot(p.spot, guess.spot))) p = guess;
+  }
   bool news = false;
   {
     std::lock_guard lock(g_mu);
     news = !p.target.empty() && g_paintings.Learn(p);
+    // Only a guess from the host: a spot really used on this PC for the same button is better.
+    if (const lobby::Painting* own = g_paintings.ByArena(p.arena); p.guessed && own && own->target == p.target) p = *own;
   }
-  if (news) {
+  if (news && !p.guessed) {
     LOG_INFO("[lobby] learned from the host: arena %s is entered through %s", p.arena.c_str(), p.target.c_str());
     SavePainting(p);
   }
@@ -1106,18 +1153,49 @@ void MaybeFollow(bool connected, bool we_host, uint32_t now_ms) {
   }
   if (g_own.kind == proto::PlaceKind::Menu) {
     g_goal_tried_visit = g_hub_visit;
-    return SetNotice("The host is in Clash in the Clouds, arena " + p.arena + ": start Clash in the Clouds from the game's menu");
+    return SetNotice("The host is in Clash in the Clouds, " + lobby::ArenaLabel(p.arena) +
+                     ": start Clash in the Clouds from the game's menu");
   }
   if (g_own.kind != proto::PlaceKind::Hub) return;  // loading, or another arena: wait for the hub
+  const std::string label = lobby::ArenaLabel(p.arena);
+  if (!g_follow) {
+    g_goal_tried_visit = g_hub_visit;
+    return SetNotice("The host went to " + label + ". Following is switched off: take the same painting");
+  }
+  if (!r.lobby_ok) {
+    g_goal_tried_visit = g_hub_visit;
+    return SetNotice("The host went to " + label + ": take the same painting (the mod cannot do it here)");
+  }
+  // An arena still locked in our game: say so, and look again every 2 s while we stay in the hub
+  // (the player may buy it now). Its button would not take us there, and the mod never buys it.
+  static uint32_t next_look = 0;
+  static bool told_locked = false;
+  if (static_cast<int32_t>(now_ms - next_look) < 0) return;
+  next_look = now_ms + 2000;
+  const lobby::ArenaInfo* info = lobby::FindArena(p.arena);
+  const int locked = info ? PaintingLocked(info->go) : -1;
+  if (locked == 1) {
+    if (!told_locked) {
+      told_locked = true;
+      LOG_INFO("[lobby] the host went to arena %s; it is locked in our game (its GO TO button is disabled)",
+               p.arena.c_str());
+      SetFollowText("waiting: " + label + " is still locked in your game");
+    }
+    return SetNotice(lobby::LockedNotice(p.arena));
+  }
+  if (told_locked) {
+    told_locked = false;
+    LOG_INFO("[lobby] arena %s is open in our game now: following the host", p.arena.c_str());
+  }
   g_goal_tried_visit = g_hub_visit;
-  if (!g_follow) return SetNotice("The host went to arena " + p.arena + ". Following is switched off: take the same painting");
-  if (!r.lobby_ok) return SetNotice("The host went to arena " + p.arena + ": take the same painting (the mod cannot do it here)");
   const lobby::Cmd cmd = g_follow_run.Start(p, g_own, now_ms);
   if (g_follow_run.step == lobby::Step::Failed) {
-    SetFollowText("not following the host to arena " + p.arena + ": " + g_follow_run.why);
-    return SetNotice("The host went to arena " + p.arena + ": take the same painting");
+    SetFollowText("not following the host to " + label + ": " + g_follow_run.why);
+    return SetNotice("The host went to " + label + ": take the same painting");
   }
-  SetFollowText("following the host to arena " + p.arena);
+  LOG_INFO("[lobby] following the host to arena %s through %s (%s spot%s)", p.arena.c_str(), p.target.c_str(),
+           p.guessed ? "the table's guessed" : "a used", locked == 0 ? ", button open" : ", button state unknown");
+  SetFollowText("following the host to " + label);
   SetNotice("");
   Exec(cmd, p.spot);
 }
@@ -1138,7 +1216,7 @@ void HandlePlace(const proto::Place& m, bool we_host) {
   if (!we_host && other_in_citc && g_own.kind == proto::PlaceKind::Menu)
     SetNotice("The host is in Clash in the Clouds: start it from the game's menu to join");
   else if (we_host && w.kind == proto::PlaceKind::Arena && g_own.kind == proto::PlaceKind::Hub)
-    SetNotice("The other player is in arena " + w.arena + " without you");
+    SetNotice("The other player is in " + lobby::ArenaLabel(w.arena) + " without you");
   else if (w == g_own || w.kind == proto::PlaceKind::Loading)
     SetNotice("");
 }
@@ -1163,7 +1241,7 @@ bool OnUse(uintptr_t self, uintptr_t /*fn*/, void* /*parms*/) {
     ask.arena = arena;
     ask.target = target;
     Send(proto::Encode(ask), true);
-    SetNotice("The host picks the arena. The host was asked to go to arena " + arena);
+    SetNotice("The host picks the arena. The host was asked to go to " + lobby::ArenaLabel(arena));
   }
   return false;
 }
@@ -1380,9 +1458,10 @@ void Tick(const PlayerSnapshot& s) {
                                                  : g_follow_run.Cancel("following was switched off");
     Exec(cmd, g_follow_run.goal.spot);
     if (g_follow_run.step == lobby::Step::Done)
-      SetFollowText("followed the host to arena " + g_follow_run.goal.arena);
+      SetFollowText("followed the host to " + lobby::ArenaLabel(g_follow_run.goal.arena));
     else if (g_follow_run.step == lobby::Step::Failed)
-      SetFollowText("could not follow the host to arena " + g_follow_run.goal.arena + ": " + g_follow_run.why);
+      SetFollowText("could not follow the host to " + lobby::ArenaLabel(g_follow_run.goal.arena) + ": " +
+                    g_follow_run.why);
   }
 
   ResolveWantedGear();
@@ -1418,8 +1497,8 @@ void Tick(const PlayerSnapshot& s) {
   st.own_gained = g_ledger.own_gained;
   st.last_added = g_last_added;
   st.last_added_age_ms = g_last_added ? now_ms - g_last_added_ms : 0;
-  st.own_place = lobby::Describe(g_own, g_own_wave, g_own_waves);
-  st.other_place = connected && g_other_known ? lobby::Describe(g_other, g_other_wave) : "";
+  st.own_place = lobby::Label(g_own, g_own_wave, g_own_waves);
+  st.other_place = connected && g_other_known ? lobby::Label(g_other, g_other_wave) : "";
   st.notice = g_notice;
   st.follow = g_follow_text;
   st.own_name = g_name;
@@ -1434,7 +1513,8 @@ void Tick(const PlayerSnapshot& s) {
   st.follow_tick = g_follow_tick;
   st.paintings_known = static_cast<int>(g_paintings.list.size());
   st.paintings.clear();
-  for (const auto& painting : g_paintings.list) st.paintings += (st.paintings.empty() ? "" : ", ") + painting.arena;
+  for (const auto& painting : g_paintings.list)
+    st.paintings += (st.paintings.empty() ? "" : ", ") + painting.arena + (painting.guessed ? " (spot guessed)" : "");
   st.connected = connected;
   st.hosting = ns.hosting;
   st.last = g_last;

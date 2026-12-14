@@ -147,6 +147,12 @@ target_compile_options(resume_test PRIVATE /W4 /permissive- /utf-8)
 add_test(NAME resume COMMAND resume_test)
 set_tests_properties(resume PROPERTIES TIMEOUT 10)
 
+add_executable(foe_test tests/foe_test.cpp)
+target_include_directories(foe_test PRIVATE src)
+target_compile_options(foe_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME foe COMMAND foe_test)
+set_tests_properties(foe PROPERTIES TIMEOUT 10)
+
 add_executable(protocol_test tests/protocol_test.cpp src/net/protocol.cpp)
 target_include_directories(protocol_test PRIVATE src)
 target_compile_options(protocol_test PRIVATE /W4 /permissive- /utf-8)

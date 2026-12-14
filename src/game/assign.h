@@ -24,7 +24,10 @@
 //     owner by aggro stay. Distance switches (rule 3) that would push a player over that cap
 //     are not made, so balance and distance never undo each other. Aggro switches may exceed
 //     the cap; balance then hands one of the owner's other enemies over instead.
-//  6. Every change (except rule 2) waits until the enemy's last change is hold_ms old.
+//  6. Every change (except rules 2 and 7) waits until the enemy's last change is hold_ms old.
+//  7. 0.11.0: a pinned enemy (the host player's ally: possessed, or a tear's; or one riding a
+//     skyline) stays with the host. One at the client comes back at once, without hold time;
+//     pinned enemies are not counted for the balance rule.
 //
 // Deterministic: time is passed in, enemies are handled in vector order, ties break by id.
 namespace it::game::assign {
@@ -48,6 +51,7 @@ struct Enemy {
   // Time of the last hit by each player; 0 = never.
   uint64_t last_hit_by_host_ms = 0;
   uint64_t last_hit_by_client_ms = 0;
+  bool pinned = false;  // rule 7: stays with the host
 };
 
 struct Players {
@@ -95,10 +99,12 @@ inline std::vector<uint16_t> Update(std::vector<Enemy>& enemies, const Players& 
       if (e.alive && e.to_client) set(e, false);
     return changed;
   }
+  for (Enemy& e : enemies)
+    if (e.alive && e.pinned && e.to_client) set(e, false);
 
   int n = 0, at_client = 0;
   for (const Enemy& e : enemies)
-    if (e.alive) {
+    if (e.alive && !e.pinned) {
       ++n;
       if (e.to_client) ++at_client;
     }
@@ -110,7 +116,7 @@ inline std::vector<uint16_t> Update(std::vector<Enemy>& enemies, const Players& 
   const float k2 = prm.switch_ratio * prm.switch_ratio;
   const float a2 = prm.aggro_factor * prm.aggro_factor;
   for (Enemy& e : enemies) {
-    if (!e.alive || !detail::HoldOver(e, now_ms, prm)) continue;
+    if (!e.alive || e.pinned || !detail::HoldOver(e, now_ms, prm)) continue;
     const int aggro = detail::AggroSide(e, now_ms, prm);
     float dh = detail::Dist2(e.loc, p.host), dc = detail::Dist2(e.loc, p.client);
     if (aggro == 0) dh *= a2;
@@ -133,7 +139,7 @@ inline std::vector<uint16_t> Update(std::vector<Enemy>& enemies, const Players& 
       const float* to = from_client ? p.host : p.client;
       std::vector<Enemy*> cand;
       for (Enemy& e : enemies) {
-        if (!e.alive || e.to_client != from_client || !detail::HoldOver(e, now_ms, prm)) continue;
+        if (!e.alive || e.pinned || e.to_client != from_client || !detail::HoldOver(e, now_ms, prm)) continue;
         if (detail::AggroSide(e, now_ms, prm) == (from_client ? 1 : 0)) continue;
         cand.push_back(&e);
       }

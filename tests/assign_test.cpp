@@ -1,5 +1,6 @@
 // Tests for game/assign.h (which player each enemy is given to).
 #include <cmath>
+#include <algorithm>
 #include <cstdio>
 #include <vector>
 
@@ -244,6 +245,22 @@ int main() {
     CHECK(worst <= 22);
     CHECK(total <= 60);
     CHECK(total >= 4);  // the players do cross the field, so something must change
+  }
+  {
+    // 0.11.0, rule 7: a pinned enemy (the host's ally, or a skyline rider) stays with the host,
+    // even right next to the client; one at the client comes back at once; it is not counted
+    // for the balance.
+    std::vector<as::Enemy> v{E(1, 990), E(2, 980, 0, true, t0 - 10), E(3, 970), E(4, 960)};
+    v[0].pinned = true;
+    v[1].pinned = true;
+    const auto ch = as::Update(v, P(1000), t0);
+    CHECK(!v[0].to_client && !v[1].to_client);
+    CHECK(v[2].to_client && v[3].to_client);  // two others alive: cap 2, both may go
+    CHECK(std::find(ch.begin(), ch.end(), 2) != ch.end() && v[1].since_ms == t0);
+    CHECK(std::find(ch.begin(), ch.end(), 1) == ch.end());
+    v[0].pinned = false;  // possession wore off: the normal rules again (and the cap of 3 alive)
+    as::Update(v, P(1000), t0 + 10);
+    CHECK(AtClient(v) == 3 && v[0].to_client && !v[1].to_client);
   }
   if (g_failed) return 1;
   std::puts("assign: all checks passed");

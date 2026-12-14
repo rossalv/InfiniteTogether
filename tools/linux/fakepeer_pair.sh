@@ -59,6 +59,9 @@
 #              count
 #   full       a second join while the first is connected is told the session is full, and the
 #              first one's session is not disturbed
+#   allies     0.11.0: the host announces every enemy with its spawner and rank there; one enemy
+#              is the host's ally (kEnemyFriendly): the join is told, never owns it, and the host
+#              never gives it away; --no-spawner announces them as 0.10.0 did
 #
 # Environment: IT_PAIR_ARCH (i686 = the game's bitness, default; or x86_64), IT_PAIR_PORT
 # (default 7777), FAKEPEER (a fakepeer.exe to use; default: the one check.sh fakepeer builds,
@@ -69,7 +72,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 SCENARIOS=(connect wave ownership restart death request hostrequest gait nogait section player wavewait
            actions money moneymatch moneysep lobby going ask reject
-           resume resumekill hostdrop repeat leave full)
+           resume resumekill hostdrop repeat leave full allies)
 ARCH="${IT_PAIR_ARCH:-i686}"
 PORT="${IT_PAIR_PORT:-7777}"
 FP="${FAKEPEER:-$OUT/fakepeer/$ARCH/fakepeer.exe}"
@@ -183,6 +186,27 @@ ids() {  # file regex: the sorted distinct "#<n>" ids (first in each matching li
 }
 
 # ---- scenarios -------------------------------------------------------------------------------
+sc_allies() {
+  # #1 is the client's; #2 is the host's ally; #3..#5 stay with the host.
+  run_pair 20 14 --enemies "$WAVE" --target-client 1 --friendly 1 -- || return 0
+  expect_rc 0 0
+  expect "$J" '^origin #1 spawner DCLA_FAKE_Wave1\|XAIRandomAppearanceGroupSpawner_0 rank 0 faction 6$' "join: #1's spawner and rank"
+  expect "$J" '^origin #2 spawner DCLA_FAKE_Wave1\|XAIRandomAppearanceGroupSpawner_1 rank 0 faction 1$' "join: #2's spawner (an ally's faction)"
+  expect "$J" '^origin #3 spawner DCLA_FAKE_Wave1\|XAIRandomAppearanceGroupSpawner_0 rank 1 faction 6$' "join: #3 is the second of spawner 0"
+  expect "$J" '^origin #5 spawner DCLA_FAKE_Wave1\|XAIRandomAppearanceGroupSpawner_0 rank 2 ' "join: #5 is the third of spawner 0"
+  expect "$J" "^friend #2 is the host's ally \(stays with the host\)$" "join: #2 is the host's ally"
+  expect_none "$J" '^friend #[13-9]' "join: no other enemy is an ally"
+  expect "$J" '^owner  #1 is ours now \(client-driven\)' "join owns #1"
+  expect_none "$J" '^owner  #2 is ours now' "join never owns the host's ally"
+  # Without spawners (a 0.10.0-style host): no origin lines, the rest as before.
+  SC=allies-nospawner
+  run_pair 14 8 --enemies "$WAVE" --no-spawner -- || return 0
+  expect_rc 0 0
+  expect "$J" '^spawn  #5 ' "join: the five enemies are announced"
+  expect_none "$J" '^origin ' "join: no spawner without one"
+  SC=allies
+}
+
 sc_connect() {
   run_pair 18 12 -- || return 0
   expect_rc 0 0

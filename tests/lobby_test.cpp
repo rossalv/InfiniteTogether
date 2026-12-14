@@ -62,6 +62,43 @@ int main() {
         lb::FindArena("EMP")->price == 1000 && lb::FindArena("ZEP")->price == 0 && !lb::FindArena("HUB"));
   CHECK(lb::ArenaLabel("EMP") == "Emporia Arcade (EMP)" && lb::ArenaLabel("XYZ") == "XYZ");
   CHECK(std::string(lb::FindArena("ZEP")->unlock).empty() && !std::string(lb::FindArena("BW")->unlock).empty());
+  {  // The table's guesses: the Zeal's is the spot measured in game (2026-12-11).
+    const lb::Painting z = lb::GuessPainting(*lb::FindArena("ZEP"));
+    CHECK(z.guessed && z.arena == "ZEP" && z.target == lb::FindArena("ZEP")->go && z.spot.section == 0);
+    CHECK(z.spot.loc[0] > 49789.f && z.spot.loc[0] < 49791.f && z.spot.loc[1] > -16722.f && z.spot.loc[1] < -16720.f &&
+          z.spot.loc[2] > 5379.f && z.spot.loc[2] < 5381.f && z.spot.yaw == 32768 && z.spot.pitch == 0);
+    for (const lb::ArenaInfo& a : lb::kArenas) {
+      const lb::Painting g = lb::GuessPainting(a);
+      CHECK(g.spot.loc[0] > a.button[0] && g.spot.loc[2] < a.button[2] && g.target == a.go);
+    }
+    // A guess only fills a gap; a used spot replaces a guess and is worth saving; a new spot for
+    // the same button is worth saving too.
+    lb::Paintings k;
+    CHECK(k.Learn(z) && k.list.size() == 1 && k.ByArena("ZEP")->guessed);
+    CHECK(!k.Learn(z));
+    lb::Painting used = z;
+    used.guessed = false;
+    used.spot.pitch = -120;
+    CHECK(k.Learn(used) && !k.ByArena("ZEP")->guessed && k.list.size() == 1);
+    CHECK(!k.Learn(z) && !k.ByArena("ZEP")->guessed);  // a guess never replaces a used spot
+    CHECK(!k.Learn(used));
+    used.spot.loc[0] += 40.f;
+    CHECK(k.Learn(used) && k.ByArena("ZEP")->spot.loc[0] > 49820.f);
+    lb::Spot a{}, b{};
+    a.loc[0] = 1.f;
+    b.loc[0] = 1.5f;
+    b.yaw = 100;
+    CHECK(lb::SameSpot(a, b));
+    b.yaw = 200;
+    CHECK(!lb::SameSpot(a, b));
+  }
+  {  // A locked arena: what the joiner is told.
+    CHECK(lb::LockedNotice("EMP") == "The host went to Emporia Arcade (EMP). It is still locked in your game: unlock "
+                                     "it at its painting in the hub ($1000), then the mod takes you there");
+    CHECK(lb::LockedNotice("ZEP").find("starter items") != std::string::npos);
+    CHECK(lb::Label(At(PK::Arena, "TWN"), 2, 15) == "in Raven's Dome (TWN), wave 2 of 15" &&
+          lb::Label(At(PK::Hub)) == "in the hub");
+  }
 
   CHECK(lb::Classify(false, "", {}).kind == PK::Loading);
   CHECK(lb::Classify(true, "XEntry_P", {}).kind == PK::Menu);

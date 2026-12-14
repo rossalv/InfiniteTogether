@@ -58,15 +58,17 @@ struct ArenaInfo {
   int price;           // to unlock it in the hub, in Silver Eagles (0 = opened by the starter items)
   const char* go;      // full path of its GO TO button (what a player uses to enter it)
   const char* unlock;  // full path of its UNLOCK button ("" = none)
+  float button[3];     // where its GO TO button is (XPrivateLocalLocation; the hub has no floating section)
 };
 inline constexpr ArenaInfo kArenas[] = {
-    {"ZEP", "The O.P.S. Zeal", 0, "DLCA_ZEP_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_3", ""},
+    {"ZEP", "The O.P.S. Zeal", 0, "DLCA_ZEP_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_3", "",
+     {49652.0f, -16720.8f, 5532.0f}},
     {"BW", "Duke and Dimwit Theater", 250, "DLCA_BW_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_0",
-     "DLCA_BW_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_3"},
+     "DLCA_BW_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_3", {49660.0f, -17020.9f, 5532.0f}},
     {"EMP", "Emporia Arcade", 1000, "DLCA_EMP_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_2",
-     "DLCA_EMP_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_1"},
+     "DLCA_EMP_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_1", {49676.1f, -18261.7f, 5544.0f}},
     {"TWN", "Raven's Dome", 500, "DLCA_TWN_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_0",
-     "DLCA_TWN_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_2"},
+     "DLCA_TWN_Transition.TheWorld.PersistentLevel.XReactiveStaticMeshActor_2", {49662.0f, -17991.9f, 5548.0f}},
 };
 inline const ArenaInfo* FindArena(const std::string& code) {
   const std::string u = Upper(code);
@@ -144,6 +146,13 @@ inline std::string Describe(const Where& w, int wave = 0, int waves = 0) {
     default: return "somewhere else";
   }
 }
+// The same for the player (overlay, lobby panel): the arena by its name.
+inline std::string Label(const Where& w, int wave = 0, int waves = 0) {
+  if (w.kind != proto::PlaceKind::Arena) return Describe(w, wave, waves);
+  std::string s = "in " + ArenaLabel(w.arena);
+  if (wave > 0) s += ", wave " + std::to_string(wave) + (waves > 0 ? " of " + std::to_string(waves) : "");
+  return s;
+}
 
 // ---- the paintings, as learned -------------------------------------------------------------
 struct Spot {
@@ -155,7 +164,36 @@ struct Painting {
   std::string arena;   // "ZEP"
   std::string target;  // full path of the actor
   Spot spot;           // where a player stood and looked when using it
+  bool guessed = false;  // from the arena table (GuessPainting), not seen used yet on this PC
 };
+
+inline bool SameSpot(const Spot& a, const Spot& b) {
+  const auto close_to = [](float x, float y) { return x - y < 1.0f && y - x < 1.0f; };
+  const auto turn = [](int32_t x, int32_t y) { return x - y < 182 && y - x < 182; };  // one degree
+  return a.section == b.section && close_to(a.loc[0], b.loc[0]) && close_to(a.loc[1], b.loc[1]) &&
+         close_to(a.loc[2], b.loc[2]) &&
+         turn(a.pitch, b.pitch) && turn(a.yaw, b.yaw);
+}
+
+// An arena's painting before anyone used it on this PC (0.11.0). The button is the table's; the
+// spot is a guess for all but the Zeal: the four GO TO buttons hang on one gallery wall (x about
+// 49650), and the Zeal's was used in game from 138 units in front of it (+x), 152 below it,
+// looking along -x (2026-12-11: 49790 -16721 5380, yaw 32768). Following only presses Use when
+// the game itself offers that button, so a wrong guess fails with "did not come into reach";
+// the spot a player really used replaces it (Learn).
+inline Painting GuessPainting(const ArenaInfo& a) {
+  Painting p;
+  p.arena = a.code;
+  p.target = a.go;
+  p.spot.section = 0;
+  p.spot.loc[0] = a.button[0] + 138.0f;
+  p.spot.loc[1] = a.button[1];
+  p.spot.loc[2] = a.button[2] - 152.0f;
+  p.spot.pitch = 0;
+  p.spot.yaw = 32768;
+  p.guessed = true;
+  return p;
+}
 
 struct Paintings {
   std::vector<Painting> list;
@@ -170,14 +208,15 @@ struct Paintings {
       if (p.target == target) return &p;
     return nullptr;
   }
-  // True if this changed what is known (worth saving).
+  // True if this changed what is known (worth saving). A guess only fills a gap.
   bool Learn(const Painting& p) {
     if (p.arena.empty() || p.target.empty()) return false;
+    if (p.guessed && (ByArena(p.arena) || ByTarget(p.target))) return false;
     // One target leads to one arena: a stale entry for the same target goes.
     std::erase_if(list, [&](const Painting& o) { return o.target == p.target && o.arena != p.arena; });
     for (auto& o : list) {
       if (o.arena != p.arena) continue;
-      const bool same = o.target == p.target;
+      const bool same = o.target == p.target && o.guessed == p.guessed && SameSpot(o.spot, p.spot);
       o = p;
       return !same;
     }
@@ -221,6 +260,18 @@ inline bool BlockUse(bool lock_on, bool connected_as_joiner, const Paintings& kn
   if (!p) return false;
   if (arena) *arena = p->arena;
   return !(host.kind == proto::PlaceKind::Arena && host.arena == p->arena);
+}
+
+// The host went to `arena`, and in the joiner's game its GO TO button is still disabled
+// (XReactiveActor.bUseDisabled). The mod never buys an arena for the player.
+inline std::string LockedNotice(const std::string& arena) {
+  const ArenaInfo* a = FindArena(arena);
+  std::string s = "The host went to " + ArenaLabel(arena) + ". It is still locked in your game: ";
+  if (a && a->price > 0)
+    s += "unlock it at its painting in the hub ($" + std::to_string(a->price) + ")";
+  else
+    s += "take the starter items in the hub to open it";
+  return s + ", then the mod takes you there";
 }
 
 // ---- following the host through a painting -------------------------------------------------

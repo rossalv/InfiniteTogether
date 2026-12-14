@@ -21,6 +21,7 @@
 #include "game/assign.h"
 #include "game/call.h"
 #include "game/devcmd.h"
+#include "game/foe.h"
 #include "game/gait.h"
 #include "game/game_thread.h"
 #include "game/gate.h"
@@ -70,6 +71,14 @@ struct Resolved {
   const call::Function* killed = nullptr;     // XGameInfo.Killed (event we watch)
   int killed_name = -1;
   int killed_killer = -1, killed_pawn = -1;  // parameter offsets in XGameInfo.Killed
+  // 0.11.0 (all optional, game/foe.h): what spawned a pawn, and whose side it is on.
+  uintptr_t ctrl_cls = 0;                     // Engine.Controller
+  int spawn_name = -1, spawn_level = -1;      // XPawn.SpawnInfo.NameOfSpawner / .ContainingLevelName
+  Prop owner;                                 // Actor.Owner (the spawner, when SpawnInfo says nothing)
+  Prop faction, mes_faction;                  // XPawn.Faction / MesmerizedFaction (NameProperty)
+  Prop faction_id, mes_id;                    // XPawn.FactionID / MesmerizedFactionID (ByteProperty)
+  Prop mes_level;                             // XPawn.CurrentMesmerizedLevel (FloatProperty)
+  Prop state_flags;                           // XPawn.PawnStateFlags (8 bytes; bit 55 = EPS_Suiciding)
 } r;
 
 bool BoolMask(uintptr_t cls, const char* name, Prop& p, uint32_t& mask) {
@@ -117,6 +126,28 @@ bool Resolve() {
     if (const auto* p = x.killed->Find("KilledPawn")) x.killed_pawn = p->offset;
   }
   x.killed_name = ue::names::IndexOf("Killed");
+  // 0.11.0: spawner and faction fields (docs/recon/classes_0.11.0.md); each one optional.
+  x.ctrl_cls = obj::FindByPath("Engine.Controller", "Class");
+  if (x.xpawn) {
+    Prop info;
+    if (rf::FindProp(x.xpawn, "SpawnInfo", info) && info.type == "StructProperty") {
+      if (const uintptr_t st = rf::StructOf(info)) {
+        Prop a, b;
+        if (rf::FindProp(st, "NameOfSpawner", a) && a.type == "NameProperty") x.spawn_name = info.offset + a.offset;
+        if (rf::FindProp(st, "ContainingLevelName", b) && b.type == "NameProperty") x.spawn_level = info.offset + b.offset;
+      }
+    }
+    const auto typed = [&](const char* name, const char* type, Prop& p) {
+      if (!rf::FindProp(x.xpawn, name, p) || p.type != type || p.offset <= 0) p = {};
+    };
+    typed("Faction", "NameProperty", x.faction);
+    typed("MesmerizedFaction", "NameProperty", x.mes_faction);
+    typed("FactionID", "ByteProperty", x.faction_id);
+    typed("MesmerizedFactionID", "ByteProperty", x.mes_id);
+    typed("CurrentMesmerizedLevel", "FloatProperty", x.mes_level);
+    if (!rf::FindProp(x.xpawn, "PawnStateFlags", x.state_flags) || x.state_flags.elem_size != 8) x.state_flags = {};
+  }
+  if (actor && (!rf::FindProp(actor, "Owner", x.owner) || x.owner.type != "ObjectProperty")) x.owner = {};
   if (!props) {
     LOG_WARN("[combat] reflection lookup failed (try %d): combat sync disabled for now", tries);
     return false;
@@ -131,6 +162,12 @@ bool Resolve() {
            "XKilledBy %s, Killed params killer@%d pawn@%d",
            r.health.offset, r.shield.offset, r.controller.offset, r.archetype.offset,
            r.killed_by ? "ok" : "missing", r.killed_killer, r.killed_pawn);
+  LOG_INFO("[combat] spawner: SpawnInfo.NameOfSpawner %s, ContainingLevelName %s, Actor.Owner %s; side: Faction %s, "
+           "MesmerizedFaction %s, FactionID %s, MesmerizedFactionID %s, CurrentMesmerizedLevel %s, PawnStateFlags %s",
+           r.spawn_name >= 0 ? "ok" : "missing", r.spawn_level >= 0 ? "ok" : "missing", r.owner.offset > 0 ? "ok" : "missing",
+           r.faction.offset > 0 ? "ok" : "missing", r.mes_faction.offset > 0 ? "ok" : "missing",
+           r.faction_id.offset > 0 ? "ok" : "missing", r.mes_id.offset > 0 ? "ok" : "missing",
+           r.mes_level.offset > 0 ? "ok" : "missing", r.state_flags.offset > 0 ? "ok" : "missing");
   return true;
 }
 
@@ -160,12 +197,73 @@ bool IsEnemyController(uintptr_t ctrl) {
   return ue::reflection::IsA(c, r.ai_ctrl) && !(r.liz_ctrl && ue::reflection::IsA(c, r.liz_ctrl));
 }
 
+// An FName in memory (index, number) as text, "" if unreadable.
+std::string NameAt(uintptr_t addr) {
+  int32_t raw[2] = {};
+  if (!core::SafeRead(addr, raw) || raw[0] <= 0) return "";
+  std::string n = ue::names::Get(raw[0]);
+  if (!n.empty() && raw[1] > 0 && raw[1] < 0x1000000) n += "_" + std::to_string(raw[1] - 1);
+  return n;
+}
+
+// 0.11.0: which placed spawner made this pawn (game/foe.h). XPawn.SpawnInfo first; then the
+// pawn's Owner, when that is an actor placed in a level (not a controller or a pawn).
+struct Origin {
+  std::string level, spawner;
+  const char* how = "none";
+  std::string Key() const { return foe::Key(level, spawner); }
+};
+Origin OriginOf(uintptr_t pawn) {
+  Origin o;
+  if (r.spawn_name >= 0) {
+    o.spawner = NameAt(pawn + static_cast<uintptr_t>(r.spawn_name));
+    if (r.spawn_level >= 0) o.level = NameAt(pawn + static_cast<uintptr_t>(r.spawn_level));
+    if (!o.Key().empty()) {
+      o.how = "SpawnInfo";
+      return o;
+    }
+    o = Origin{};
+  }
+  if (r.owner.offset > 0) {
+    const uintptr_t owner = Field<uintptr_t>(pawn, r.owner);
+    if (owner && obj::IsValid(owner)) {
+      const uintptr_t c = obj::ClassOf(owner);
+      const bool actor_like = !ue::reflection::IsA(c, r.xpawn) && !(r.ctrl_cls && ue::reflection::IsA(c, r.ctrl_cls));
+      if (actor_like && foe::SplitActorPath(obj::PathOf(owner), o.level, o.spawner)) {
+        o.how = "Owner";
+        return o;
+      }
+    }
+  }
+  return Origin{};
+}
+
+// 0.11.0: whose side a pawn is on now (game/foe.h). Cheap: a few guarded reads.
+foe::Sample FoeOf(uintptr_t pawn) {
+  foe::Sample s;
+  if (r.mes_level.offset > 0) {
+    s.level_read = true;
+    s.mesmerized_level = Field<float>(pawn, r.mes_level);
+    if (!std::isfinite(s.mesmerized_level)) s.mesmerized_level = 0.f;
+  }
+  if (r.state_flags.offset > 0) s.suiciding = (Field<uint64_t>(pawn, r.state_flags) >> 55) & 1;
+  if (r.faction.offset > 0) s.faction = NameAt(pawn + static_cast<uintptr_t>(r.faction.offset));
+  if (r.mes_faction.offset > 0) s.mesmerized_faction = NameAt(pawn + static_cast<uintptr_t>(r.mes_faction.offset));
+  if (r.faction_id.offset > 0) s.faction_id = Field<uint8_t>(pawn, r.faction_id);
+  if (r.mes_id.offset > 0) s.mesmerized_id = Field<uint8_t>(pawn, r.mes_id);
+  return s;
+}
+
 // ---- state --------------------------------------------------------------------------------
 struct Enemy {
   uint16_t id = 0;
   Ref ref;
   std::string archetype;
   uint16_t order = 0;
+  Origin origin;          // 0.11.0: its spawner (EnemySpawn.spawner/level)
+  uint16_t rank = 0;      // n-th enemy of that spawner
+  uint8_t faction = 255;  // FactionID when first seen
+  bool friendly = false;  // the host player's ally right now (possessed, or a tear's): kEnemyFriendly
   float health_max = 0;
   bool alive = true;
   bool targets_client = false;  // Phase 6: given to the client player (see kEnemyTargetsClient)
@@ -213,6 +311,7 @@ Killers g_killers;  // pawn -> Killer, from XGameInfo.Killed (bounded, game/kill
 Status g_status;
 uint16_t g_next_id = 1;
 std::map<std::string, uint16_t> g_order;  // per archetype: how many seen on this map
+foe::Ranks g_ranks;                       // per spawner: how many seen on this map (0.11.0)
 std::string g_map;
 uint32_t g_session = 0;
 ULONGLONG g_next_scan = 0;
@@ -509,6 +608,7 @@ void Reset(const char* why, bool tell = false) {
   g_enemies.clear();
   if (tell && had) SendRoster();  // the client learns the new epoch
   g_order.clear();
+  g_ranks.Clear();
   g_next_scan = 0;  // look for enemies again at once
   SetHostBlock({});
   if (!g_deferred.empty()) LOG_INFO("[combat] %zu waiting client hits dropped (%s)", g_deferred.size(), why);
@@ -563,6 +663,10 @@ proto::EnemySpawn SpawnMsg(const Enemy& e) {
   core::SafeCopy(rot, reinterpret_cast<const void*>(e.ref.ptr + static_cast<uintptr_t>(r.rot.offset)), 12);
   m.yaw = rot[1];
   m.health_max = e.health_max;
+  m.spawner = e.origin.spawner;
+  m.level = e.origin.level;
+  m.rank = e.rank;
+  m.faction = e.faction;
   return m;
 }
 
@@ -591,6 +695,11 @@ void Scan(const std::string& map) {
     const uintptr_t arch = Field<uintptr_t>(o, r.archetype);
     e.archetype = obj::IsValid(arch) ? obj::PathOf(arch) : "?";
     e.order = g_order[e.archetype]++;
+    e.origin = OriginOf(o);
+    e.rank = g_ranks.Take(e.origin.Key());
+    const foe::Sample side = FoeOf(o);
+    e.faction = side.faction_id >= 0 && side.faction_id <= 255 ? static_cast<uint8_t>(side.faction_id) : 255;
+    e.friendly = foe::Judge(side) == foe::Side::Ally;
     e.health_max = Field<float>(o, r.health_max);
     e.target_since = GetTickCount64();  // no hand-over before the client can have a copy
     e.seen_at = e.target_since;
@@ -604,6 +713,14 @@ void Scan(const std::string& map) {
     }
     SetLast("enemy #%u %s (%s #%u), health %.0f", e.id, obj::NameOf(o).c_str(), e.archetype.c_str(),
             e.order, Field<float>(o, r.health));
+    static int origin_logs = 0;
+    if (origin_logs < 40 || e.friendly) {
+      ++origin_logs;
+      LOG_INFO("[combat] enemy #%u: spawner %s (%s, rank %u), faction %s / %d, %s%s", e.id,
+               e.origin.Key().empty() ? "unknown" : e.origin.Key().c_str(), e.origin.how, e.rank,
+               side.faction.empty() ? "?" : side.faction.c_str(), side.faction_id, foe::Name(foe::Judge(side)),
+               e.friendly ? ": the host's ally, it stays with the host" : "");
+    }
   }
 }
 
@@ -642,9 +759,11 @@ void HostRestartDetected(const PlayerSnapshot& s, int vanished) {
   // its own new wave, and announce them again after the message.
   // Entries marked dead earlier in this pass are skipped (erased after the pass).
   g_order.clear();
+  g_ranks.Clear();
   for (Enemy& e : g_enemies) {
     if (!e.alive || !Same(e.ref)) continue;
     e.order = g_order[e.archetype]++;
+    e.rank = g_ranks.Take(e.origin.Key());
     net::SendGame(proto::Encode(SpawnMsg(e)), true);
   }
 }
@@ -794,6 +913,15 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
       en.section = gait::WireSection(op.section);
     }
     if (walk.crouched) en.flags |= proto::kEnemyCrouched;
+    // 0.11.0: the host player's ally now (possessed by us, or a tear's): it stays with the host
+    // (game/assign.h rule 7) and the client is told (its copy is only placed).
+    const bool friendly = foe::Judge(FoeOf(e.ref.ptr)) == foe::Side::Ally;
+    if (friendly != e.friendly) {
+      e.friendly = friendly;
+      SetLast("enemy #%u is %s", e.id, friendly ? "the host's ally now (possessed?): it stays with the host"
+                                                 : "an enemy again");
+    }
+    if (e.friendly) en.flags |= proto::kEnemyFriendly;
     // A health drop the client's hits do not explain is the host's (or the world's) doing.
     if (e.prev_health >= 0.f && health < e.prev_health - 0.5f && now - e.hit_by_client > 400)
       e.hit_by_host = now;
@@ -816,6 +944,7 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
       a.since_ms = live[i]->target_since;
       a.last_hit_by_host_ms = live[i]->hit_by_host;
       a.last_hit_by_client_ms = live[i]->hit_by_client;
+      a.pinned = live[i]->friendly || (entries[i].flags & proto::kEnemyRiding);
       in.push_back(a);
     }
     assign::Players pl;
@@ -1264,6 +1393,8 @@ struct LocalEnemy {  // sampler thread: a local enemy pawn
   Ref ref;
   std::string archetype;
   uint16_t order = 0;
+  std::string key;   // 0.11.0: its spawner (foe::Key), "" = not read
+  uint16_t rank = 0; // n-th of that spawner here
   bool paired = false;
   bool death_noted = false;  // NotePreKills has looked at its death
 };
@@ -1277,6 +1408,8 @@ struct LocalEnemy {  // sampler thread: a local enemy pawn
 struct PreKill {
   std::string archetype;
   uint16_t order = 0;
+  std::string key;  // 0.11.0: its spawner and rank there ("" = not read)
+  uint16_t rank = 0;
 };
 std::vector<PreKill> g_prekills;  // sampler thread
 constexpr size_t kMaxPreKills = 64;
@@ -1301,6 +1434,7 @@ struct Drive {
 std::map<uint16_t, Copy> g_copies;          // sampler thread
 std::vector<LocalEnemy> g_locals;           // sampler thread
 std::map<std::string, uint16_t> g_lorder;   // sampler thread: local per-archetype order
+foe::Ranks g_lranks;                        // sampler thread: local per-spawner rank (0.11.0)
 ULONGLONG g_next_local_scan = 0;
 uintptr_t g_client_pc = 0;
 
@@ -1807,6 +1941,7 @@ void ClientReset(const char* why) {
   g_copies.clear();
   g_locals.clear();
   g_lorder.clear();
+  g_lranks.Clear();
   g_prekills.clear();
   g_next_local_scan = 0;  // find (and freeze) the local enemies again at once
   {
@@ -1835,7 +1970,7 @@ void NotePreKills() {
     if (std::any_of(g_copies.begin(), g_copies.end(), [&](const auto& kv) { return SameRef(kv.second.local, l.ref); }))
       continue;  // paired: its death goes the normal way (our Hit, or the host killed it)
     if (g_prekills.size() >= kMaxPreKills) g_prekills.erase(g_prekills.begin());
-    g_prekills.push_back({l.archetype, l.order});
+    g_prekills.push_back({l.archetype, l.order, l.key, l.rank});
     SetLast("client: %s #%u died here before the host's game had it: it will be killed there when it appears",
             l.archetype.c_str(), l.order);
   }
@@ -1881,12 +2016,26 @@ LocalScan ScanLocal(const std::string& map) {
     if (std::any_of(g_locals.begin(), g_locals.end(), [&](const LocalEnemy& l) { return l.ref.ptr == o; }))
       continue;
     if (obj::NameOf(obj::Outermost(o)) != map) continue;
+    // 0.11.0: our own player's ally (a tear's Patriot we opened, an enemy we possessed before the
+    // host's game had it) is not a copy of a host enemy: leave it to our game.
+    if (foe::Judge(FoeOf(o)) == foe::Side::Ally) {
+      static std::vector<Ref> told;
+      if (std::none_of(told.begin(), told.end(), [&](const Ref& t) { return SameRef(t, Capture(o)); })) {
+        if (told.size() > 64) told.clear();
+        told.push_back(Capture(o));
+        LOG_INFO("[combat] client: %s is our player's ally: not an enemy copy, left alone", obj::NameOf(o).c_str());
+      }
+      continue;
+    }
     LocalEnemy l;
     l.ref = Capture(o);
     if (!l.ref.ptr) continue;
     const uintptr_t arch = Field<uintptr_t>(o, r.archetype);
     l.archetype = obj::IsValid(arch) ? obj::PathOf(arch) : "?";
     l.order = g_lorder[l.archetype]++;
+    const Origin origin = OriginOf(o);
+    l.key = origin.Key();
+    l.rank = g_lranks.Take(l.key);
     g_locals.push_back(l);
     SetLast("client: local enemy %s (%s #%u)", obj::NameOf(o).c_str(), l.archetype.c_str(), l.order);
   }
@@ -1912,9 +2061,12 @@ void Pair(ULONGLONG now) {
     auto it = std::find_if(g_locals.begin(), g_locals.end(), [&](const LocalEnemy& l) { return l.ref.ptr == c.local.ptr; });
     if (it != g_locals.end()) it->paired = true;
   }
-  // Same archetype and spawn order first, then any order. A host enemy that died before our
-  // game spawned its copy still claims one (it is killed at once), or our wave never ends.
-  for (int pass = 0; pass < 2; ++pass) {
+  // Same spawner and rank first (0.11.0), then the same archetype and spawn order, then any
+  // order (foe::Matches). A host enemy that died before our game spawned its copy still claims
+  // one (it is killed at once), or our wave never ends.
+  static const char* const kPassName[foe::kPasses] = {"same spawner", "same order", "same order, other spawner",
+                                                      "other order"};
+  for (int pass = 0; pass < foe::kPasses; ++pass) {
     for (auto& [id, c] : g_copies) {
       if (c.local.ptr || (c.dead && c.ever_paired)) continue;
       // 0.9.3: we killed our copy of it and the host has not answered that hit yet (it waits
@@ -1924,9 +2076,10 @@ void Pair(ULONGLONG now) {
       // 0.9.3: a host enemy that is dead already only takes its own counterpart (same spawn
       // order). It can wait a long time now (until our wave runs), and must never take an
       // enemy of a later wave.
-      if (c.dead && pass == 1) continue;
+      if (c.dead && pass == foe::kPasses - 1) continue;
+      const foe::Who host{c.archetype, c.order, foe::Key(c.level, c.spawner), c.rank};
       for (LocalEnemy& l : g_locals) {
-        if (l.paired || l.archetype != c.archetype || (pass == 0 && l.order != c.order)) continue;
+        if (l.paired || !foe::Matches(host, foe::Who{l.archetype, l.order, l.key, l.rank}, pass)) continue;
         // Never a pawn that is already dead (killed this second, not yet pruned by ScanLocal).
         if (!Same(l.ref) || Field<float>(l.ref.ptr, r.health) <= 0.f ||
             !Field<uintptr_t>(l.ref.ptr, r.controller))
@@ -1935,8 +2088,7 @@ void Pair(ULONGLONG now) {
         c.local = l.ref;
         c.ever_paired = true;
         c.paired_at = now;  // the caller's clock: ClientTick compares it with its own `now`
-        SetLast("client: host enemy #%u paired with %s (%s)", id, obj::NameOf(l.ref.ptr).c_str(),
-                pass == 0 ? "same order" : "other order");
+        SetLast("client: host enemy #%u paired with %s (%s)", id, obj::NameOf(l.ref.ptr).c_str(), kPassName[pass]);
         break;
       }
     }
@@ -2230,8 +2382,10 @@ void ClientTick(const PlayerSnapshot& s, bool has_pawn, uint32_t session, bool c
   for (auto pk = g_prekills.begin(); pk != g_prekills.end();) {
     const auto hit_it = std::find_if(g_copies.begin(), g_copies.end(), [&](const auto& kv) {
       const Copy& c = kv.second;
-      return !c.dead && !c.local.ptr && !c.ever_paired && !c.kill_seq && c.archetype == pk->archetype &&
-             c.order == pk->order;
+      if (c.dead || c.local.ptr || c.ever_paired || c.kill_seq) return false;
+      const foe::Who host{c.archetype, c.order, foe::Key(c.level, c.spawner), c.rank};
+      const foe::Who here{pk->archetype, pk->order, pk->key, pk->rank};
+      return foe::Matches(host, here, 0) || foe::Matches(host, here, 1);
     });
     if (hit_it == g_copies.end()) {
       ++pk;

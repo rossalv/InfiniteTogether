@@ -97,6 +97,13 @@
 //   lines). Join mode remembers every hit the host has not answered, sends those again after a
 //   rejoin ("resent" lines), and marks the copies dead whose ids the roster does not list.
 //
+// 0.11.0 behaviour (protocol 9 fields):
+//   host mode announces each fake enemy with a spawner, the way a real host reads it from the
+//   pawn: level "DCLA_FAKE_Wave1", spawner "XAIRandomAppearanceGroupSpawner_<idx % 2>", and its
+//   rank at that spawner (--no-spawner leaves them out). --friendly <n>: the n enemies after the
+//   first --target-client ones are flagged kEnemyFriendly (the host player's allies) and never
+//   given to the client. Join mode prints the spawner with every spawn, and "friend" lines when an
+//   enemy becomes or stops being the host's ally; it never takes a friendly enemy as its own.
 // Protocol 7 behaviour:
 //   every enemy entry carries a Gait: kGaitAccel, plus kGaitBraking while the fake enemy is not
 //   walking (no movement-model part: fakepeer has no pedal or move type), and the floating
@@ -151,7 +158,9 @@ void Usage() {
       "         --name <text> --ready-after <s> (the lobby panel: our name, and Ready)\n"
       "protocol 9: --drop-after <s> (either: cut the link once, as a dead line would)\n"
       "         --away <s> (join, with --drop-after: stay away s seconds, then Rejoin)\n"
-      "         --repeat-every <n> (join, with --shoot: every n-th hit is sent twice)");
+      "         --repeat-every <n> (join, with --shoot: every n-th hit is sent twice)\n"
+      "0.11.0:  --friendly <n> (host: n enemies after the client's are the host's allies)\n"
+      "         --no-spawner (host: announce enemies without their spawner, like 0.10.0)");
 }
 
 // ---- protocol 8: the players' own side --------------------------------------------------------
@@ -493,6 +502,8 @@ int main(int argc, char** argv) {
   int drop_after = 0;            // protocol 9: seconds after the first session began; 0 = never
   int away = 0;                  // protocol 9, join: seconds away before Rejoin; 0 = retry by itself
   int repeat_every = 0;          // protocol 9, join: every n-th hit goes out twice
+  int friendly = 0;              // 0.11.0, host: this many enemies (after the client's) are our allies
+  bool no_spawner = false;       // 0.11.0, host: announce enemies without a spawner
 
   int i = 2;
   if (mode == "join") {
@@ -552,6 +563,8 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--drop-after") && i + 1 < argc) drop_after = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--away") && i + 1 < argc) away = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--repeat-every") && i + 1 < argc) repeat_every = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--friendly") && i + 1 < argc) friendly = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--no-spawner")) no_spawner = true;
     else if (!std::strcmp(argv[i], "--name") && i + 1 < argc) side_opts.name = argv[++i];
     else if (!std::strcmp(argv[i], "--ready-after") && i + 1 < argc) side_opts.ready_after = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--place") && i + 1 < argc) {
@@ -607,6 +620,7 @@ int main(int argc, char** argv) {
     int braking = -1;  // protocol 7: the host's gait for it (-1 not seen, 0 walking, 1 braking)
     bool crouched = false;
     int section = -1;  // protocol 7: the floating section the host says it is in (-1 not said)
+    bool friendly = false;  // 0.11.0: kEnemyFriendly
   };
   std::map<uint16_t, Seen> enemies;
   uint32_t hit_seq = 0, hits_sent = 0, deaths = 0;
@@ -635,6 +649,8 @@ int main(int argc, char** argv) {
     size_t idx = 0;  // position in the wave: #0 stands still, the first --target-client are the client's
     std::string archetype;
     uint16_t order = 0;
+    std::string spawner;  // 0.11.0: "" with --no-spawner
+    uint16_t rank = 0;
     float health = 0, loc[3] = {}, vel[3] = {};
     int32_t yaw = 0;
     uint32_t acked = 0;
@@ -651,6 +667,26 @@ int main(int argc, char** argv) {
     net::proto::Gait g;
     if (!no_gait) g.flags = static_cast<uint8_t>(net::proto::kGaitAccel | (walking ? 0 : net::proto::kGaitBraking));
     return g;
+  };
+  // 0.11.0: what a host enemy is announced with (spawner, rank).
+  auto spawn_msg = [&](const Fake& f) {
+    net::proto::EnemySpawn e;
+    e.id = f.id;
+    e.archetype = f.archetype;
+    e.order = f.order;
+    std::memcpy(e.loc, f.loc, sizeof(e.loc));
+    e.yaw = f.yaw;
+    e.health_max = enemy_hp;
+    e.section = section;
+    if (!f.spawner.empty()) {
+      e.level = "DCLA_FAKE_Wave1";
+      e.spawner = f.spawner;
+      e.rank = f.rank;
+    }
+    const bool ally = f.idx >= static_cast<size_t>(target_client) &&
+                      f.idx < static_cast<size_t>(target_client) + static_cast<size_t>(friendly);
+    e.faction = ally ? 1 : 6;  // Mesmerized / 'Founders - Assasins'
+    return e;
   };
   // The fake "game's own" wave counter we sent last (WaveState, both modes).
   int32_t game_left_sent = -2;
@@ -675,7 +711,7 @@ int main(int argc, char** argv) {
   uint32_t connected_session = 0;
   int sent_waiting = -1;
   if (!enemy_spec.empty()) {
-    std::map<std::string, uint16_t> order;
+    std::map<std::string, uint16_t> order, spawner_rank;
     size_t pos = 0;
     while (pos < enemy_spec.size()) {
       size_t end = enemy_spec.find(',', pos);
@@ -690,6 +726,10 @@ int main(int argc, char** argv) {
         f.idx = wave.size();
         f.archetype = arch;
         f.order = order[arch]++;
+        if (!no_spawner) {
+          f.spawner = "XAIRandomAppearanceGroupSpawner_" + std::to_string(f.idx % 2);
+          f.rank = spawner_rank[f.spawner]++;
+        }
         f.health = enemy_hp;
         wave.push_back(f);
       }
@@ -780,6 +820,9 @@ int main(int argc, char** argv) {
         x.section = e.section;
         std::printf("spawn  #%u %s (#%u) at (%.0f, %.0f, %.0f) section %d max %.0f\n", e.id, e.archetype.c_str(),
                     e.order, e.loc[0], e.loc[1], e.loc[2], e.section, e.health_max);
+        if (!e.spawner.empty())
+          std::printf("origin #%u spawner %s|%s rank %u faction %u\n", e.id, e.level.c_str(), e.spawner.c_str(),
+                      e.rank, e.faction);
       } else if (type == p::Type::EnemyStates) {
         p::EnemyStates b;
         if (!p::Decode(m.data(), m.size(), b)) continue;
@@ -807,13 +850,18 @@ int main(int argc, char** argv) {
                         braking < 0 ? "none sent" : braking ? "braking" : "walking", e.gait.flags, e.section,
                         std::sqrt(e.vel[0] * e.vel[0] + e.vel[1] * e.vel[1]));
           }
+          const bool ally = (e.flags & p::kEnemyFriendly) != 0;
+          if (ally != x.friendly) {
+            x.friendly = ally;
+            std::printf("friend #%u is %s\n", e.id, ally ? "the host's ally (stays with the host)" : "an enemy again");
+          }
           const bool crouched = (e.flags & p::kEnemyCrouched) != 0;
           if (crouched != x.crouched) {
             x.crouched = crouched;
             std::printf("crouch #%u %s at z %.0f\n", e.id, crouched ? "crouches" : "stands", e.loc[2]);
           }
           // Ownership flip: the host gives us this enemy; we run it from where the host had it.
-          const bool ours = (e.flags & p::kEnemyAlive) && (e.flags & p::kEnemyTargetsClient) && x.alive;
+          const bool ours = (e.flags & p::kEnemyAlive) && (e.flags & p::kEnemyTargetsClient) && x.alive && !ally;
           if (ours && !x.owned) {
             x.owned = true;
             std::memcpy(x.own_loc, e.loc, sizeof(x.own_loc));
@@ -966,12 +1014,7 @@ int main(int argc, char** argv) {
         wave_session = st.session;
         for (const Fake& f : wave) {
           if (!f.alive) continue;
-          p::EnemySpawn e;
-          e.id = f.id; e.archetype = f.archetype; e.order = f.order;
-          std::memcpy(e.loc, f.loc, sizeof(e.loc));
-          e.yaw = f.yaw; e.health_max = enemy_hp;
-          e.section = section;
-          net::SendGame(p::Encode(e), true);
+          net::SendGame(p::Encode(spawn_msg(f)), true);
         }
       }
       if (connected && !wave_started && st.has_remote && st.remote.has_pawn) {
@@ -985,13 +1028,8 @@ int main(int argc, char** argv) {
         wave_c[0] += 900.0f * std::cos(wave_face);
         wave_c[1] += 900.0f * std::sin(wave_face);
         for (Fake& f : wave) {
-          p::EnemySpawn e;
-          e.id = f.id; e.archetype = f.archetype; e.order = f.order;
           std::memcpy(f.loc, f.idx == 0 ? wave_front : wave_c, sizeof(f.loc));
-          std::memcpy(e.loc, f.loc, sizeof(e.loc));
-          e.health_max = enemy_hp;
-          e.section = section;
-          net::SendGame(p::Encode(e), true);
+          net::SendGame(p::Encode(spawn_msg(f)), true);
           std::printf("spawn  #%u %s #%u\n", f.id, f.archetype.c_str(), f.order);
         }
         next_kill = now + static_cast<ULONGLONG>(kill_every) * 1000;
@@ -1059,6 +1097,9 @@ int main(int argc, char** argv) {
           en.flags = p::kEnemyAlive;
           if (to_client) en.flags |= p::kEnemyTargetsClient;
           if (crouched) en.flags |= p::kEnemyCrouched;
+          if (f.idx >= static_cast<size_t>(target_client) &&
+              f.idx < static_cast<size_t>(target_client) + static_cast<size_t>(friendly))
+            en.flags |= p::kEnemyFriendly;
           en.last_hit_seq = f.acked;
           en.gait = fake_gait(walking);
           en.section = static_cast<int8_t>(section);
@@ -1129,12 +1170,7 @@ int main(int argc, char** argv) {
           f.client_driven = false;
           f.owned_at = 0;
           std::memcpy(f.loc, f.idx == 0 ? wave_front : wave_c, sizeof(f.loc));
-          p::EnemySpawn e;
-          e.id = f.id; e.archetype = f.archetype; e.order = f.order;
-          std::memcpy(e.loc, f.loc, sizeof(e.loc));
-          e.health_max = enemy_hp;
-          e.section = section;
-          net::SendGame(p::Encode(e), true);
+          net::SendGame(p::Encode(spawn_msg(f)), true);
           std::printf("spawn  #%u %s #%u (restarted wave)\n", f.id, f.archetype.c_str(), f.order);
         }
         wave_state_sent = false;  // announce the fresh wave below
