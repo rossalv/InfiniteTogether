@@ -2396,8 +2396,11 @@ void ClientTick(const PlayerSnapshot& s, bool has_pawn, uint32_t session, bool c
         ++g_status.resumes;
         g_status.hits_resent += static_cast<uint32_t>(again);
       }
-      SetNotice("the link to the host is back: the fight goes on (%zu copies kept, %zu of our hits sent again)", copies,
-                again);
+      if (copies || again)
+        SetNotice("the link to the host is back: the fight goes on (%zu copies kept, %zu of our hits sent again)",
+                  copies, again);
+      else  // no fight (the hub, the box): seen 2026-12-14, "the fight goes on" read oddly there
+        SetNotice("the link to the host is back");
     }
   }
   if (!connected) {
@@ -2945,9 +2948,12 @@ void Tick(const PlayerSnapshot& s) {
     const unsigned secs = static_cast<unsigned>((as_host ? resume::kHostKeepMs : resume::kClientKeepMs) / 1000);
     if (waiting && as_host)
       SetNotice("the link to the other player dropped: their place in the fight is kept for %u s", secs);
-    else if (waiting)
+    else if (waiting && net::AutoReconnect() > 0)
       SetNotice("the link to the host dropped: its enemies wait here while the mod tries to get it back (up to "
                 "%u s)", secs);
+    else if (waiting)  // AutoReconnect 0: nothing tries by itself (seen 2026-12-14: "tries ... 75 s")
+      SetNotice("the link to the host dropped: its enemies wait here for up to %u s; press Rejoin (F8, Net tab) "
+                "to go on", secs);
     else if (!connected && as_host && timed_out)
       SetNotice("the other player did not come back in %u s: the fight here goes on without them", secs);
     else if (!connected && as_host)

@@ -261,6 +261,8 @@ struct Resolved {
   Prop pawn_cyl, cyl_height;  // Pawn.CylinderComponent, CylinderComponent.CollisionHeight
   Prop delete_me;      // Actor.bDeleteMe (optional): set once the engine has destroyed it
   uint32_t delete_mask = 0;
+  Prop hidden_prop;    // Actor.bHidden (optional): read back after SetHidden (HidePart)
+  uint32_t hidden_mask = 0;
   // What the other player holds (all optional).
   Prop comp_mesh;      // SkeletalMeshComponent.SkeletalMesh
   Prop mesh_sockets;   // SkeletalMesh.Sockets
@@ -433,6 +435,7 @@ bool Resolve() {
   ResolveAnim();
   r.ok = props && actor_cls && r.spawn && r.set_mesh && r.set_loc && r.set_rot && r.get_local &&
          r.get_floating && r.get_world && r.get_floating_rot;
+  if (!actor_cls || !BoolProp(actor_cls, "bHidden", r.hidden_prop, r.hidden_mask)) r.hidden_mask = 0;
   if (!actor_cls || !BoolProp(actor_cls, "bDeleteMe", r.delete_me, r.delete_mask)) {
     r.delete_mask = 0;
     LOG_WARN("Puppet: Actor.bDeleteMe not found; relying on GObjects index + name alone");
@@ -740,7 +743,21 @@ bool Move(Puppet& p, Vec feet, int32_t yaw, int section = 0) {
 
 bool HidePart(const ActorRef& part, bool hidden) {
   call::Params h(*r.set_hidden);
-  return Same(part) && h.SetAt(0, static_cast<uint32_t>(hidden ? 1 : 0)) && call::Invoke(part.ptr, h);
+  if (!Same(part) || !h.SetAt(0, static_cast<uint32_t>(hidden ? 1 : 0)) || !call::Invoke(part.ptr, h)) return false;
+  // 0.11.1: read Actor.bHidden back. Seen 2026-12-14 (external read): the body's bit flipped,
+  // the head's (a SkeletalMeshActorSpawnable too) stayed as it was. Logged once per actor.
+  uint32_t flags = 0;
+  if (r.hidden_mask && core::SafeRead(part.ptr + static_cast<uintptr_t>(r.hidden_prop.offset), flags) &&
+      ((flags & r.hidden_mask) != 0) != hidden) {
+    static std::vector<uintptr_t> told;
+    if (std::find(told.begin(), told.end(), part.ptr) == told.end()) {
+      if (told.size() > 64) told.clear();
+      told.push_back(part.ptr);
+      LOG_WARN("Puppet: SetHidden(%d) on %s ran, but its bHidden still reads %d (flags 0x%08X)", hidden ? 1 : 0,
+               obj::NameOf(part.ptr).c_str(), hidden ? 0 : 1, flags);
+    }
+  }
+  return true;
 }
 
 // Actor.SetHidden on every part. A hidden puppet keeps its meshes and clips loaded: they are
@@ -751,7 +768,10 @@ bool SetHidden(Puppet& p, bool hidden) {
   bool ok = true;
   for (const ActorRef* part : {&p.body, &p.head}) {
     if (!part->ptr) continue;
-    ok = HidePart(*part, hidden) && ok;
+    if (HidePart(*part, hidden)) continue;
+    ok = false;
+    LOG_WARN("Puppet: SetHidden(%d) on the %s failed (%s)", hidden ? 1 : 0, part == &p.body ? "body" : "head",
+             Same(*part) ? "the call failed" : "the actor is gone");
   }
   // The gun stays hidden until it is in the hand; a failure here is its own (ShowGear drops a
   // gun that is gone).
