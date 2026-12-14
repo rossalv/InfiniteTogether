@@ -37,7 +37,7 @@ before each restart of the game, named after the part (`log-part1.txt`, ...).
    `JoinHost=localhost` in it. For tonight set `[Dev] Commands=1` and **`[Combat] CopyMode=0`**
    (CopyMode=2 made the copies "walk" on their own in the 2026-12-12 two-PC run). The file is
    put back in step 48.
-2. In the repo (`C:\Users\rfalv\ClaudeProjects\InfiniteTogether`): `git fetch origin
+2. In the repo checkout on the PC: `git fetch origin
    claude/project-thread-s5aqak` and check out that branch (head = the commit this file came in,
    or newer).
 3. Build: `cmake -S . -B build -G "Visual Studio 17 2022" -A Win32`, then
