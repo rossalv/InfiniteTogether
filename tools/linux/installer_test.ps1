@@ -21,6 +21,13 @@ function Get-NetFirewallRule {
 }
 function Get-NetIPAddress { return [pscustomobject]@{ IPAddress = '192.168.1.20' }, [pscustomobject]@{ IPAddress = '100.101.102.103' } }
 function Unblock-File { process { } }
+# second_copy.ps1: starting the game prints what would be started, and waiting takes no time.
+function Start-Process {
+  param([string]$FilePath, [string]$WorkingDirectory, [string[]]$ArgumentList, [switch]$PassThru)
+  Write-Host "STARTED $FilePath | in $WorkingDirectory | $($ArgumentList -join ' ')"
+  return [pscustomobject]@{ Id = 4242 }
+}
+function Start-Sleep { param([int]$Seconds) }
 
 # Named arguments have to be splatted from a hashtable; the positional rest from an array.
 $named = @{}

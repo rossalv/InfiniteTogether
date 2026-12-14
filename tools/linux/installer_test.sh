@@ -54,7 +54,7 @@ new_game() {
 new_pkg() {
   P="$T/$1"
   mkdir -p "$P"
-  cp "$REPO"/scripts/{common,install,uninstall,firewall}.ps1 "$P/"
+  cp "$REPO"/scripts/{common,install,uninstall,firewall,second_copy}.ps1 "$P/"
   printf 'MZ this is InfiniteTogether %s, a fake dll' "$2" >"$P/dinput8.dll"
   printf 'pdb %s' "$2" >"$P/dinput8.pdb"
   local dll exe
@@ -94,6 +94,11 @@ same "$B/BioShockInfinite.exe" <(printf 'MZ fake game exe plain') "the game exe 
 printf '[Net]\nJoinHost=100.64.1.2\nPort=7777\n[Lobby]\nName=Booker\n[Dev]\nCommands=1\n[Combat]\nCopyMode=2\n' >"$B/InfiniteTogether.ini"
 printf '2026-12-14 INF hello\n2026-12-14 ERR something failed\n' >"$B/InfiniteTogether.log"
 printf 'god\n' >"$B/InfiniteTogether.cmd"
+# A second copy of the game on the same PC writes files of its own (src/core/copy.h).
+printf 'log of copy 2\n' >"$B/InfiniteTogether.2.log"
+printf 'link\n' >"$B/InfiniteTogether.2.cmd"
+printf '[Lobby]\nName=Elizabeth\n' >"$B/InfiniteTogether.2.ini"
+printf 'log of copy 4\n' >"$B/InfiniteTogether.4.log"
 new_pkg pkg2 0.11.1
 run install.ps1 -GameDir "$G"
 expect_rc 0 "update"
@@ -184,19 +189,85 @@ printf '{ "installedUtc": "2026-12-13T00:00:00Z", "chained": false, "files": ["d
 printf 'god\n' >"$B/InfiniteTogether.cmd"
 printf '[Lobby]\nName=Liz\n' >"$B/InfiniteTogether.ini"
 printf 'log\n' >"$B/InfiniteTogether.log"
+printf '[Lobby]\nName=Elizabeth\n' >"$B/InfiniteTogether.2.ini"
+printf 'log of copy 2\n' >"$B/InfiniteTogether.2.log"
 IT_TEST_FIREWALL=1 run uninstall.ps1 -GameDir "$G" -KeepSettings
 expect_rc 0 "uninstall of an install made by 0.10.0, keeping the settings"
 expect 'the firewall rule added by Firewall\.cmd is still there' "it points at the firewall rule"
 no_file "$B/InfiniteTogether.cmd" "the command file of a test session is removed too"
 no_file "$B/dinput8.dll" "the DLL is removed"
 is_file "$B/InfiniteTogether.ini" "the settings are kept, as asked"
-rm "$B/InfiniteTogether.ini"
+is_file "$B/InfiniteTogether.2.ini" "and those of a second copy of the game"
+no_file "$B/InfiniteTogether.2.log" "the log of a second copy is removed"
+rm "$B/InfiniteTogether.ini" "$B/InfiniteTogether.2.ini"
 restored found "and nothing else is left"
 # No record at all (the DLL was copied by hand): uninstall still removes it.
 cp "$P/dinput8.dll" "$B/dinput8.dll"
 run uninstall.ps1 -GameDir "$G"
 expect_rc 0 "uninstall without an install record"
 restored found "the hand-copied DLL is removed"
+
+head1 "installer: one more copy of the game on the same PC (second_copy.ps1)"
+new_game copies
+new_pkg pkgc 0.11.2
+C="$T/copies-config"  # the game's own settings folder (Documents\My Games\...\Config)
+K="$T/copies-kept"    # where second_copy.ps1 keeps the display settings
+mkdir -p "$C"
+printf 'ResX=1920\nDisplayMode=2\n' >"$C/XUserOptions.ini"
+printf 'engine\n' >"$C/XEngine.ini"
+printf 'game\n' >"$C/XGame.ini"
+printf 'keys\n' >"$C/XInput.ini"
+listing "$C" >"$T/copies-config.before"
+settings_back() { if diff -q <(listing "$C") "$T/copies-config.before" >/dev/null; then ok "$1"; else bad "$1" "$(diff <(listing "$C") "$T/copies-config.before" | head -4 | tr '\n' '|')"; fi; }
+copy() { run second_copy.ps1 "$@" -ConfigDir "$C" -BackupDir "$K"; }
+copy -GameDir "$G"
+expect_rc 1 "one more copy without the mod installed"
+expect 'NOT DONE: InfiniteTogether is not installed in this game' "it says to install first"
+run install.ps1 -GameDir "$G"
+copy -GameDir "$G"
+expect_rc 0 "a copy when none runs"
+expect 'STARTED .*BioShockInfinite\.exe \| in .*Binaries.Win32 \| -AllowMultipleInstances$' "the exe starts in its own folder with the game's own switch"
+expect '^Started copy 1 of the game' "it is counted as the first copy"
+expect 'this is the first one' "and it says to run it again for the second"
+no_file "$K/saved.json" "no display settings are kept without -Window"
+IT_TEST_GAME_RUNNING=1 copy -GameDir "$G"
+expect '^Started copy 2 of the game \(process 4242\)' "with the game running it is the second copy"
+expect 'Join with the address 127\.0\.0\.1' "it says how to connect the two"
+copy -GameDir "$G" -Window 960x540@960,40 -NoWait
+expect_rc 0 "a copy in a window"
+expect 'STARTED .* \| -AllowMultipleInstances -windowed -ResX=960 -ResY=540 -PosX=960 -PosY=40$' "the window size and place go on the command line"
+expect 'Kept a copy of your display settings \(XUserOptions\.ini, XEngine\.ini, XGame\.ini\)' "the display settings are kept first"
+expect 'run this again with -Restore' "with -NoWait it says how to put them back"
+is_file "$K/saved.json" "the record of the kept settings is written"
+printf 'ResX=960\nDisplayMode=0\n' >"$C/XUserOptions.ini"  # what the game does with -ResX
+printf 'engine 960\n' >"$C/XEngine.ini"
+copy -GameDir "$G" -Window 1280x720 -NoWait
+expect 'already kept from an earlier start' "a second windowed start does not overwrite the kept settings"
+IT_TEST_GAME_RUNNING=1 copy -Restore
+expect_rc 1 "putting the settings back while the game runs"
+expect 'The game is still running' "it says to close every copy first"
+is_file "$K/saved.json" "and the kept settings stay"
+copy -Restore
+expect_rc 0 "putting the settings back"
+expect 'Your display settings are back as they were' "it says so"
+settings_back "the settings folder is exactly as before"
+no_file "$K/saved.json" "nothing is kept any more"
+copy -Restore
+expect_rc 0 "-Restore with nothing kept"
+expect 'No kept display settings to put back' "it says there is nothing to do"
+copy -GameDir "$G" -Window 1280x720
+expect_rc 0 "a copy in a window, waiting for the game to close"
+expect 'Leave this window open' "it says to leave the window open"
+expect 'Your display settings are back as they were' "the settings are put back once no copy runs"
+settings_back "the settings folder is as before again"
+copy -GameDir "$G" -Window huge
+expect_rc 1 "a -Window that is not a size"
+expect "NOT DONE: -Window 'huge' is not a size" "it says how to write one"
+printf 'log of copy 2\n' >"$B/InfiniteTogether.2.log"
+printf 'link\n' >"$B/InfiniteTogether.3.cmd"
+run uninstall.ps1 -GameDir "$G"
+expect_rc 0 "uninstall after a two-copy session"
+restored copies "the files of the other copies are removed too"
 
 summary
 ((FAILS == 0))

@@ -18,6 +18,7 @@
 #include "core/safe_read.h"
 #include "game/call.h"
 #include "game/combat.h"
+#include "game/focus.h"
 #include "game/liz.h"
 #include "game/game_thread.h"
 #include "game/steer.h"
@@ -507,6 +508,17 @@ void Run(const std::string& line, const PlayerSnapshot& s) {
     CmdGod(w, s);
   } else if (w[0] == "restart") {
     combat::RequestRestartBoth();
+  } else if (w[0] == "focus") {  // two copies on one PC: the pause on loss of focus (game/focus.h)
+    if (w.size() > 1) focus::SetMode(std::atoi(w[1].c_str()));
+    const focus::Status f = focus::GetStatus();
+    HWND fg = GetForegroundWindow();
+    DWORD fg_pid = 0;
+    if (fg) GetWindowThreadProcessId(fg, &fg_pid);
+    LOG_INFO("[dev] focus: KeepRunning %d | another copy on this PC %s | engine %s | bPauseOnLossOfFocus now %d, "
+             "was %d | %s | our window %s the focus",
+             f.mode, f.others ? "yes" : "no", f.found ? f.engine.c_str() : "(not found yet)", f.current, f.original,
+             f.applied ? "pause on loss of focus is OFF" : "pause on loss of focus is as the game set it",
+             fg_pid == GetCurrentProcessId() ? "has" : "does not have");
   } else if (w[0] == "copymode" && w.size() > 1) {
     combat::SetCopyMode(std::atoi(w[1].c_str()));
   } else if (w[0] == "steer" && w.size() > 1) {
@@ -577,10 +589,14 @@ void Tick(const PlayerSnapshot& s) {
   static std::wstring path;
   static ULONGLONG next_poll = 0;
   if (enabled < 0) {
-    const std::wstring dir = core::paths::SelfDir();
-    enabled = GetPrivateProfileIntW(L"Dev", L"Commands", 0, (dir + L"\\InfiniteTogether.ini").c_str());
-    path = dir + L"\\InfiniteTogether.cmd";
-    if (enabled) LOG_INFO("[dev] developer commands enabled (InfiniteTogether.cmd)");
+    enabled = GetPrivateProfileIntW(L"Dev", L"Commands", 0, core::paths::IniPath().c_str());
+    // A second copy of the game on this PC reads its own file (InfiniteTogether.2.cmd), so a
+    // test can talk to each copy; a copy without a slot (core/copy.h) takes no commands.
+    path = core::paths::CmdPath();
+    if (path.empty()) enabled = 0;
+    if (enabled)
+      LOG_INFO("[dev] developer commands enabled (%s)",
+               core::paths::Narrow(path.substr(path.find_last_of(L'\\') + 1)).c_str());
   }
   if (!enabled) return;
   if (g_god_pawn && s.pawn != g_god_pawn && obj::IsValid(s.pawn)) g_god_pawn = s.pawn;  // respawn

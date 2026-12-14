@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "core/copy.h"
 #include "core/log.h"
 #include "core/paths.h"
 #include "core/version.h"
@@ -24,6 +25,18 @@
 
 namespace it::ui {
 namespace {
+
+// " (copy 2 on this PC)" for a second copy of the game on one PC (core/copy.h), "" for the usual
+// single copy. A tester with two windows can tell them apart by it. Constant for the process.
+const std::string& CopyTag() {
+  static const std::string tag = [] {
+    const int c = core::copy::Index();
+    if (c == 1) return std::string{};
+    if (c > 1) return " (copy " + std::to_string(c) + " on this PC)";
+    return std::string{" (an extra copy on this PC)"};
+  }();
+  return tag;
+}
 Status g_status;
 std::atomic<bool> g_visible{false};
 bool g_autoscroll = true;
@@ -157,7 +170,7 @@ void DrawBadge() {
   if (mismatch)
     ImGui::TextColored({1.f, 0.35f, 0.35f, 1.f}, "InfiniteTogether: exe hash mismatch (F8)");
   else if (startup)
-    ImGui::Text("InfiniteTogether loaded - F8 for overlay");
+    ImGui::Text("InfiniteTogether loaded%s - F8 for overlay", CopyTag().c_str());
   if (notice) ImGui::TextColored({1.f, 0.8f, 0.3f, 1.f}, "Co-op: %s", side.notice.c_str());
   if (follow) ImGui::Text("Co-op: %s", side.follow.c_str());
   if (wave_hint[0]) ImGui::TextColored({1.f, 0.8f, 0.3f, 1.f}, "Co-op: %s", wave_hint);
@@ -288,7 +301,7 @@ void DrawPlayerTab() {
   if (ImGui::Checkbox("Tap F for pickups (CitC hub)", &tap)) {
     game::SetTapUse(tap);
     if (!WritePrivateProfileStringW(L"Input", L"TapUse", tap ? L"1" : L"0",
-                                    (core::paths::SelfDir() + L"\\InfiniteTogether.ini").c_str()))
+                                    core::paths::IniPath().c_str()))
       LOG_WARN("Input: could not save TapUse");
   }
   ImGui::Text("Map:   %s", s.has_pc ? s.map.c_str() : "(no player controller)");
@@ -481,7 +494,7 @@ void DrawPlayerTab() {
     if (ImGui::Checkbox("Show the other player (while connected)", &follow)) {
       game::puppet::SetFollowNet(follow);
       if (!WritePrivateProfileStringW(L"Puppet", L"ShowOtherPlayer", follow ? L"1" : L"0",
-                                      (core::paths::SelfDir() + L"\\InfiniteTogether.ini").c_str()))
+                                      core::paths::IniPath().c_str()))
         LOG_WARN("Puppet: could not save ShowOtherPlayer");
     }
     ImGui::TextUnformatted("Test puppet (animated mesh body + head, no AI):");
@@ -567,7 +580,7 @@ void DrawAddresses() {
 
 
 // Last Host/Join settings, kept in InfiniteTogether.ini next to the DLL (render thread only).
-std::wstring IniPath() { return core::paths::SelfDir() + L"\\InfiniteTogether.ini"; }
+std::wstring IniPath() { return core::paths::IniPath(); }
 
 void LoadNetSettings(char* host, size_t host_size, int& port) {
   wchar_t buf[128] = {};
@@ -768,7 +781,8 @@ void DrawLobbyPanel(const game::side::Status& side) {
                           ImGuiCond_Appearing, {0.5f, 0.5f});
   ImGui::SetNextWindowSize({640, 0}, ImGuiCond_Appearing);
   bool open = true;
-  if (ImGui::Begin("InfiniteTogether - co-op lobby", &open,
+  static const std::string title = "InfiniteTogether - co-op lobby" + CopyTag();
+  if (ImGui::Begin(title.c_str(), &open,
                    ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
     // Our name (typed here; nothing is read from an account).
     static char name_buf[32] = "";
@@ -908,7 +922,7 @@ void Draw() {
   ImGui::SetNextWindowSize({720, 480}, ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowPos({20, 20}, ImGuiCond_FirstUseEver);
   if (ImGui::Begin("InfiniteTogether")) {
-    ImGui::Text("Co-op mod loaded - %s %s", core::kModName, core::kModVersion);
+    ImGui::Text("Co-op mod loaded - %s %s%s", core::kModName, core::kModVersion, CopyTag().c_str());
     DrawHashLine();
     ImGui::Text("Renderer: %s  %ux%u  |  %.0f FPS", g_status.renderer.c_str(),
                 g_status.backbuffer_w, g_status.backbuffer_h, ImGui::GetIO().Framerate);

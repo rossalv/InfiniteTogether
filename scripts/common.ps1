@@ -5,6 +5,9 @@
 # uninstall.ps1 removes exactly these (and nothing else in the game folder).
 $script:ModFiles = @('dinput8.dll', 'dinput8.pdb', 'InfiniteTogether.log', 'InfiniteTogether.ini',
                      'InfiniteTogether.cmd', 'NameDump.txt', 'ObjectDump.txt', 'ClassDump.txt')
+# A second copy of the game on the same PC (SecondCopy.cmd) writes files of its own, e.g.
+# InfiniteTogether.2.log: copies 2 to 4 (kMaxCopies in src/core/copy.h, keep the two in step).
+foreach ($n in 2..4) { foreach ($e in 'log', 'ini', 'cmd') { $script:ModFiles += "InfiniteTogether.$n.$e" } }
 $script:FirewallRuleName = 'InfiniteTogether (BioShock Infinite co-op)'
 
 # Test-Path that is simply false for a drive that is not there (a Steam library on an unplugged

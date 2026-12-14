@@ -10,6 +10,7 @@
 #include "game/side.h"
 #include "game/sections.h"
 #include "game/devcmd.h"
+#include "game/focus.h"
 #include "game/combat.h"
 #include "game/liz.h"
 
@@ -423,6 +424,7 @@ DWORD WINAPI SamplerThread(LPVOID) {
       combat::Tick(s);
       side::Tick(s);
       liz::Tick(s);
+      focus::Tick();  // two copies on one PC: the one in the background keeps running
       devcmd::Tick(s);
     }
     HandleTap(s);
@@ -445,7 +447,7 @@ void RequestTap() { if (g_tap) g_requested = GetTickCount64(); }
 
 void StartSampler() {
   g_tap = GetPrivateProfileIntW(L"Input", L"TapUse", 1,
-      (core::paths::SelfDir() + L"\\InfiniteTogether.ini").c_str()) != 0;
+      core::paths::IniPath().c_str()) != 0;
   if (HANDLE t = CreateThread(nullptr, 0, SamplerThread, nullptr, 0, nullptr)) CloseHandle(t);
 }
 

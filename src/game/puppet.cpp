@@ -1775,7 +1775,7 @@ void Tick(const PlayerSnapshot& s) {
   if (!loaded) {
     loaded = true;
     g_follow = GetPrivateProfileIntW(L"Puppet", L"ShowOtherPlayer", 1,
-                                     (core::paths::SelfDir() + L"\\InfiniteTogether.ini").c_str()) != 0;
+                                     core::paths::IniPath().c_str()) != 0;
   }
   {
     std::lock_guard lock(g_mu);

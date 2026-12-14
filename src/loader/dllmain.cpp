@@ -1,6 +1,8 @@
 #include "core/crash.h"
 #include <windows.h>
 
+#include "core/copy.h"
+
 #include "core/hooks.h"
 #include "core/log.h"
 #include "core/paths.h"
@@ -23,8 +25,21 @@ void NetLog(int level, const char* msg) {
 
 DWORD WINAPI InitThread(LPVOID) {
   core::crash::init = GetCurrentThreadId();
-  core::log::Init(core::paths::SelfDir() + L"\\InfiniteTogether.log");
+  // Which copy of the game on this PC we are decides the file names (core/copy.h): the first
+  // copy keeps InfiniteTogether.log, a second one writes InfiniteTogether.2.log.
+  const int copy = core::copy::Index();
+  core::log::Init(core::paths::LogPath());
   LOG_INFO("%s %s starting", core::kModName, core::kModVersion);
+  const auto leaf = [](const std::wstring& p) {
+    return core::paths::Narrow(p.substr(p.find_last_of(L'\\') + 1));
+  };
+  if (copy > 1)
+    LOG_INFO("Copy %d of the game on this PC: log %s, commands %s, settings %s", copy,
+             leaf(core::paths::LogPath()).c_str(), leaf(core::paths::CmdPath()).c_str(),
+             leaf(core::paths::IniPath()).c_str());
+  else if (copy == 0)
+    LOG_WARN("More than %d copies of the game run on this PC: this one has no log file and takes no "
+             "developer commands", core::copy::kMaxCopies);
 
   const std::wstring exe = core::paths::HostExePath();
   LOG_INFO("Host exe: %s", core::paths::Narrow(exe).c_str());
@@ -51,7 +66,7 @@ DWORD WINAPI InitThread(LPVOID) {
     // 0.11.0: how long a joiner tries again by itself after its link dropped ([Net]
     // AutoReconnect, seconds; 0 = never, Rejoin in the lobby panel still works).
     const UINT secs = GetPrivateProfileIntW(L"Net", L"AutoReconnect", 60,
-                                            (core::paths::SelfDir() + L"\\InfiniteTogether.ini").c_str());
+                                            core::paths::IniPath().c_str());
     net::SetAutoReconnect(secs > 600 ? 60 : secs);  // "-1" reads as a huge number: taken as a typo
     LOG_INFO("Net: a dropped link is tried again for %u s", net::AutoReconnect());
   }

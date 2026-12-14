@@ -13,6 +13,7 @@ struct Line {
 };
 
 // Opens the log file (truncating). Safe to call once; Write() before Init() only buffers in memory.
+// An empty path opens nothing: the lines stay in memory (the overlay's Log tab still shows them).
 void Init(const std::wstring& path);
 void Write(Level level, const char* fmt, ...);
 

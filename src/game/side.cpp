@@ -38,7 +38,7 @@ namespace obj = ue::objects;
 namespace proto = net::proto;
 using rf::Prop;
 
-std::wstring IniPath() { return core::paths::SelfDir() + L"\\InfiniteTogether.ini"; }
+std::wstring IniPath() { return core::paths::IniPath(); }
 
 // ---- what is read from the game, by name (sampler thread) -----------------------------------
 // Every name below is from this exe's class and object lists (CL 29795, 2026-12-12).

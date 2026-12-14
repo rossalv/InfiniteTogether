@@ -34,6 +34,9 @@ const char* LevelTag(Level l) {
 void Init(const std::wstring& path) {
   std::unique_lock lock(g_mutex);
   if (g_file) return;
+  // No path: a copy of the game without a slot of its own (core/copy.h) keeps its lines in
+  // memory only. (_wfsopen must not see an empty name: the CRT treats that as a fatal error.)
+  if (path.empty()) return;
   g_file = _wfsopen(path.c_str(), L"w", _SH_DENYWR);
   if (!g_file) return;
   // Flush anything logged before the file was open.

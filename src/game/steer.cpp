@@ -506,7 +506,7 @@ void NoteGait(const proto::Gait& g) {
 int Options() {
   int o = g_options.load(std::memory_order_relaxed);
   if (o < 0) {
-    const std::wstring ini = core::paths::SelfDir() + L"\\InfiniteTogether.ini";
+    const std::wstring ini = core::paths::IniPath();
     o = static_cast<int>(GetPrivateProfileIntW(L"Combat", L"CopySteer", kOptAll, ini.c_str())) & kOptAll;
     g_options.store(o, std::memory_order_relaxed);
     LOG_INFO("[steer] options: CopySteer=%d (1 gait, 2 trackers, 4 turn block, 8 manual destination, 16 crouch)", o);

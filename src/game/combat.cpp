@@ -599,7 +599,7 @@ struct Options {
 };
 Options g_opt;
 std::once_flag g_opt_once;
-std::wstring IniPath() { return core::paths::SelfDir() + L"\\InfiniteTogether.ini"; }
+std::wstring IniPath() { return core::paths::IniPath(); }
 const Options& Opt() {
   std::call_once(g_opt_once, [] {
     const std::wstring ini = IniPath();

@@ -33,8 +33,8 @@ New-Item -ItemType Directory -Force $stage | Out-Null
 
 $rel = Join-Path $root 'build\Release'
 Copy-Item (Join-Path $rel 'dinput8.dll'), (Join-Path $rel 'dinput8.pdb') $stage
-foreach ($f in 'common.ps1', 'install.ps1', 'uninstall.ps1', 'firewall.ps1', 'Install.cmd', 'Uninstall.cmd',
-               'Firewall.cmd', 'Check.cmd') {
+foreach ($f in 'common.ps1', 'install.ps1', 'uninstall.ps1', 'firewall.ps1', 'second_copy.ps1', 'Install.cmd',
+               'Uninstall.cmd', 'Firewall.cmd', 'Check.cmd', 'SecondCopy.cmd') {
   Copy-Item (Join-Path $PSScriptRoot $f) $stage
 }
 Copy-Item (Join-Path $root 'docs\two_pc_test.md') (Join-Path $stage 'TWO-PC-TEST.md')

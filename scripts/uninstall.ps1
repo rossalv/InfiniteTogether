@@ -33,8 +33,9 @@ try {
   $files = @($script:ModFiles)
   if ($manifest -and $manifest.files) { $files = @($files) + @($manifest.files) | Select-Object -Unique }
   foreach ($f in $files) {
-    if ($KeepLog -and $f -eq 'InfiniteTogether.log') { continue }
-    if ($KeepSettings -and $f -eq 'InfiniteTogether.ini') { continue }
+    # The same for the files of a second copy of the game (InfiniteTogether.2.log and so on).
+    if ($KeepLog -and $f -match '^InfiniteTogether(\.\d)?\.log$') { continue }
+    if ($KeepSettings -and $f -match '^InfiniteTogether(\.\d)?\.ini$') { continue }
     $p = Join-Path $bin $f
     if (-not (Test-Path $p)) { continue }
     if ($f -eq 'dinput8.dll' -and -not $ours) { Write-Host 'Left dinput8.dll alone (it is not InfiniteTogether)'; continue }
@@ -62,6 +63,12 @@ try {
       Write-Host "  $(Join-Path $PSScriptRoot 'Firewall.cmd') -Remove"
     }
   } catch { }
+
+  # Display settings that SecondCopy.cmd -Window kept and has not put back yet.
+  if ($env:LOCALAPPDATA -and (Test-Path (Join-Path $env:LOCALAPPDATA 'InfiniteTogether\display-settings\saved.json'))) {
+    Write-Host 'Note: SecondCopy.cmd still keeps a copy of your display settings. Put them back with:'
+    Write-Host "  $(Join-Path $PSScriptRoot 'SecondCopy.cmd') -Restore"
+  }
 
   if (Test-Path $manifestPath) { Remove-Item -LiteralPath $manifestPath }
   Write-Host 'InfiniteTogether is removed. The game folder is as it was before the install.' -ForegroundColor Green

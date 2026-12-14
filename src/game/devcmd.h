@@ -5,7 +5,8 @@
 #include "game/player.h"
 
 // Developer commands for reverse engineering (Phase 5): a text file next to the DLL,
-// InfiniteTogether.cmd, is read and deleted by the sampler thread, one command per line.
+// InfiniteTogether.cmd, is read and deleted by the sampler thread, one command per line. (A
+// second copy of the game on this PC reads InfiniteTogether.2.cmd instead: core/copy.h.)
 // Only active when InfiniteTogether.ini has [Dev] Commands=1, so a player's install ignores
 // it. Results go to InfiniteTogether.log ("[dev]" lines). Calls and writes run on the game
 // thread; everything else only reads.

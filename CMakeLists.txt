@@ -123,6 +123,12 @@ target_compile_options(gate_test PRIVATE /W4 /permissive- /utf-8)
 add_test(NAME gate COMMAND gate_test)
 set_tests_properties(gate PROPERTIES TIMEOUT 10)
 
+add_executable(copy_test tests/copy_test.cpp)
+target_include_directories(copy_test PRIVATE src)
+target_compile_options(copy_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME copy COMMAND copy_test)
+set_tests_properties(copy PROPERTIES TIMEOUT 10)
+
 add_executable(actions_test tests/actions_test.cpp)
 target_include_directories(actions_test PRIVATE src)
 target_compile_options(actions_test PRIVATE /W4 /permissive- /utf-8)
@@ -184,6 +190,7 @@ add_library(infinitetogether SHARED
   src/loader/proxy.cpp
   src/core/log.cpp
   src/core/crash.cpp
+  src/core/copy.cpp
   src/core/paths.cpp
   src/core/sha256.cpp
   src/core/hooks.cpp
@@ -198,6 +205,7 @@ add_library(infinitetogether SHARED
   src/ue/ue.cpp
   src/game/player.cpp
   src/game/game_thread.cpp
+  src/game/focus.cpp
   src/game/call.cpp
   src/game/puppet.cpp
   src/game/devcmd.cpp
