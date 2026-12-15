@@ -1380,13 +1380,12 @@ void InstallUseHooks() {  // sampler thread, once
 void LoadOptions() {
   const std::wstring ini = IniPath();
   g_show_actions = GetPrivateProfileIntW(L"Puppet", L"ShowActions", 1, ini.c_str()) != 0;
-  // Off unless the ini says 1 (since 0.12.0). Up to 0.12.0 the flash was a spawned
-  // EmitterSpawnable, which crashed the game showing the stand-in inside Actor.Spawn
-  // (exe+0x574674 reading 0x88: the copied particle component started with no Template; two
-  // copies on Ross's PC 2026-12-15). 0.12.1 plays it from the game's own effect pool instead
-  // (game/puppet.cpp Flash, docs/muzzle_flash.md); it is turned on by default once that is seen
-  // working in game.
-  g_flash = GetPrivateProfileIntW(L"Puppet", L"MuzzleFlash", 0, ini.c_str()) != 0;
+  // Up to 0.12.0 the flash was a spawned EmitterSpawnable, which crashed the game showing the
+  // stand-in inside Actor.Spawn (exe+0x574674 reading 0x88: the copied particle component
+  // started with no Template; two copies on Ross's PC 2026-12-15), so 0.12.0 and 0.12.1 had it
+  // off. 0.12.1 plays it from the game's own effect pool (game/puppet.cpp Flash); seen working
+  // in game 2026-12-15 (about 850 shots, two copies, no crash, docs/muzzle_flash.md): on again.
+  g_flash = GetPrivateProfileIntW(L"Puppet", L"MuzzleFlash", 1, ini.c_str()) != 0;
   const UINT share = GetPrivateProfileIntW(L"Money", L"Share", proto::kMoneySharedIncome, ini.c_str());
   g_money_mode = share <= proto::kLastMoneyMode ? static_cast<uint8_t>(share) : proto::kMoneySeparate;
   g_follow = GetPrivateProfileIntW(L"Lobby", L"Follow", 1, ini.c_str()) != 0;

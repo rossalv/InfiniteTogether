@@ -1,4 +1,4 @@
-# The stand-in's muzzle flash (0.12.1)
+# The stand-in's muzzle flash (0.12.1, on by default from 0.12.2)
 
 ## The crash (0.10.0 to 0.12.0)
 
@@ -64,18 +64,30 @@ A fallback that was not chosen: clear `bAutoActivate` on
 `Default__EmitterSpawnable.ParticleSystemComponent0` around the Spawn call. It writes a shared
 default object, and the next Spawn by anyone would inherit it if anything went wrong in between.
 
-## Still off by default
+## Seen working in game (2026-12-15)
 
-`[Puppet] MuzzleFlash` stays 0 until the fix has been seen working in game. The condition for
-turning it on by default: two copies on one PC, 30 shots each way, no crash, and the flash seen
-on a screenshot.
+On Ross's PC, 20:19 to 20:40 his time, with evidence and REPORT.txt in `dist\test-0.12.1`:
+
+- One copy against fakepeer firing the pistol: 794 shots over three runs, and the game stayed up.
+  The log showed `FX_MachineGun.Particles.MuzzleFlashThird_par`, then
+  `first muzzle flash ... from ...XEmitterPool_1 at 52465 -18249 5323 (the gun's muzzle socket)`.
+- Two copies, 30 shots each way: no crash, `first muzzle flash` in both logs, and the flash showed
+  on screenshots in both directions.
+- No `muzzle flash not shown`, no `no more flashes` and no `effect pool cannot be used` line.
+
+That met the condition set for it (two copies, 30 shots each way, no crash, the flash on a
+screenshot), so 0.12.2 turns `[Puppet] MuzzleFlash` on by default again. It is still an ini
+switch: set it to 0 to turn the flash off.
+
+Seen but not fixed: the stand-in holds the gun low at its hip, so the flash shows near the floor.
+This affects only how it looks.
 
 ## In-game test (Ross's PC, two copies; read docs/two_copies.md and the save trap first)
 
 1. Copy the mod's logs aside, and keep the ini as it is
    (`copy InfiniteTogether.ini InfiniteTogether.ini.before-flash`).
-2. Set `[Puppet] MuzzleFlash=1` and `[Dev] Commands=1` in `InfiniteTogether.ini` (both copies
-   read it).
+2. Set `[Dev] Commands=1` in `InfiniteTogether.ini` (both copies read it). Up to 0.12.1, also set
+   `[Puppet] MuzzleFlash=1`; from 0.12.2 the flash is on by default.
 3. **A: one copy and fakepeer first.** Start copy 1, go to the hub and host. Run
    `fakepeer join 127.0.0.1 --weapon PreCoalescedItemAssets.PistolFounder --fire 5` for 60 s
    (about 300 shots). In copy 1's log, look for `[side] how to show ...PistolFounder ... flash <path>`
@@ -83,9 +95,14 @@ on a screenshot.
    `Puppet: first muzzle flash`, and no `muzzle flash: ...; no more flashes` warning. Take a
    screenshot of the stand-in while it fires. Stop fakepeer.
 4. **B: two copies.** Start copy 2 the usual way (`scripts\second_copy.ps1 -Window ...`; copy 1 is
-   already in the hub), connect (`host` in copy 1, `join 127.0.0.1` in copy 2), and both take
-   the pistol from the desk. Fire 30 shots in copy 2 and screenshot copy 1. Then fire 30 shots in
-   copy 1 and screenshot copy 2. Check the foreground window before every key.
+   already in the hub), connect (`host` in copy 1, `join 127.0.0.1` in copy 2), and give each
+   copy a pistol. Ross's save has no pistol on the hub's desk, so use dev commands. The exact
+   steps used on 2026-12-15 are in `dist\test-0.12.1\doc-fix.diff` on Ross's PC. Fire from the dev
+   command file with `console StartFireWeapon` and `console StopFireWeapon`; no key or click is
+   needed. Fire 30 shots in copy 2 and screenshot copy 1. Then fire 30 shots in copy 1 and
+   screenshot copy 2.
+   A copy running alone pauses when it is not the active window. Resume it with a dev command,
+   not a key.
 5. Pass: no crash in either copy, `first muzzle flash` in both logs, the flash visible on at least
    one screenshot, and no `no more flashes for this gun` warning. A gun whose log line says that
    it `does not end by itself` should also show its flash end (screenshot 0.5 s after the last shot).

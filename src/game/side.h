@@ -23,7 +23,7 @@ uint32_t ShownVersion();      // changes whenever GetShown() would return someth
 actions::Shown GetShown();    // what the other player holds and last did
 bool ShowActions();           // [Puppet] ShowActions (default 1): gun in hand, flash, moves
 void SetShowActions(bool on);
-bool MuzzleFlash();           // [Puppet] MuzzleFlash (default 0 since 0.12.0, ini only; docs/muzzle_flash.md)
+bool MuzzleFlash();           // [Puppet] MuzzleFlash (default 1; 0 in 0.12.0-0.12.1; ini only; docs/muzzle_flash.md)
 
 // How to show a weapon the other player holds: read from the game's own third-person model of
 // it (XWeapon.ThirdPersonModelDefinitionArchetype, an XWeaponModelThirdPerson). Resolved on
