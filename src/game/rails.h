@@ -1,4 +1,6 @@
 #pragma once
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <initializer_list>
 #include <string>
@@ -129,6 +131,124 @@ struct PoseFilter {
     }
     return pose;
   }
+};
+
+// ---- 0.13.0 (protocol 11): the exact spot on a skyline ---------------------------------------
+// The sender reads where its player is on the rail (XPawn.CurrentPathInfo.CurrentPosition: the
+// rail piece ridden, `Node`, and the distance along it, `SplineDistance`) and sends it with
+// every State while kMoveRail, together with the point on the rail there and the player's own
+// location. The receiver puts the stand-in on its own copy of that rail piece, at the distance
+// the timeline asks for, plus the offset the sender's player had from the rail (the hang
+// below it). A straight blend of two positions cuts the corners of a curved rail, 20 times a
+// second at skyline speed; a blend of the distance stays on the rail.
+//
+// RailTrack keeps the newest samples on the sender's clock and answers for a moment on that
+// clock (Interp::Target, so the rail spot and the smoothed pose show the same moment). Two
+// samples on one rail piece blend their distance and offset; across two pieces the nearer
+// sample in time applies (each piece counts its distance from its own start).
+struct RailSample {
+  uint32_t t = 0;      // sender clock
+  std::string node;    // the rail piece's full path
+  float dist = 0;      // along that piece
+  float off[3] = {};   // the player's location minus the rail point (sender's frame)
+  float point[3] = {}; // the rail point itself (to check that our piece agrees)
+  int section = -1;    // floating section of the rail point
+};
+
+struct RailSpot {
+  std::string node;
+  float dist = 0;
+  float off[3] = {};
+  int section = -1;
+  // The sample nearest in time, as sent: our evaluation of `check_node` at `check_dist` must
+  // land near `check_point`, or this rail piece is not where the sender's is.
+  std::string check_node;
+  float check_dist = 0, check_point[3] = {};
+};
+
+class RailTrack {
+ public:
+  static constexpr uint32_t kMaxExtrapMs = 100;
+  static constexpr uint32_t kGapMs = 1000;    // a pause this long restarts the track
+  static constexpr float kMaxOffset = 400.f;  // a hang further from the rail is not a hang
+
+  void Clear() { n_ = 0; }
+  int Count() const { return n_; }
+
+  // Off-rail samples are not pushed: the caller clears the track then.
+  bool Push(const RailSample& s) {
+    if (s.node.empty()) return false;
+    for (float f : s.off)
+      if (!(std::fabs(f) <= kMaxOffset)) return false;
+    if (n_ > 0) {
+      const int32_t dt = static_cast<int32_t>(s.t - buf_[n_ - 1].t);
+      if (dt == 0) return false;
+      if (dt > static_cast<int32_t>(kGapMs) || dt < -static_cast<int32_t>(kGapMs)) Clear();
+      else if (dt < 0) return false;
+    }
+    if (n_ == kCap) {
+      for (int i = 1; i < kCap; ++i) buf_[i - 1] = buf_[i];
+      --n_;
+    }
+    buf_[n_++] = s;
+    return true;
+  }
+
+  // The spot at `target` on the sender's clock. False while empty, or when `target` is more
+  // than kGapMs away from every sample (the stand-in then follows the smoothed pose).
+  bool At(uint32_t target, RailSpot& out) const {
+    if (n_ == 0) return false;
+    const RailSample& newest = buf_[n_ - 1];
+    const int32_t ahead = static_cast<int32_t>(target - newest.t);
+    if (ahead > static_cast<int32_t>(kGapMs) || static_cast<int32_t>(buf_[0].t - target) > static_cast<int32_t>(kGapMs))
+      return false;
+    if (ahead >= 0) {
+      Take(newest, out);
+      if (ahead > 0 && n_ >= 2) {
+        const RailSample& prev = buf_[n_ - 2];
+        const float span = static_cast<float>(newest.t - prev.t);
+        if (prev.node == newest.node && span > 0 && span <= 250) {
+          const float e = static_cast<float>(std::min<uint32_t>(static_cast<uint32_t>(ahead), kMaxExtrapMs));
+          out.dist += (newest.dist - prev.dist) / span * e;
+        }
+      }
+      return true;
+    }
+    for (int i = n_ - 2; i >= 0; --i) {
+      const RailSample& a = buf_[i];
+      const int32_t into = static_cast<int32_t>(target - a.t);
+      if (into < 0) continue;
+      const RailSample& b = buf_[i + 1];
+      const float span = static_cast<float>(b.t - a.t);
+      const float f = span > 0 ? static_cast<float>(into) / span : 1.f;
+      if (a.node != b.node || a.section != b.section) {
+        Take(f < 0.5f ? a : b, out);
+        return true;
+      }
+      Take(f < 0.5f ? a : b, out);  // the check comes from the nearer one
+      out.dist = a.dist + (b.dist - a.dist) * f;
+      for (int k = 0; k < 3; ++k) out.off[k] = a.off[k] + (b.off[k] - a.off[k]) * f;
+      return true;
+    }
+    Take(buf_[0], out);  // older than everything we have
+    return true;
+  }
+
+ private:
+  static void Take(const RailSample& s, RailSpot& out) {
+    out.node = s.node;
+    out.dist = s.dist;
+    for (int k = 0; k < 3; ++k) {
+      out.off[k] = s.off[k];
+      out.check_point[k] = s.point[k];
+    }
+    out.section = s.section;
+    out.check_node = s.node;
+    out.check_dist = s.dist;
+  }
+  static constexpr int kCap = 16;
+  RailSample buf_[kCap];
+  int n_ = 0;
 };
 
 }  // namespace it::game::rails

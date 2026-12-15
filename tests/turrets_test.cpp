@@ -175,6 +175,39 @@ int main() {
     a = o.Step(L(1000), 100);
     CHECK(!a.write_health && !a.set_firing);
   }
+  {  // Held, then destroyed here: its fire is given back (the arena may bring the same actor
+     // back), and an in-place restart while held keeps it held while the other side's is down.
+    tu::Track t;
+    t.Step(L(1000), 0);
+    t.OnRemote(R(0, 0, proto::kTurretAlly));
+    t.Step(L(1000), 100);
+    CHECK(t.silenced);
+    tu::Act a = t.Step(L(0, 1000.f, false), 200);  // our player destroyed it
+    CHECK(!t.silenced && a.set_firing && a.firing);
+    tu::Track h;
+    h.Step(L(500), 0);
+    h.OnRemote(R(0, 0, proto::kTurretDead));
+    h.Step(L(500), 100);
+    CHECK(h.silenced);
+    a = h.Step(L(1000, 1000.f, false), 200);  // restarted in place, the other side's still down
+    CHECK(h.life == 1 && h.silenced && !a.set_firing);
+    h.OnRemote(R(1, 0, 0));
+    a = h.Step(L(1000, 1000.f, false), 300);
+    CHECK(!h.silenced && a.set_firing && a.firing);
+  }
+  {  // Not in play (0 health, not destroyed): nothing counted, nothing written; coming into play
+     // is a new instance.
+    tu::Track t;
+    tu::Look idle = L(0);
+    idle.dead = false;
+    t.Step(idle, 0);
+    CHECK(!t.dead && !(t.Message(path).flags & proto::kTurretDead));
+    t.OnRemote(R(0, 300));
+    tu::Act a = t.Step(idle, 100);
+    CHECK(!a.write_health);
+    a = t.Step(L(1000), 200);
+    CHECK(t.life == 1 && Near(t.dealt, 0) && !a.write_health);
+  }
   {  // A new session tells everything again.
     tu::Track t;
     t.Step(L(1000), 0);

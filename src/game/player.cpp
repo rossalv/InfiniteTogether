@@ -55,6 +55,12 @@ struct Cache {
   Prop tbar;     // XPawn.TBarActor: the skyline or hook ridden (optional, 0.11.0)
   Prop archetype;  // Object.ObjectArchetype (to tell a hook from a skyline; optional)
   uint32_t crouched_mask = 0;
+  // 0.13.0: the spot on a skyline, as offsets from the pawn (-1 = not found): XPawn.CurrentPathInfo
+  // (XTBarPathInfo) .CurrentPosition (XSplinePosition) .SplineDistance / .Node / .PositionOnSpline
+  // (XFloatingPosition) .LocalVector / .SectionIndex, and CurrentPathInfo.Speed.
+  int rail_dist = -1, rail_node = -1, rail_vec = -1, rail_sec = -1, rail_speed = -1;
+  uintptr_t rail_node_ptr = 0;  // the last rail piece seen, and its path
+  std::string rail_node_path;
   std::vector<std::string> physics_names;  // Engine.Actor.EPhysics, by value (empty = not read)
   uintptr_t pc = 0;
   uintptr_t pawn_class = 0;
@@ -105,6 +111,28 @@ bool SetupCache() {
   if (const uintptr_t pawn_cls = obj::FindByPath("Engine.Pawn", "Class");
       !pawn_cls || !ue::reflection::FindBool(pawn_cls, "bIsCrouched", c.crouched, c.crouched_mask))
     c.crouched = {}, c.crouched_mask = 0;
+  // 0.13.0: the spot on a skyline (game/rails.h RailTrack). Every step optional.
+  if (const uintptr_t xpawn = obj::FindByPath("XCore.XPawn", "Class")) {
+    namespace rf = ue::reflection;
+    Prop info, pos, speed, dist, node, onspline, vec, sec;
+    const uintptr_t info_s = rf::FindProp(xpawn, "CurrentPathInfo", info) ? rf::StructOf(info) : 0;
+    const uintptr_t pos_s = info_s && rf::FindProp(info_s, "CurrentPosition", pos) ? rf::StructOf(pos) : 0;
+    const uintptr_t fpos_s = pos_s && rf::FindProp(pos_s, "PositionOnSpline", onspline) ? rf::StructOf(onspline) : 0;
+    if (pos_s && rf::FindProp(pos_s, "SplineDistance", dist) && dist.type == "FloatProperty" &&
+        rf::FindProp(pos_s, "Node", node) && node.type == "ObjectProperty" && fpos_s &&
+        rf::FindProp(fpos_s, "LocalVector", vec) && vec.type == "StructProperty" && vec.elem_size >= 12 &&
+        rf::FindProp(fpos_s, "SectionIndex", sec) && sec.type == "IntProperty") {
+      const int base = info.offset + pos.offset;
+      c.rail_dist = base + dist.offset;
+      c.rail_node = base + node.offset;
+      c.rail_vec = base + onspline.offset + vec.offset;
+      c.rail_sec = base + onspline.offset + sec.offset;
+      if (rf::FindProp(info_s, "Speed", speed) && speed.type == "FloatProperty") c.rail_speed = info.offset + speed.offset;
+    }
+    LOG_INFO("Player: skyline spot (XPawn.CurrentPathInfo.CurrentPosition) %s%s",
+             c.rail_dist > 0 ? "readable" : "NOT readable (the stand-in follows the smoothed position on a skyline)",
+             c.rail_dist > 0 && c.rail_speed < 0 ? ", Speed missing" : "");
+  }
   if (const uintptr_t e = obj::FindByPath("Engine.Actor.EPhysics", "Enum")) {
     ue::TArrayRaw names{};
     if (core::SafeRead(e + 0x2C, names) && names.data && names.num && names.num <= 64 && names.max >= names.num)
@@ -265,6 +293,31 @@ void Sample(PlayerSnapshot& s) {
     }
   }
   s.move = rails::MoveOf(s.physics_name, s.base, s.crouched, ridden);
+  // 0.13.0: the spot on the skyline, while on one.
+  if ((s.move & net::proto::kMoveRail) && c.rail_dist > 0) {
+    const uintptr_t node = ue::RPtr(pawn + static_cast<uintptr_t>(c.rail_node));
+    if (node && obj::IsValid(node)) {
+      if (node != c.rail_node_ptr) {
+        c.rail_node_ptr = node;
+        c.rail_node_path = obj::PathOf(node);
+        LOG_INFO("Player: on skyline piece %s", c.rail_node_path.c_str());
+      }
+      float dist = 0, speed = 0, point[3] = {};
+      int32_t sec = -1;
+      if (c.rail_node_path.size() <= net::proto::kMaxStr &&
+          core::SafeRead(pawn + static_cast<uintptr_t>(c.rail_dist), dist) &&
+          core::SafeRead(pawn + static_cast<uintptr_t>(c.rail_vec), point) &&
+          core::SafeRead(pawn + static_cast<uintptr_t>(c.rail_sec), sec) && std::isfinite(dist) &&
+          std::isfinite(point[0]) && std::isfinite(point[1]) && std::isfinite(point[2]) && sec >= -1 && sec < 127) {
+        if (c.rail_speed > 0) core::SafeRead(pawn + static_cast<uintptr_t>(c.rail_speed), speed);
+        s.rail = c.rail_node_path;
+        s.rail_dist = dist;
+        s.rail_speed = std::isfinite(speed) ? speed : 0.f;
+        s.rail_section = sec;
+        for (int i = 0; i < 3; ++i) s.rail_point[i] = point[i];
+      }
+    }
+  }
   {
     static uint8_t last_physics = 255, last_move = 0;
     if (s.physics != last_physics || s.move != last_move) {
@@ -313,6 +366,13 @@ void FeedNet(const PlayerSnapshot& s) {
     st.health_max = s.health_max;
     st.physics = s.physics;
     st.move = s.move;
+    st.rail = s.rail;  // 0.13.0: the skyline spot ("" = not on one)
+    if (!st.rail.empty()) {
+      st.rail_dist = s.rail_dist;
+      st.rail_speed = s.rail_speed;
+      st.rail_section = static_cast<int8_t>(s.rail_section);
+      for (int i = 0; i < 3; ++i) st.rail_point[i] = s.rail_point[i];
+    }
     // The peer drops packets with non-finite floats; never send a torn/garbage read.
     for (float* f : {&st.loc[0], &st.loc[1], &st.loc[2], &st.health, &st.health_max})
       if (!std::isfinite(*f)) *f = 0;

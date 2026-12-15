@@ -29,6 +29,13 @@ struct PlayerSnapshot {
   std::string physics_name;
   bool crouched = false;
   uint8_t move = 0;
+  // 0.13.0 (protocol 11, game/rails.h RailTrack): where on a skyline, while `move` has
+  // kMoveRail: XPawn.CurrentPathInfo.CurrentPosition (the rail piece's full path, the distance
+  // along it, the point there) and CurrentPathInfo.Speed. "" = not on a rail, or not readable.
+  std::string rail;
+  float rail_dist = 0, rail_speed = 0;
+  int rail_section = -1;
+  float rail_point[3] = {};
   std::vector<std::pair<std::string, std::string>> stats;  // health-like properties
   std::string last_dump;                                   // result of the last dump request
 };

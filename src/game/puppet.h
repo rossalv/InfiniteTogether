@@ -51,6 +51,10 @@ struct Status {
   std::string anim;   // e.g. "walk x1.05 at 180 u/s" (empty: not animated)
   std::string gear;   // e.g. "Machine Gun in the hand", or why it is not shown (empty: nothing held)
   std::string last;   // result of the last request
+  // 0.13.0: on a skyline, how the stand-in follows the rail ("exact on <piece>", or why it
+  // follows the smoothed position instead); "" = not on a skyline.
+  std::string rail;
+  uint32_t rail_exact_frames = 0, rail_smoothed_frames = 0;
 };
 Status GetStatus();
 

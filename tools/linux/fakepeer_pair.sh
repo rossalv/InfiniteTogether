@@ -73,6 +73,13 @@
 #   skyline    0.11.0: each side's player rides a skyline, falls and lands (--rail): the other
 #              side sees every change (rail, air, ground); enemies #2 and #3 ride (--riding 2):
 #              the join is told, and for #2, which it owns, its OwnedStates say its copy rides
+#   possess    0.13.0: the join possesses enemy #1 (--possess): the host keeps it with the join and
+#              flags it friendly; the join keeps it; 10 s later it is released and an enemy again
+#   turret     0.13.0: the host's player destroys a placed turret (--turret-hit): the join's copy
+#              takes the same damage down to 1 health, holds its fire while the host's is destroyed
+#              and fires again when the host's comes back; the host's never holds its fire
+#   railspot   0.13.0: the host rides a skyline with a rail piece (--rail-piece): the join gets the
+#              piece, the distance, the speed and the hang under the rail, and when it is off
 #
 # Environment: IT_PAIR_ARCH (i686 = the game's bitness, default; or x86_64), IT_PAIR_PORT
 # (default 7777), FAKEPEER (a fakepeer.exe to use; default: the one check.sh fakepeer builds,
@@ -83,7 +90,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 SCENARIOS=(connect wave ownership restart death request hostrequest gait nogait section player wavewait
            actions money moneymatch moneysep lobby going ask play waveready reject
-           resume resumekill hostdrop repeat leave full allies liz skyline)
+           resume resumekill hostdrop repeat leave full allies liz skyline possess turret railspot)
 ARCH="${IT_PAIR_ARCH:-i686}"
 PORT="${IT_PAIR_PORT:-7777}"
 FP="${FAKEPEER:-$OUT/fakepeer/$ARCH/fakepeer.exe}"
@@ -240,6 +247,52 @@ sc_skyline() {
   expect "$H" '^riding #2 \(client-driven\): the client.s copy rides a skyline$' "host: the client's copy of #2 rides"
   expect "$H" '^riding #2 \(client-driven\): the client.s copy is off the skyline$' "host: and gets off"
   expect_none "$J" '^owner  #2 back to the host' "join keeps #2 while it rides"
+}
+
+sc_possess() {
+  # #1 and #2 are the client's; the client possesses #1 3 s after owning it, for 10 s.
+  run_pair 28 24 --enemies "$WAVE" --target-client 2 -- --possess 3 || return 0
+  expect_rc 0 0
+  expect "$J" '^owner  #1 is ours now \(client-driven\)' "join owns #1"
+  expect "$J" '^possess #1 possessed by our player \(EnemyAct sent\)' "join possesses #1"
+  expect "$H" "^possess #1 possessed by the client's player: it stays with the client, flagged friendly$" "host is told"
+  expect "$J" "^friend #1 is the host's ally \(stays with the host\)$" "join: the host flags #1 friendly"
+  expect_none "$J" '^owner  #1 back to the host' "join keeps #1 while possessed and after"
+  expect "$J" '^possess #1 released \(EnemyAct sent\)$' "join releases #1"
+  expect "$H" "^possess #1 released by the client's player: back to the usual sharing$" "host is told of the release"
+  expect "$J" '^friend #1 is an enemy again$' "join: #1 is an enemy again"
+  expect_none "$H" 'not one of ours' "host knows the possessed id"
+  local a f
+  a=$(grep -n "^possess #1 possessed" "$J" | head -n1 | cut -d: -f1)
+  f=$(grep -n "^friend #1 is the host's ally" "$J" | head -n1 | cut -d: -f1)
+  expect_num "join: possessed ($a) before the host's friendly flag ($f)" "$(( ${a:-0} < ${f:-0} ? 1 : 0 ))" -eq 1
+}
+
+sc_turret() {
+  local tp="DLCA_BW_Balloon_A.TheWorld.PersistentLevel.XTurret_0"
+  run_pair 28 24 --turret "$tp" --turret-hit 2 -- --turret "$tp" || return 0
+  expect_rc 0 0
+  expect "$H" '^turret our player hit ours: 0 left \(destroyed\)$' "host destroys its turret"
+  expect "$J" "^turret the other game's $tp: life 0, its side's damage 1000, health 0 of 1000, destroyed$" "join hears it destroyed"
+  expect_num "join: the host's damage applied in steps" "$(cnt "$J" "^turret the other player's damage: ours [0-9]+ -> [0-9]+$")" -ge 2
+  expect "$J" "^turret the other player's damage: ours [0-9]+ -> 1$" "join's copy stops at 1 health"
+  expect_none "$J" "^turret the other player's damage: ours [0-9]+ -> 0$" "join's copy is never killed by a write"
+  expect "$J" '^turret ours holds its fire \(destroyed in the other game\)$' "join's copy holds its fire"
+  expect "$H" '^turret ours is back \(a new instance\)$' "host's turret comes back"
+  expect "$J" "^turret the other game's $tp: life 1, its side's damage 0, health 1000 of 1000$" "join hears the new instance"
+  expect "$J" '^turret ours fires again \(back in the fight\)$' "join's copy fires again"
+  expect_none "$H" 'holds its fire' "host's turret never holds its fire"
+  expect "$H" "^turret the other game's $tp: life 0, its side's damage 0, health " "host hears the join's copy"
+}
+
+sc_railspot() {
+  local rp="DLCA_FAKE.TheWorld.PersistentLevel.XSplineLoftActor_7"
+  run_pair 20 16 --rail 3 --rail-piece "$rp" -- --rail 2 || return 0
+  expect_rc 0 0
+  expect "$J" "^rail   the other player rides $rp at [0-9]+ \(speed 1000, section 0\), 90 units under the rail$" "join gets the host's rail spot"
+  expect_num "join: rail spot lines while riding" "$(cnt "$J" "^rail   the other player rides $rp")" -ge 3
+  expect "$J" '^rail   the other player is off the rail piece$' "join: the host gets off"
+  expect_none "$H" '^rail   the other player rides' "host: the join sends no rail piece (none given)"
 }
 
 sc_allies() {

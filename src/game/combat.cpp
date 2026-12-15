@@ -1443,7 +1443,7 @@ void HandleClientMessages(uintptr_t pc, const std::string& map) {
       SetLast("enemy #%u %s", e->id,
               on ? "was possessed by the client's player: it fights for the players there, ours follows it"
                  : "is no longer possessed by the client's player");
-      if (on) SetNotice("the client's player possessed an enemy (#%u)", e->id);
+      if (on) SetNotice("The other player possessed enemy #%u", e->id);
       continue;
     }
     if (type != proto::Type::Hit) continue;  // Fire: cosmetic, later
@@ -1549,6 +1549,7 @@ struct Copy {  // sampler thread
   // (kEnemyFriendly: the host possessed it, or we did and the host knows it).
   bool possessed = false;
   bool host_friendly = false;
+  ULONGLONG possess_sent = 0;  // when EnemyAct Possessed went out last (said again every 3 s)
   uint32_t kill_seq = 0;  // our lethal hit on it (Hit seq; 0 = none), see g_kill_sent
   bool ever_paired = false;
   ULONGLONG dead_at = 0, paired_at = 0;
@@ -1645,14 +1646,26 @@ void SendHit(const proto::Hit& hit) {
 // Client, sampler thread (protocol 11): which copies our own player has possessed. A copy
 // whose faction is our player's ally here (foe::Judge) was possessed by us; we lead it from
 // then on (`ours`), so our game runs its AI as our ally and the host's pawn follows ours. The
-// host is told once per change (EnemyAct) and keeps that enemy with us (assign.h rule 7b).
+// host is told at each change (EnemyAct) and keeps that enemy with us (assign.h rule 7b); a
+// possession is told again every 3 s, so a host that forgot it (a dropped link, a pause in our
+// reports) learns it again.
 void TrackPossession(ULONGLONG now) {
-  (void)now;
   for (auto& [id, c] : g_copies) {
     bool ally = false;
     if (!c.dead && c.local.ptr && Same(c.local)) ally = foe::Judge(FoeOf(c.local.ptr)) == foe::Side::Ally;
-    if (ally == c.possessed) continue;
+    if (ally == c.possessed) {
+      if (ally && now - c.possess_sent >= 3000) {
+        proto::EnemyAct again;
+        again.kind = proto::EnemyActKind::Possessed;
+        again.id = id;
+        again.time_ms = net::NowMs();
+        net::SendGame(proto::Encode(again), true);
+        c.possess_sent = now;
+      }
+      continue;
+    }
     c.possessed = ally;
+    c.possess_sent = now;
     proto::EnemyAct act;
     act.kind = ally ? proto::EnemyActKind::Possessed : proto::EnemyActKind::Released;
     act.id = id;

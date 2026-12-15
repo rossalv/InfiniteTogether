@@ -11,6 +11,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -19,6 +20,7 @@
 #include "core/safe_read.h"
 #include "game/call.h"
 #include "game/gait.h"
+#include "game/ident.h"
 #include "game/game_thread.h"
 #include "game/interp.h"
 #include "game/rails.h"
@@ -216,6 +218,22 @@ uint32_t g_walk_gen = 0;  // game thread: only the newest walk test may move the
 Interp g_track;           // game thread
 uint32_t g_track_recv = 0;
 uint8_t g_remote_move = 0;  // game thread: the other player's proto::State.move (0.11.0)
+// 0.13.0: the exact spot on a skyline (game/rails.h RailTrack). The rail pieces the other player
+// rides, found by path on the sampler thread (FindByPath walks every object), used on the game
+// thread; the track and the chosen spline of the current piece live on the game thread.
+std::mutex g_rail_mu;                                    // guards g_rail_nodes, g_rail_want
+std::unordered_map<std::string, ident::Ref> g_rail_nodes;  // path -> its actor here (ptr 0 = not found)
+std::string g_rail_want;                                 // a path the game thread asked for
+rails::RailTrack g_rail;  // game thread
+struct RailChoice {
+  std::string node;
+  uintptr_t comp = 0;       // the SplineComponent of the piece's connection that matched
+  bool ok = false;
+  uint32_t checked_ms = 0;
+  float error = 0;          // how far our evaluation landed from the sender's rail point
+};
+RailChoice g_rail_choice;  // game thread
+std::unordered_map<std::string, bool> g_rail_told;  // game thread: pieces whose result was logged
 // 0.11.0: the held poses' clips (sampler thread resolves, game thread plays; 0/-1 = not usable).
 std::atomic<uintptr_t> g_hang_set{0};
 std::atomic<int32_t> g_hang_clip{-1}, g_fall_clip{-1};
@@ -704,6 +722,7 @@ void Drop(const std::string& why) {
   current = {};
   ++g_walk_gen;
   g_track.Clear();
+  g_rail.Clear();
   Publish();
   SetLast(why);
 }
@@ -1983,6 +2002,7 @@ bool PostSpawn(const PlayerSnapshot& s, const SpawnSpec& spec, bool net_owned, V
     current = next;
     ++g_walk_gen;
     g_track.Clear();
+    g_rail.Clear();
     g_track_recv = 0;
     Publish();
     char buf[256];
@@ -2116,6 +2136,174 @@ const char* WhyNotShown(const net::Status& st, uint32_t now, bool was_hidden, in
   return nullptr;
 }
 
+// ---- 0.13.0: the exact spot on a skyline ------------------------------------------------------
+// Game thread: the other player's newest State, into the rail track (or the track cleared
+// when they are not on a rail). The offset from the rail point is only meaningful when the
+// player's location and the rail point are in the same floating section's frame.
+void RailNote(const std::string& line, bool exact);
+void PushRail(const net::proto::State& rs) {
+  if (rs.rail.empty() || !(rs.move & net::proto::kMoveRail) || rs.rail_section != rs.section) {
+    if (g_rail.Count()) g_rail.Clear();
+    if (!rs.rail.empty() && rs.rail_section != rs.section) {
+      static bool told = false;
+      if (!told) {
+        told = true;
+        LOG_INFO("Puppet: skyline: the rail point is in floating section %d, the rider in %d: the stand-in follows "
+                 "the smoothed position (logged once)", rs.rail_section, rs.section);
+      }
+      RailNote("smoothed: the rail and the rider are in different floating sections", false);
+    }
+    return;
+  }
+  rails::RailSample s;
+  s.t = rs.time_ms;
+  s.node = rs.rail;
+  s.dist = rs.rail_dist;
+  for (int i = 0; i < 3; ++i) {
+    s.off[i] = rs.loc[i] - rs.rail_point[i];
+    s.point[i] = rs.rail_point[i];
+  }
+  s.section = rs.rail_section;
+  g_rail.Push(s);
+}
+
+// Game thread: where on our copy of rail piece `node` the distance `dist` is (Engine
+// SplineActor.Connections[i].SplineComponent, GetLocationAtDistanceAlongSpline).
+bool EvalSpline(uintptr_t comp, float dist, float out[3]) {
+  static const call::Function* f = nullptr;
+  static bool tried = false;
+  if (!tried) {
+    tried = true;
+    f = call::Describe("Engine.SplineComponent.GetLocationAtDistanceAlongSpline");
+    if (f && (f->native_index != 0 || !f->Find("Distance") || !f->Find("ReturnValue"))) f = nullptr;
+    LOG_INFO("Puppet: SplineComponent.GetLocationAtDistanceAlongSpline %s", f ? "ok" : "missing (no exact skyline spot)");
+  }
+  if (!f || !comp || !obj::IsValid(comp)) return false;
+  call::Params params(*f);
+  params.Set("Distance", dist);
+  if (!call::Invoke(comp, params)) return false;
+  float v[3] = {};
+  if (!params.Get("ReturnValue", v)) return false;
+  if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) return false;
+  std::memcpy(out, v, sizeof(v));
+  return true;
+}
+
+// Game thread: the spline components of rail piece `node` (at most 4 connections).
+int SplinesOf(uintptr_t node, uintptr_t comps[4]) {
+  static ue::reflection::StructArray conns;
+  static Prop comp_prop;
+  static bool tried = false, ok = false;
+  if (!tried) {
+    tried = true;
+    const uintptr_t spline_actor = obj::FindByPath("Engine.SplineActor", "Class");
+    ok = spline_actor && ue::reflection::FindStructArray(spline_actor, "Connections", conns) && conns.elem &&
+         ue::reflection::FindProp(conns.elem, "SplineComponent", comp_prop) && comp_prop.offset >= 0 &&
+         conns.elem_size >= comp_prop.offset + 4;
+    LOG_INFO("Puppet: SplineActor.Connections %s", ok ? "ok" : "missing (no exact skyline spot)");
+  }
+  if (!ok || !node) return 0;
+  ue::TArrayRaw arr{};
+  if (!core::SafeRead(node + static_cast<uintptr_t>(conns.array.offset), arr) || !arr.data || arr.num > 64) return 0;
+  int n = 0;
+  for (uint32_t i = 0; i < arr.num && n < 4; ++i) {
+    uintptr_t comp = 0;
+    if (core::SafeRead(arr.data + i * static_cast<uintptr_t>(conns.elem_size) + static_cast<uintptr_t>(comp_prop.offset),
+                       comp) &&
+        comp && obj::IsValid(comp))
+      comps[n++] = comp;
+  }
+  return n;
+}
+
+void RailNote(const std::string& line, bool exact) {
+  std::lock_guard lock(g_mu);
+  g_status.rail = line;
+  if (exact) ++g_status.rail_exact_frames;
+  else ++g_status.rail_smoothed_frames;
+}
+
+// Game thread: while the other player rides a skyline, put `p` on our copy of the rail, at the
+// moment p shows. Leaves p as it is (the smoothed position) when anything does not agree.
+void OnRail(uint32_t now, Pose& p) {
+  if (!g_rail.Count()) {
+    g_rail_choice = {};
+    if (!(g_remote_move & net::proto::kMoveRail)) {  // off the rail: no skyline line
+      std::lock_guard lock(g_mu);
+      g_status.rail.clear();
+    }
+    return;
+  }
+  uint32_t target = 0;
+  rails::RailSpot spot;
+  if (!g_track.Target(now, target) || !g_rail.At(target, spot)) return;
+  const std::string piece = spot.node.substr(spot.node.rfind('.') + 1);
+  ident::Ref node;
+  {
+    std::lock_guard lock(g_rail_mu);
+    const auto it = g_rail_nodes.find(spot.node);
+    if (it == g_rail_nodes.end()) {
+      g_rail_want = spot.node;  // the sampler thread looks it up
+      return RailNote("smoothed: looking for rail piece " + piece, false);
+    }
+    node = it->second;
+  }
+  if (!node.ptr || !ident::Live(node)) return RailNote("smoothed: rail piece " + piece + " is not in this game", false);
+  // Which of the piece's splines the sender rides: the one whose point at the sample's distance
+  // lands on the sample's rail point. Checked again every 500 ms.
+  if (g_rail_choice.node != spot.node || now - g_rail_choice.checked_ms >= 500) {
+    uintptr_t comps[4] = {};
+    const int n = SplinesOf(node.ptr, comps);
+    RailChoice best;
+    best.node = spot.node;
+    best.checked_ms = now;
+    best.error = 1e9f;
+    for (int i = 0; i < n; ++i) {
+      float at[3];
+      if (!EvalSpline(comps[i], spot.check_dist, at)) continue;
+      const float e = std::sqrt((at[0] - spot.check_point[0]) * (at[0] - spot.check_point[0]) +
+                                (at[1] - spot.check_point[1]) * (at[1] - spot.check_point[1]) +
+                                (at[2] - spot.check_point[2]) * (at[2] - spot.check_point[2]));
+      if (e < best.error) {
+        best.error = e;
+        best.comp = comps[i];
+      }
+    }
+    best.ok = best.comp && best.error <= 64.f;
+    if (!g_rail_told.count(spot.node) || g_rail_told[spot.node] != best.ok) {
+      if (g_rail_told.size() > 256) g_rail_told.clear();
+      g_rail_told[spot.node] = best.ok;
+      if (best.ok)
+        LOG_INFO("Puppet: skyline: following rail piece %s exactly (%d spline(s), %.1f units from the sender's point)",
+                 spot.node.c_str(), n, best.error);
+      else
+        LOG_WARN("Puppet: skyline: rail piece %s does not agree with the sender's point (%d spline(s), nearest %.0f "
+                 "units): the stand-in follows the smoothed position",
+                 spot.node.c_str(), n, n ? best.error : -1.f);
+    }
+    g_rail_choice = best;
+  }
+  if (!g_rail_choice.ok) return RailNote("smoothed: rail piece " + piece + " does not match the other game's", false);
+  float at[3];
+  if (!EvalSpline(g_rail_choice.comp, spot.dist, at)) return RailNote("smoothed: rail piece " + piece + " not readable", false);
+  float loc[3];
+  float d2 = 0;
+  for (int i = 0; i < 3; ++i) {
+    loc[i] = at[i] + spot.off[i];
+    d2 += (loc[i] - p.loc[i]) * (loc[i] - p.loc[i]);
+  }
+  if (d2 > 400.f * 400.f) {
+    static uint32_t told_ms = 0;
+    if (now - told_ms > 5000) {
+      told_ms = now;
+      LOG_WARN("Puppet: skyline: the rail spot is %.0f units from the smoothed position: smoothed kept", std::sqrt(d2));
+    }
+    return RailNote("smoothed: the rail spot is far from the smoothed position", false);
+  }
+  std::memcpy(p.loc, loc, sizeof(loc));
+  RailNote("exact on " + piece, true);
+}
+
 // Game thread, every frame while a net puppet exists: place it where the other player was
 // Interp::kDelayMs ago, between the two states around that moment. While that player cannot
 // be shown the puppet is hidden, not removed (see SetHidden), and kept at our own player, so it
@@ -2134,8 +2322,10 @@ void DriveFromNet() {
       Pose in{{rs.loc[0], rs.loc[1], rs.loc[2]}, rs.rot[1] & 0xFFFF};
       in.section = to;
       g_track.Push(rs.time_ms, st.remote_recv_ms, in);
+      PushRail(rs);
     }
     if (!g_track.Sample(now, p)) return;
+    OnRail(now, p);
     // The pose is a little older than `to`: its own section decides.
     if (p.section != 0 && !sections::Seen(p.section)) why = "the other player just changed floating section";
   }
@@ -2147,6 +2337,7 @@ void DriveFromNet() {
         return Drop(std::string("other player's puppet removed: ") + why);
       }
       g_track.Clear();
+      g_rail.Clear();
       g_track_recv = 0;
       current.parked_at = 0;
       Publish();
@@ -2256,6 +2447,39 @@ void MaybeSpawnNetPuppet(const PlayerSnapshot& s) {
     started = PostSpawn(s, SpawnSpec{}, true, Vec{rs.loc[0], rs.loc[1], rs.loc[2]}, rs.rot[1], to, false);
   }
   if (!started) next_try = now + 5000;  // FindByPath scans every object too
+}
+
+// Sampler thread (0.13.0): the rail piece the game thread asked for, looked up by path. One
+// lookup per path per 5 s at most (FindByPath walks every object); a map change forgets all.
+void FindRailPieces() {
+  static std::unordered_map<std::string, ULONGLONG> tried;
+  static std::string map;
+  std::string want, here;
+  {
+    std::lock_guard lock(g_mu);
+    here = g_local_map;
+  }
+  {
+    std::lock_guard lock(g_rail_mu);
+    want.swap(g_rail_want);
+    if (here != map) {
+      map = here;
+      g_rail_nodes.clear();
+      tried.clear();
+    }
+  }
+  if (want.empty()) return;
+  const ULONGLONG tick = GetTickCount64();
+  auto t = tried.find(want);
+  if (t != tried.end() && tick - t->second < 5000) return;
+  if (tried.size() > 256) tried.clear();
+  tried[want] = tick;
+  const uintptr_t o = obj::FindByPath(want.c_str());
+  const ident::Ref ref = o ? ident::Capture(o) : ident::Ref{};
+  LOG_INFO("Puppet: skyline: rail piece %s %s", want.c_str(), ref.ptr ? "found here" : "NOT found here");
+  std::lock_guard lock(g_rail_mu);
+  if (g_rail_nodes.size() > 256) g_rail_nodes.clear();
+  g_rail_nodes[want] = ref;
 }
 
 }  // namespace
@@ -2411,6 +2635,7 @@ void Tick(const PlayerSnapshot& s) {
   }
   ResolvePoses();
   ResolveArmed();
+  FindRailPieces();
   MaybeSpawnNetPuppet(s);
 }
 

@@ -294,5 +294,43 @@ run uninstall.ps1 -GameDir "$G"
 expect_rc 0 "uninstall after a two-copy session"
 restored copies "the files of the other copies are removed too"
 
+head1 "installer: the package (package.ps1 -NoBuild on a fake build)"
+K="$T/pkgrepo"
+mkdir -p "$K/scripts" "$K/src/core" "$K/docs" "$K/build/Release" "$K/build/_deps/minhook-src" \
+  "$K/build/_deps/imgui-src" "$K/build/_deps/enet-src"
+cp "$REPO"/scripts/*.ps1 "$REPO"/scripts/*.cmd "$REPO"/scripts/README-package.txt "$K/scripts/"
+cp "$REPO/src/core/version.h" "$K/src/core/"
+cp "$REPO/docs/two_pc_test.md" "$K/docs/"
+cp "$REPO/LICENSE" "$K/"
+printf 'MZ fake dll' >"$K/build/Release/dinput8.dll"
+printf 'pdb' >"$K/build/Release/dinput8.pdb"
+printf 'MinHook license text\n' >"$K/build/_deps/minhook-src/LICENSE.txt"
+printf 'Dear ImGui license text\n' >"$K/build/_deps/imgui-src/LICENSE.txt"
+printf 'ENet license text\n' >"$K/build/_deps/enet-src/LICENSE"
+VER=$(grep -oE 'kModVersion\s*=\s*"[0-9.]+' -z "$REPO/src/core/version.h" | tr -d '\0' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+RC=0
+"$PW" -NoLogo -NoProfile -File "$K/scripts/package.ps1" -NoBuild >"$OUTTXT" 2>&1 || RC=$?
+expect_rc 0 "package.ps1 -NoBuild"
+expect "^Package: .*InfiniteTogether-$VER\.zip\$" "the zip is named for version.h's version ($VER)"
+KS="$K/dist/InfiniteTogether-$VER"
+for f in dinput8.dll dinput8.pdb Install.cmd Uninstall.cmd Check.cmd Firewall.cmd SecondCopy.cmd install.ps1 \
+         uninstall.ps1 common.ps1 README.txt TWO-PC-TEST.md LICENSE.txt THIRD-PARTY-NOTICES.txt \
+         InfiniteTogether.build.json; do
+  is_file "$KS/$f" "the package has $f"
+done
+is_file "$K/dist/InfiniteTogether-$VER.zip" "the zip is there"
+if grep -q "\"version\": *\"$VER\"" "$KS/InfiniteTogether.build.json"; then ok "build.json names the version"
+else bad "build.json names the version" "$(tr -d '\n' <"$KS/InfiniteTogether.build.json")"; fi
+for l in MinHook 'Dear ImGui' ENet; do
+  if grep -q "^$l license text" "$KS/THIRD-PARTY-NOTICES.txt"; then ok "the notices carry $l's license"
+  else bad "the notices carry $l's license"; fi
+done
+if grep -q "^InfiniteTogether $VER - " "$KS/README.txt"; then ok "README.txt names the version"; else bad "README.txt names the version"; fi
+rm -f "$K/build/_deps/enet-src/LICENSE"
+RC=0
+"$PW" -NoLogo -NoProfile -File "$K/scripts/package.ps1" -NoBuild >"$OUTTXT" 2>&1 || RC=$?
+if ((RC != 0)); then ok "no package without a library's license (exit $RC)"; else bad "no package without a library's license"; fi
+expect 'The license of ENet .* was not found' "it says which license is missing"
+
 summary
 ((FAILS == 0))

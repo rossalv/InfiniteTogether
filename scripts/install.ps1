@@ -57,7 +57,7 @@ try {
     # A dev checkout: name the version from src\core\version.h, so Check.cmd says which build it is.
     $versionH = Join-Path $PSScriptRoot '..\src\core\version.h'
     if (Test-Path $versionH) {
-      $m = [regex]::Match((Get-Content -LiteralPath $versionH -Raw), 'kModVersion = "([0-9.]+)')
+      $m = [regex]::Match((Get-Content -LiteralPath $versionH -Raw), 'kModVersion\s*=\s*"([0-9.]+)')
       if ($m.Success) { $version = "$($m.Groups[1].Value) (developer build)" }
     }
   }

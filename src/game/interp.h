@@ -70,6 +70,14 @@ class Interp {
     return true;
   }
 
+  // The moment on the sender's clock that Sample(now_ms) shows (0.13.0: the skyline spot,
+  // game/rails.h RailTrack, follows the same timeline). False before the first sample.
+  bool Target(uint32_t now_ms, uint32_t& sender_ms) const {
+    if (!has_offset_) return false;
+    sender_ms = now_ms - offset_ - kDelayMs;
+    return true;
+  }
+
   // The pose to show at our clock time now_ms. False while there is no sample.
   bool Sample(uint32_t now_ms, Pose& out) const {
     if (n_ == 0) return false;

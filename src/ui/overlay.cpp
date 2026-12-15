@@ -250,6 +250,9 @@ void DrawSideSection() {
                 st.other[1].c_str(), st.other_doing.empty() ? "" : "  |  now: ", st.other_doing.c_str(),
                 st.recv_actions);
     if (!ps.gear.empty()) ImGui::TextDisabled("  On the stand-in: %s", ps.gear.c_str());
+    if (!ps.rail.empty())
+      ImGui::TextDisabled("  Skyline: %s  |  frames exact %u, smoothed %u", ps.rail.c_str(), ps.rail_exact_frames,
+                          ps.rail_smoothed_frames);
   }
 
   // Money.

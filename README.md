@@ -6,9 +6,11 @@ One player hosts and the other joins, and you see each other in the game world. 
 the **Clash in the Clouds** arena DLC together, and one day the main campaign. The mod is a single
 `dinput8.dll` that you drop next to the game exe. It changes no game files and is removed just as easily.
 
-> **Work in progress.** Two games connect, see each other and fight Clash in the Clouds waves
-> together; a first real two-PC run (version 0.9.2) worked for that. Much of what came after is
-> written and tested against a test peer but **not yet seen in the game**. See [Status](#status).
+> **Work in progress, close to 1.0.** Two games connect, see each other and fight Clash in the
+> Clouds waves together; a first real two-PC run (version 0.9.2) worked for that, and two copies
+> of the game on one PC showed the lobby, Play and the armory ready-up working (0.12.x). The
+> 0.13.0 additions (turrets, possession by the joiner, the exact skyline spot) are written and
+> tested against a test peer but **not yet seen in the game**. See [Status](#status).
 
 ---
 
@@ -21,7 +23,7 @@ the **Clash in the Clouds** arena DLC together, and one day the main campaign. T
 | 3 | Networking: two games connect directly (LAN or Tailscale) and exchange player state | ✅ Done, tested between two PCs |
 | 4 | The other player appears as a character that walks, runs and sprints, with network smoothing | ✅ Done, seen between two PCs |
 | 5 | Clash in the Clouds combat: the host runs the enemies, both players fight a wave | ✅ First two-PC run worked (0.9.2): pairing, synced kills, restart |
-| 6 | Full Clash in the Clouds: lobby, all four arenas, money, Elizabeth, skylines, rejoin, installer | ⏳ Written (0.10.0 to 0.11.1), tested in one game against the test peer (2026-12-14); two-PC run next |
+| 6 | Full Clash in the Clouds: lobby, all four arenas, money, Elizabeth, skylines, turrets, rejoin, installer | ⏳ Written (0.10.0 to 0.13.0); most of it seen in one game against the test peer or with two copies on one PC; 0.13.0's additions and a new two-PC run next |
 | 7+ | Main campaign with saves | Long term |
 
 The detailed roadmap, verified findings and open questions are in [PLAN.md](PLAN.md).
@@ -30,6 +32,12 @@ The detailed roadmap, verified findings and open questions are in [PLAN.md](PLAN
 - **Connect** two games directly by IP: on the same network, or over the internet with [Tailscale](https://tailscale.com) (no port forwarding).
 - **See the other player** in the Clash in the Clouds hub as a full character that walks, runs and sprints, smoothed over the network.
 - **Fight a wave together** in The O.P.S. Zeal: the host's game runs the enemies, the joiner's game shows copies that follow them, kills count on both, and the overlay can restart the arena on both PCs.
+
+### Seen with two copies of the game on one PC (0.11.2 to 0.12.2)
+- Both copies in the hub, each showing the other player, neither pausing in the background.
+- **Play** from the lobby panel takes both games from the main menu into the hub; **Go to the host** for a joiner who comes later.
+- **Armory ready-up:** the next wave starts once both players have used the armory door.
+- The other player's **muzzle flash**, from the game's own effect pool (about 850 shots, no crash).
 
 ### Seen in one game against the test peer, not yet between two PCs (0.9.3 to 0.11.1)
 - The other player in the arena too, with the gun they hold, its muzzle flashes, melee swings and casts.
@@ -43,18 +51,24 @@ The detailed roadmap, verified findings and open questions are in [PLAN.md](PLAN
 - **Rejoin:** a dropped link comes back as the same player and the fight goes on (by itself for 60 s, or with the Rejoin button).
 - **Installer** with Check.cmd, a read-only report for when something does not work.
 
+### New in 0.13.0, not yet seen in the game
+- **Turrets and gun balloons** kept in step: damage one player does comes off the same turret in the other game (down to a sliver), and it holds its fire there once it is destroyed or on the players' side.
+- **Possession by the joiner:** an enemy the joiner possesses fights for the joiner, and the host's game keeps it with the joiner and lets it be.
+- **The exact spot on a skyline:** the other player's character follows the rail's curves instead of a smoothed straight line.
+- Fixes: the character's head hides with its body, its face is lit like the body, it holds its gun up while walking and raises it to fire; Esc closes the lobby panel with one press; enemies are not handed over in the first 2 seconds of a wave or after a death screen.
+
 ### Known limits
-- Each game keeps its own Elizabeth, loot, vigor effects, turrets and gun balloons.
-- Play from the lobby and the armory ready-up (0.12.0) are new and not yet seen in the game.
-- Possession is only known to the host's game: the joiner's copy of a possessed enemy still acts as an enemy there.
-- The character's animations are forward only, so it turns to face where it moves.
+- Each game keeps its own Elizabeth, loot and vigor effects. A turret from one player's tear fights only in that player's game.
+- The other player's damage never destroys a turret in your game: the last shot is always a player's own.
+- The character's animations are forward only, so it turns to face where it moves; no mount or dismount moves on a skyline.
 
 ---
 
 ## Install (players)
 
-There are no published releases yet. Build it yourself (see [Build](#build)) or get a zip from
-someone who did. **Both PCs need the same mod version and the same game build.**
+There are no published releases yet (the first one follows once 0.13.0 has been tested in the
+game). Build it yourself (see [Build](#build)) or get a zip from someone who did. **Both PCs need
+the same mod version and the same game build.**
 
 1. Close the game.
 2. If you have a zip, right-click it, open **Properties**, tick **Unblock** if it's shown, then unzip it.
@@ -133,7 +147,13 @@ and [ENet](https://github.com/lsalzman/enet).
 .\scripts\package.ps1      # build and write dist\InfiniteTogether-<version>.zip for another PC
 ```
 
-`package.ps1` prints the DLL's SHA-256 so both PCs can check they run the same build.
+`package.ps1` prints the DLL's SHA-256 so both PCs can check they run the same build. The zip
+carries `LICENSE.txt` and `THIRD-PARTY-NOTICES.txt` (the licenses of MinHook, Dear ImGui and ENet,
+which are built into the DLL), so it is ready to attach to a GitHub release as it is.
+
+Testing without the game: `tools/linux/check.sh` (unit tests, a syntax check of every source,
+the test peer, the installer and the package under PowerShell for Linux) and
+`tools/linux/fakepeer_pair.sh` (two test peers talking to each other under wine).
 
 ## How it works
 
@@ -164,9 +184,9 @@ src/ue       UE3 names/objects, reflection, safe memory reads, dumpers
 src/game     player state, calling game functions, the other player's character
 src/net      ENet transport and protocol
 tests        unit tests (protocol, smoothing, enemy hand-over, lobby, money, rejoin, allies,
-             Elizabeth, skylines, installer)
+             Elizabeth, skylines, turrets)
 tools/fakepeer  a stand-alone test peer that hosts or joins and plays a fake player, wave,
-             wallet, Elizabeth and skyline rides
+             wallet, Elizabeth, skyline rides, possession and a turret
 tools/linux  cloud checks: unit tests, syntax check, two test peers under wine
 tools/recon  read-only Python tools for reverse engineering (live process inspector, scanners)
 scripts      install / uninstall / firewall / package

@@ -154,6 +154,16 @@ int main() {
     CHECK(step.Sample(90 + kSkew + Interp::kDelayMs, p) && p.section == 1 && Near(p.loc[0], 10, 0.01f) &&
           Near(p.loc[2], 850, 0.01f));
   }
+  {  // 0.13.0: Target names the sender moment that Sample shows (the skyline spot follows it).
+    Interp t;
+    uint32_t at_ms = 0;
+    CHECK(!t.Target(1000, at_ms));
+    Pose q;
+    t.Push(500, 520, q);  // 20 ms between the clocks (and the trip)
+    CHECK(t.Target(1000, at_ms) && at_ms == 1000 - 20 - Interp::kDelayMs);
+    t.Clear();
+    CHECK(!t.Target(1000, at_ms));
+  }
   if (g_failed) return 1;
   std::puts("interp: all checks passed");
   return 0;

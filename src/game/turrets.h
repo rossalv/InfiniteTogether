@@ -42,7 +42,7 @@ struct Look {
   bool there = false;    // our game has it now (loaded, not being destroyed)
   bool fresh = false;    // another actor than at the last look (the map was loaded again)
   float health = 0, health_max = 0;
-  bool dead = false;     // health 0, or its state says Dead
+  bool dead = false;     // destroyed (the caller decides: its state says Dead, or 0 health in play)
   bool ally = false;     // it fights for our player (its FactionID is on our side)
   bool firing = true;    // XTurret.bFiringEnabled now
 };
@@ -115,45 +115,33 @@ struct Track {
         dirty = true;
       }
     } else if (l.fresh || !seen || !there) {
-      // A new instance here (the first look, or the map loaded again). The other side's damage
-      // so far was done to another instance: only what comes from now on counts for this one.
+      // A new actor here (the first look, or the map loaded again).
       if (seen) ++life;
       seen = there = true;
-      dealt = 0;
+      NewInstance(l);
+      silenced = false;  // a new actor: its fire is its own
+      firing_saved = l.firing;
       last_h = l.health;
       health_max = l.health_max;
-      dead = l.dead || !(l.health > 0.f);
+      dead = l.dead;
       ally = l.ally;
-      applied = other_known ? other_damage : 0.f;
-      silenced = kill_tried = false;
-      firing_saved = l.firing;
-      dirty = true;
     } else {
-      const bool now_dead = l.dead || !(l.health > 0.f);
-      if (dead && !now_dead) {
-        // Back from destroyed: the arena restarted it. A new instance.
+      if (dead && !l.dead) {
+        // Back from destroyed: the arena restarted it. A new instance of the same actor.
         ++life;
-        dealt = 0;
-        applied = other_known ? other_damage : 0.f;
-        silenced = kill_tried = false;
-        firing_saved = l.firing;
-        dirty = true;
+        NewInstance(l);
       } else if (l.health_max > 0.f && l.health > last_h + std::max(0.25f * l.health_max, 1.f)) {
-        // A big rise we did not write: restarted in place. A new instance too.
+        // A big rise we did not write: restarted in place, or just come into play.
         ++life;
-        dealt = 0;
-        applied = other_known ? other_damage : 0.f;
-        silenced = kill_tried = false;
-        firing_saved = l.firing;
-        dirty = true;
+        NewInstance(l);
       } else if (last_h - l.health > kMinDrop) {
         dealt += last_h - std::max(l.health, 0.f);  // our side's shots
         dirty = true;
       }
       last_h = l.health;
       health_max = l.health_max;
-      if (now_dead != dead) {
-        dead = now_dead;
+      if (l.dead != dead) {
+        dead = l.dead;
         dirty = true;
       }
       if (l.ally != ally) {
@@ -196,8 +184,10 @@ struct Track {
           a.kill = true;
         }
       } else if (silenced) {
+        // Given back also when ours was destroyed meanwhile: the arena may bring the same actor
+        // back, and it must not come back silent.
         silenced = false;
-        if (!l.firing && firing_saved && !dead) {
+        if (!l.firing && firing_saved) {
           a.set_firing = true;
           a.firing = true;
           a.why = "back in the fight";
@@ -218,6 +208,17 @@ struct Track {
       sent_ms = now_ms;
     }
     return a;
+  }
+
+  // A new instance of our turret: our damage counts from 0 again, and the other side's damage
+  // so far was done to the old one, so only what comes from now on counts for this one. Whether
+  // it holds its fire is decided again right after (an actor we held stays held while it must).
+  void NewInstance(const Look& l) {
+    (void)l;
+    dealt = 0;
+    applied = other_known ? other_damage : 0.f;
+    kill_tried = false;
+    dirty = true;
   }
 
   // What we tell the other side now.

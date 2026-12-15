@@ -5,8 +5,9 @@ player as a walking, running character (a stand-in body) with the gun that playe
 the hub and in the arenas, with its muzzle flashes. The two players fight the host's
 waves together in all four arenas: the host's game runs the enemies, the joiner sees copies
 that follow them, and the joiner's hits and kills count on the host. Enemies nearer the joiner
-are handed to the joiner: they shoot or hit the joiner instead of the host. Enemies the host
-possessed, and tear allies, stay with the host.
+are handed to the joiner: they shoot or hit the joiner instead of the host. An enemy one
+player possesses fights for that player in that player's game, and the other game lets it be.
+Tear allies stay with the player whose Elizabeth opened the tear.
 Lobby: at the main menu the mod shows its own lobby panel (Host, Join, names, Ready). When both
 are Ready, the host presses Play and both games start Clash in the Clouds. From the hub on, the
 joiner's game follows the host into the arena the host picks. Wave 1 starts in each game at its
@@ -16,14 +17,21 @@ Money: by default what one player earns, the other gets too (F8 > Player tab, "S
 the host's choice counts). Wallets, purchases and loot stay each player's own.
 Elizabeth: each game keeps its own Elizabeth. When she throws you salts, health or ammo, the
 other player's corner says so (and the other way round).
-Skylines: the other player's character hangs from a skyline or hook while they ride.
+Skylines: the other player's character hangs from a skyline or hook while they ride, and
+follows the rail itself (falling back to a smoothed position if the two games disagree).
+Turrets and gun balloons: what one player does to one (damage, destroyed, turned to the
+players' side) happens to the same one in the other game, except that the other player's
+damage never destroys it there: it is left with a sliver of health, and holds its fire while
+the other game's one is destroyed or on the players' side. The last shot is always your own.
 If the link drops, the joiner's game tries again by itself for 60 s; after that, Rejoin in the
 lobby panel (or F8 > Net) goes back to the same session.
 If a wave goes wrong, overlay (F8) > "Restart the arena on both PCs" restarts the room from
 wave 1 on both. (Esc > Restart Checkpoint takes you back to the hub.)
-Not shared: vigor effects, loot, turrets and gun balloons, Elizabeth's position.
-Only the first arena and the hub have been tried between two PCs so far (version 0.9.2); the
-rest is new and may need fixes.
+Not shared: vigor effects, loot, Elizabeth's position.
+Tried between two PCs so far: the hub and the first arena (version 0.9.2). Tried with two copies
+of the game on one PC: Play from the lobby, the armory ready-up, the other player's gun and
+muzzle flash (0.12.x). Turrets, possession by the joiner and the exact skyline spot (0.13.0)
+are new and may need fixes.
 TWO-PC-TEST.md in this folder is the step-by-step test script.
 
 INSTALL (each PC)
@@ -125,7 +133,9 @@ TROUBLESHOOTING: joiner gets "host unreachable, closed or timed out"
   "Link lost": wait (the joiner's game tries again for 60 s), or F8 > Net > Rejoin.
   The other player is not visible in the arena: both go back to the hub once while connected.
   Something looks wrong with the other player's gun or flashes: F8 > Player tab > untick
-  "Show what the other player holds and does".
+  "Show what the other player holds and does". The way the character holds its gun while
+  walking can be switched back in InfiniteTogether.ini: [Puppet] ArmedPose=0 (and its head:
+  HeadLook=0). Restart the game after a change there.
   Money looks wrong: F8 > Player tab > "separate" (the host's choice counts).
   "protocol version": the two PCs run different mod versions. Install the same zip on both.
   Logs: <game>\Binaries\Win32\InfiniteTogether.log on each PC.

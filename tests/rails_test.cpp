@@ -1,4 +1,5 @@
 // Skylines, hooks, jumps and falls (game/rails.h).
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -88,6 +89,55 @@ int main() {
     CHECK(f.Step(proto::kMoveCrouched, t += 200) == Pose::Ground);  // off and crouched: ground
   }
   CHECK(std::string(rails::PoseName(Pose::Hang)).find("skyline") != std::string::npos);
+
+  // 0.13.0: the exact spot on a skyline (RailTrack).
+  const auto S = [](uint32_t t, const char* node, float dist, float offz = -90.f, int section = 1) {
+    rails::RailSample s;
+    s.t = t;
+    s.node = node;
+    s.dist = dist;
+    s.off[2] = offz;
+    s.point[0] = dist;  // any point: only passed through
+    s.section = section;
+    return s;
+  };
+  const auto Near = [](float a, float b) { return std::fabs(a - b) < 0.01f; };
+  {  // Empty: nothing. One piece: the distance and the offset blend; ahead: carried on 100 ms.
+    rails::RailTrack tr;
+    rails::RailSpot sp;
+    CHECK(!tr.At(1000, sp));
+    CHECK(!tr.Push(S(1000, "", 0)));  // off the rail: not a sample
+    rails::RailSample far = S(1000, "Lvl.TheWorld.PersistentLevel.XSplineLoftActor_3", 0);
+    far.off[0] = 900.f;
+    CHECK(!tr.Push(far));  // not a hang: refused
+    CHECK(tr.Push(S(1000, "Lvl.TheWorld.PersistentLevel.XSplineLoftActor_3", 100, -80)));
+    CHECK(tr.Push(S(1050, "Lvl.TheWorld.PersistentLevel.XSplineLoftActor_3", 200, -100)));
+    CHECK(!tr.Push(S(1050, "Lvl.TheWorld.PersistentLevel.XSplineLoftActor_3", 999)));  // same time
+    CHECK(!tr.Push(S(1040, "Lvl.TheWorld.PersistentLevel.XSplineLoftActor_3", 999)));  // older
+    CHECK(tr.At(1025, sp) && Near(sp.dist, 150) && Near(sp.off[2], -90) && sp.section == 1);
+    CHECK(sp.node == "Lvl.TheWorld.PersistentLevel.XSplineLoftActor_3");
+    CHECK(tr.At(1040, sp) && Near(sp.check_dist, 200));  // the check is the nearer sample
+    CHECK(tr.At(1000, sp) && Near(sp.dist, 100));
+    CHECK(tr.At(900, sp) && Near(sp.dist, 100));          // older than all: the oldest
+    CHECK(tr.At(1100, sp) && Near(sp.dist, 300));         // 50 ms ahead at 2 units/ms
+    CHECK(tr.At(1300, sp) && Near(sp.dist, 400));         // at most 100 ms carried on
+    CHECK(!tr.At(1050 + rails::RailTrack::kGapMs + 1, sp));  // far too old: smoothed pose instead
+  }
+  {  // Across two rail pieces: the nearer sample, no blend of two distances.
+    rails::RailTrack tr;
+    rails::RailSpot sp;
+    tr.Push(S(1000, "A", 950));
+    tr.Push(S(1050, "B", 20));
+    CHECK(tr.At(1010, sp) && sp.node == "A" && Near(sp.dist, 950));
+    CHECK(tr.At(1040, sp) && sp.node == "B" && Near(sp.dist, 20));
+    CHECK(tr.At(1080, sp) && sp.node == "B" && Near(sp.dist, 20));  // no carry-on across pieces
+    tr.Push(S(1100, "B", 120));
+    CHECK(tr.At(1075, sp) && sp.node == "B" && Near(sp.dist, 70));
+    // A long pause restarts the track.
+    CHECK(tr.Push(S(1100 + rails::RailTrack::kGapMs + 1, "C", 5)) && tr.Count() == 1);
+    tr.Clear();
+    CHECK(tr.Count() == 0 && !tr.At(1000, sp));
+  }
 
   if (g_failed) {
     std::printf("rails_test: %d check(s) FAILED\n", g_failed);

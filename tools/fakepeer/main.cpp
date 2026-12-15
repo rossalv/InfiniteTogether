@@ -127,6 +127,19 @@
 //   ride a skyline 4 s of every 8 (kEnemyRiding, 250 units higher). The join prints "riding"
 //   lines and, for an enemy it owns, says in its OwnedStates that its copy rides too; the host
 //   prints what the client says.
+// 0.13.0 (protocol 11):
+//   --rail-piece <path> (either, with --rail): while our fake player rides, its State names that
+//   rail piece and a spot on it (distance growing 1000 u/s from 0, the rail point 90 units above
+//   our player). A real game finds no such piece, or finds that it does not agree, and logs that
+//   its stand-in follows the smoothed position: the fallback. Both modes print the other player's
+//   rail spot ("rail" lines: the piece, the distance, the offset from the rail point).
+//   --possess <s> (join): s seconds after the first enemy is ours, our player "possesses" it
+//   (EnemyAct Possessed), and 10 s later the possession ends (Released). Host mode prints every
+//   EnemyAct ("possess" lines) and keeps a possessed enemy with the client, flagged friendly.
+//   --turret <path> (either): our game has that placed turret (1000 health). --turret-hit <s>:
+//   every s seconds our player takes 250 off it, until it is destroyed (kTurretDead); it comes
+//   back 10 s later as a new instance. Both modes print the other game's Turret messages
+//   ("turret" lines) and what they would mean for ours.
 // Protocol 7 behaviour:
 //   every enemy entry carries a Gait: kGaitAccel, plus kGaitBraking while the fake enemy is not
 //   walking (no movement-model part: fakepeer has no pedal or move type), and the floating
@@ -156,6 +169,7 @@
 #include "game/lobby.h"
 #include "game/money.h"
 #include "game/resume.h"
+#include "game/turrets.h"
 #include "net/net.h"
 
 namespace {
@@ -190,7 +204,10 @@ void Usage() {
       "         --toss-every <s> (either: our Elizabeth throws salts, health, ammo in turn; every\n"
       "         third one is missed)\n"
       "         --rail <s> (either: our player rides a skyline s seconds, falls, stands, again)\n"
-      "         --riding <n> (host: enemies 1..n ride a skyline 4 s of every 8)");
+      "         --riding <n> (host: enemies 1..n ride a skyline 4 s of every 8)\n"
+      "0.13.0:  --rail-piece <path> (either, with --rail: the rail piece and spot our player rides)\n"
+      "         --possess <s> (join: possess our first enemy s seconds after it is ours, 10 s long)\n"
+      "         --turret <path> --turret-hit <s> (either: our placed turret, and our player's hits on it)");
 }
 
 // ---- protocol 8: the players' own side --------------------------------------------------------
@@ -682,6 +699,10 @@ int main(int argc, char** argv) {
   bool no_spawner = false;       // 0.11.0, host: announce enemies without a spawner
   int rail = 0;                  // 0.11.0, either: our player rides a skyline this many seconds a cycle
   int riding = 0;                // 0.11.0, host: enemies idx 1..riding ride a skyline 4 s of every 8
+  std::string rail_piece;        // 0.13.0, either: the rail piece our player rides (with --rail)
+  int possess = 0;               // 0.13.0, join: seconds after the first owned enemy, possess it
+  std::string turret_path;       // 0.13.0, either: our placed turret
+  int turret_hit = 0;            // 0.13.0, either: seconds between our player's hits on it
 
   int i = 2;
   if (mode == "join") {
@@ -745,6 +766,10 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--no-spawner")) no_spawner = true;
     else if (!std::strcmp(argv[i], "--rail") && i + 1 < argc) rail = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--riding") && i + 1 < argc) riding = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--rail-piece") && i + 1 < argc) rail_piece = argv[++i];
+    else if (!std::strcmp(argv[i], "--possess") && i + 1 < argc) possess = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--turret") && i + 1 < argc) turret_path = argv[++i];
+    else if (!std::strcmp(argv[i], "--turret-hit") && i + 1 < argc) turret_hit = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--name") && i + 1 < argc) side_opts.name = argv[++i];
     else if (!std::strcmp(argv[i], "--ready-after") && i + 1 < argc) side_opts.ready_after = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--toss-every") && i + 1 < argc) side_opts.toss_every = std::max(0, std::atoi(argv[++i]));
@@ -812,8 +837,14 @@ int main(int argc, char** argv) {
     int section = -1;  // protocol 7: the floating section the host says it is in (-1 not said)
     bool friendly = false;  // 0.11.0: kEnemyFriendly
     bool riding = false;    // 0.11.0: kEnemyRiding
+    bool possessed = false; // 0.13.0: our player possessed it (EnemyAct sent)
+    ULONGLONG owned_since = 0;
   };
   std::map<uint16_t, Seen> enemies;
+  // 0.13.0 --possess: the enemy we possessed (0 = none yet), and when it ends.
+  uint16_t possessed_id = 0;
+  ULONGLONG possess_end = 0;
+  bool possess_done = false;
   uint32_t hit_seq = 0, hits_sent = 0, deaths = 0;
   // Protocol 9 (game/resume.h), join mode: our hits the host has not answered, and its roster.
   game::resume::HitLog hit_log;
@@ -855,6 +886,7 @@ int main(int argc, char** argv) {
     int owned_braking = -1;  // protocol 7: the client's gait for it
     int owned_riding = -1;   // 0.11.0: the client's copy rides (kEnemyRiding in OwnedStates)
     bool riding = false;     // 0.11.0: --riding, what we said last
+    bool client_possessed = false;  // 0.13.0: the client's player possessed it (EnemyAct)
   };
   // Protocol 7: a fake enemy's gait: it "accelerates" unless it is not walking.
   auto fake_gait = [&](bool walking) {
@@ -1061,9 +1093,11 @@ int main(int argc, char** argv) {
             std::printf("crouch #%u %s at z %.0f\n", e.id, crouched ? "crouches" : "stands", e.loc[2]);
           }
           // Ownership flip: the host gives us this enemy; we run it from where the host had it.
-          const bool ours = (e.flags & p::kEnemyAlive) && (e.flags & p::kEnemyTargetsClient) && x.alive && !ally;
+          const bool ours = (e.flags & p::kEnemyAlive) && x.alive &&
+                            (((e.flags & p::kEnemyTargetsClient) && !ally) || x.possessed);
           if (ours && !x.owned) {
             x.owned = true;
+            if (!x.owned_since) x.owned_since = now;
             std::memcpy(x.own_loc, e.loc, sizeof(x.own_loc));
             std::memset(x.own_vel, 0, sizeof(x.own_vel));
             x.own_yaw = e.yaw;
@@ -1111,6 +1145,20 @@ int main(int argc, char** argv) {
           ++deaths;
           std::printf("roster #%u died while the link was down\n", id);
         }
+      } else if (type == p::Type::EnemyAct) {  // 0.13.0, host: the client possessed one of ours
+        p::EnemyAct act;
+        if (!p::Decode(m.data(), m.size(), act)) continue;
+        const bool on = act.kind == p::EnemyActKind::Possessed;
+        bool known = false;
+        for (Fake& f : wave)
+          if (f.id == act.id) {
+            known = true;
+            f.client_possessed = on;
+          }
+        std::printf("possess #%u %s%s\n", act.id,
+                    on ? "possessed by the client's player: it stays with the client, flagged friendly"
+                       : "released by the client's player: back to the usual sharing",
+                    known ? "" : " (not one of ours)");
       } else if (type == p::Type::Hit && !wave.empty()) {
         p::Hit h;
         if (!p::Decode(m.data(), m.size(), h)) continue;
@@ -1247,7 +1295,7 @@ int main(int argc, char** argv) {
         const float tt = static_cast<float>(now - start) / 1000.0f;
         for (Fake& f : wave) {
           if (!f.alive) continue;
-          const bool to_client = f.idx < static_cast<size_t>(target_client);
+          const bool to_client = f.idx < static_cast<size_t>(target_client) || f.client_possessed;
           // Client-driven while the client's OwnedStates for it are fresh (< 1 s old).
           const bool driven = to_client && f.owned_at != 0 && now - f.owned_at < 1000;
           if (driven != f.client_driven) {
@@ -1313,8 +1361,9 @@ int main(int argc, char** argv) {
             f.riding = rides;
             std::printf("riding #%u %s (we say)\n", f.id, rides ? "rides a skyline" : "is off the skyline");
           }
-          if (f.idx >= static_cast<size_t>(target_client) &&
-              f.idx < static_cast<size_t>(target_client) + static_cast<size_t>(friendly))
+          if ((f.idx >= static_cast<size_t>(target_client) &&
+               f.idx < static_cast<size_t>(target_client) + static_cast<size_t>(friendly)) ||
+              f.client_possessed)
             en.flags |= p::kEnemyFriendly;
           en.last_hit_seq = f.acked;
           en.gait = fake_gait(walking);
@@ -1493,6 +1542,95 @@ int main(int argc, char** argv) {
         else std::printf("wave   sent our game wave 1 of 15, left %d\n", left);
       }
     }
+    // 0.13.0 turrets (either mode): the other game's Turret messages, and our --turret.
+    {
+      namespace p = net::proto;
+      const net::Status tst = net::GetStatus();
+      const bool linked = tst.phase == net::Phase::Connected;
+      static uint32_t turret_session = 0;
+      static game::turrets::Track turret;
+      static float turret_h = 1000.0f;
+      static bool turret_firing = true;
+      static ULONGLONG next_turret_hit = 0, turret_back_at = 0, next_turret_look = 0;
+      if (linked && tst.session != turret_session) {
+        turret_session = tst.session;
+        turret.Resend();
+      }
+      for (const auto& m : net::TakeWorld()) {
+        if (p::PeekType(m.data(), m.size()) != p::Type::Turret) continue;
+        p::Turret t;
+        if (!p::Decode(m.data(), m.size(), t)) continue;
+        std::printf("turret the other game's %s: life %u, its side's damage %.0f, health %.0f of %.0f%s%s%s\n",
+                    t.path.c_str(), t.life, t.damage, t.health, t.health_max,
+                    (t.flags & p::kTurretDead) ? ", destroyed" : "", (t.flags & p::kTurretAlly) ? ", on its players' side" : "",
+                    (t.flags & p::kTurretGone) ? ", not in that game (gone)" : "");
+        if (t.path == turret_path) turret.OnRemote(t);
+      }
+      if (!turret_path.empty() && now >= next_turret_look) {
+        next_turret_look = now + 200;
+        if (turret_h <= 0.0f && turret_back_at && now >= turret_back_at) {
+          turret_h = 1000.0f;  // the arena brings it back: a new instance
+          turret_back_at = 0;
+          if (turret_hit > 0) next_turret_hit = now + static_cast<ULONGLONG>(turret_hit) * 1000;
+          turret_firing = true;
+          std::printf("turret ours is back (a new instance)\n");
+        }
+        if (turret_hit > 0 && turret_h > 0.0f && now >= next_turret_hit) {
+          if (next_turret_hit) {
+            turret_h = std::max(turret_h - 250.0f, 0.0f);
+            std::printf("turret our player hit ours: %.0f left%s\n", turret_h, turret_h <= 0.0f ? " (destroyed)" : "");
+            if (turret_h <= 0.0f) turret_back_at = now + 10000;
+          }
+          next_turret_hit = now + static_cast<ULONGLONG>(turret_hit) * 1000;
+        }
+        game::turrets::Look l;
+        l.there = true;
+        l.health = turret_h;
+        l.health_max = 1000.0f;
+        l.dead = turret_h <= 0.0f;
+        l.firing = turret_firing;
+        const game::turrets::Act a = turret.Step(l, net::NowMs());
+        if (a.write_health) {
+          std::printf("turret the other player's damage: ours %.0f -> %.0f\n", turret_h, a.health);
+          turret_h = a.health;
+        }
+        if (a.set_firing) {
+          turret_firing = a.firing;
+          std::printf("turret ours %s (%s)\n", a.firing ? "fires again" : "holds its fire", a.why);
+        }
+        if (a.send && linked) net::SendGame(p::Encode(turret.Message(turret_path)), true);
+      }
+    }
+    // 0.13.0 --possess (join): our player possesses the first enemy that has been ours for
+    // `possess` seconds, for 10 s (EnemyAct Possessed, then Released).
+    if (mode == "join" && possess > 0 && !possess_done && net::GetStatus().phase == net::Phase::Connected) {
+      namespace p = net::proto;
+      if (!possessed_id) {
+        for (auto& [id, x] : enemies) {
+          if (!x.owned || !x.alive || !x.owned_since || now - x.owned_since < static_cast<ULONGLONG>(possess) * 1000)
+            continue;
+          p::EnemyAct act;
+          act.kind = p::EnemyActKind::Possessed;
+          act.id = id;
+          act.time_ms = net::NowMs();
+          net::SendGame(p::Encode(act), true);
+          x.possessed = true;
+          possessed_id = id;
+          possess_end = now + 10000;
+          std::printf("possess #%u possessed by our player (EnemyAct sent): ours whatever the host says, 10 s\n", id);
+          break;
+        }
+      } else if (now >= possess_end) {
+        p::EnemyAct act;
+        act.kind = p::EnemyActKind::Released;
+        act.id = possessed_id;
+        act.time_ms = net::NowMs();
+        net::SendGame(p::Encode(act), true);
+        enemies[possessed_id].possessed = false;
+        std::printf("possess #%u released (EnemyAct sent)\n", possessed_id);
+        possess_done = true;
+      }
+    }
     if (mode == "join" && request_restart_after > 0 && !restart_requested &&
         net::GetStatus().phase == net::Phase::Connected &&
         now - start >= static_cast<ULONGLONG>(request_restart_after) * 1000) {
@@ -1629,6 +1767,15 @@ int main(int argc, char** argv) {
         s.physics = 255;
         s.move = p::kMoveRail;
         s.loc[2] += 250.0f;
+        if (!rail_piece.empty()) {  // 0.13.0 --rail-piece: the spot on the rail
+          s.rail = rail_piece.substr(0, p::kMaxStr);
+          s.rail_dist = 1000.0f * (u - 3.0f);
+          s.rail_speed = 1000.0f;
+          s.rail_section = static_cast<int8_t>(s.section);
+          s.rail_point[0] = s.loc[0];
+          s.rail_point[1] = s.loc[1];
+          s.rail_point[2] = s.loc[2] + 90.0f;
+        }
       } else {
         s.physics = 2;
         s.move = p::kMoveAir;
@@ -1648,6 +1795,21 @@ int main(int argc, char** argv) {
                     (now_move & p::kMoveCrouched) ? ", crouched" : "", static_cast<unsigned>(sm.remote.physics));
       }
       remote_move = now_move;
+      // 0.13.0: the other player's spot on a skyline (protocol 11), when the piece changes and
+      // once a second while on it.
+      static std::string remote_rail;
+      static ULONGLONG next_rail_print = 0;
+      const std::string rail_now = sm.has_remote && sm.remote.has_pawn ? sm.remote.rail : std::string();
+      if (rail_now != remote_rail || (!rail_now.empty() && now >= next_rail_print)) {
+        if (!rail_now.empty())
+          std::printf("rail   the other player rides %s at %.0f (speed %.0f, section %d), %.0f units under the rail\n",
+                      rail_now.c_str(), sm.remote.rail_dist, sm.remote.rail_speed, sm.remote.rail_section,
+                      sm.remote.rail_point[2] - sm.remote.loc[2]);
+        else
+          std::printf("rail   the other player is off the rail piece\n");
+        remote_rail = rail_now;
+        next_rail_print = now + 1000;
+      }
     }
     s.health = s.health_max = 1600.0f;
     if (death_phase == 1) s.health = 0.0f;  // --die-after: dead until Respawned

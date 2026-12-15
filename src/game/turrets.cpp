@@ -43,7 +43,7 @@ namespace rf = ue::reflection;
 using ident::Ref;
 using rf::Prop;
 
-constexpr uint8_t kStateDead = 6;
+constexpr uint8_t kStateDead = 6, kStateDisabled = 8;
 constexpr ULONGLONG kScanMs = 2000;
 constexpr uint32_t kLookMs = 200;
 
@@ -135,6 +135,7 @@ struct Entry {
   Ref looked;         // the actor of the last look (a new one = a new instance)
   Track track;
   uint32_t next_look = 0;
+  int state = -1;     // ReplicatedTurretState at the last look (-1 = not read)
 };
 std::map<std::string, Entry> g_turrets;  // by path
 std::mutex g_mu;                         // guards g_status
@@ -297,7 +298,18 @@ void Tick(const PlayerSnapshot& s) {
       l.health_max = Field<float>(p, r.health_max);
       if (!std::isfinite(l.health)) l.health = 0.f;
       if (!std::isfinite(l.health_max) || l.health_max < 0.f) l.health_max = 0.f;
-      l.dead = !(l.health > 0.f) || (r.state.offset > 0 && Field<uint8_t>(p, r.state) == kStateDead);
+      // Destroyed: its state says Dead, or its health is 0 while its state says it was in play.
+      // A turret not in play yet (Invalid, Deactivated, Disabled: a gun balloon before its wave,
+      // a tear's turret before the tear opens) may read 0 health without being destroyed, and
+      // telling the other game "destroyed" then would silence a live one there.
+      if (r.state.offset > 0) {
+        const uint8_t st = Field<uint8_t>(p, r.state);
+        e.state = st;
+        l.dead = st == kStateDead || (!(l.health > 0.f) && st != 0 && st != 1 && st != kStateDisabled);
+        if (!l.dead && !(l.health > 0.f)) l.health = 0.f;  // not in play: no damage counted
+      } else {
+        l.dead = !(l.health > 0.f);
+      }
       l.ally = r.faction_id.offset > 0 && foe::OfId(Field<uint8_t>(p, r.faction_id)) == foe::Side::Ally;
       l.firing = !r.firing_mask || (Field<uint32_t>(p, r.firing) & r.firing_mask) != 0;
     } else {
@@ -306,7 +318,9 @@ void Tick(const PlayerSnapshot& s) {
     Track& k = e.track;
     const bool was_dead = k.there && k.dead, was_ally = k.there && k.ally;
     const Act a = k.Step(l, now_ms, g_remote_kill);
-    if (k.there && k.dead && !was_dead) SetLast(Short(path) + " destroyed here");
+    if (k.there && k.dead && !was_dead)
+      SetLast(Short(path) + " destroyed here (state " + std::to_string(e.state) + ", health " +
+              std::to_string(static_cast<int>(l.health)) + ")");
     if (k.there && k.ally && !was_ally) SetLast(Short(path) + " fights for our player here");
     const float pending = a.write_health ? std::max(l.health - a.health, 0.f) : 0.f;
     if (pending > 0.f || a.set_firing || a.kill) {
