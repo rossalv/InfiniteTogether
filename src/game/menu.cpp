@@ -256,6 +256,8 @@ std::string g_cancel;       // guarded by g_mu: a stop asked for
 ready::Walk g_walk;         // sampler thread
 Screens g_screens;          // sampler thread: the last scan
 ULONGLONG g_scan_at = 0;    // sampler thread
+ready::BusyHold g_busy;     // sampler thread: the main menu's state, flips not counted (ready.h)
+uint32_t g_flips_told = 0;  // sampler thread: g_busy.flips when that was last logged
 std::atomic<int> g_main_target{-1};  // the DLC entry's place in the main menu (game thread writes)
 
 void SetStatus() {
@@ -311,14 +313,16 @@ ready::View Look(const PlayerSnapshot& s, bool rescan, ULONGLONG now) {
   for (const uintptr_t m : g_screens.modals)
     if (Alive(m, r.modal_cls) && Bit(m, r.on_stack)) v.modal = true;
   const uintptr_t main = g_screens.main;
+  bool busy = false;
   if (Alive(main, r.main_cls) && Bit(main, r.on_stack)) {
     v.main = Bit(main, r.loaded) && !Bit(main, r.moving);
     uint8_t st = 0xFF;
     if (core::SafeRead(main + static_cast<uintptr_t>(r.main_state.offset), st))
-      for (const uint8_t b : r.blocked_states) v.main_blocked |= st == b;
+      for (const uint8_t b : r.blocked_states) busy |= st == b;
     v.main_sel = ReadSel(g_screens.main_list);
     v.main_target = g_main_target;
   }
+  v.main_blocked = g_busy.Update(busy, now);
   const uintptr_t dlc = g_screens.dlc;
   if (Alive(dlc, r.dlc_cls) && Bit(dlc, r.on_stack)) {
     v.dlc = Bit(dlc, r.loaded) && !Bit(dlc, r.moving);
@@ -387,6 +391,8 @@ void Tick(const PlayerSnapshot& s) {
       SetStatus();
     } else {
       g_main_target = -1;
+      g_busy = ready::BusyHold{};
+      g_flips_told = 0;
       g_walk.Start(now);
       {
         std::lock_guard lock(g_mu);
@@ -407,6 +413,11 @@ void Tick(const PlayerSnapshot& s) {
     last_view = text;
     LOG_INFO("[menu] %s: %s", ready::StepName(g_walk.step), text.c_str());
   }
+  if (g_busy.flips && !g_flips_told) {
+    g_flips_told = g_busy.flips;
+    LOG_INFO("[menu] the main menu's state flips to log-in/promotion and back within %llu ms: not counted as busy",
+             static_cast<unsigned long long>(ready::kBusyHoldMs));
+  }
   const Step before = g_walk.step;
   const Cmd c = g_walk.Tick(v, now);
   if (c != Cmd::None) {
@@ -415,8 +426,9 @@ void Tick(const PlayerSnapshot& s) {
   }
   if (g_walk.step != before) {
     if (g_walk.step == Step::Done)
-      LOG_INFO("[menu] walk done: the game is loading Clash in the Clouds (%.1f s)",
-               static_cast<double>(now - g_walk.start_ms) / 1000.0);
+      LOG_INFO("[menu] walk done: the game is loading Clash in the Clouds (%.1f s; the main menu's state flipped %u "
+               "times)",
+               static_cast<double>(now - g_walk.start_ms) / 1000.0, g_busy.flips);
     else if (g_walk.step == Step::Failed)
       LOG_WARN("[menu] walk stopped at the %s: %s", ready::StepName(before), g_walk.why.c_str());
     else

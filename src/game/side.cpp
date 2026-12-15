@@ -1370,7 +1370,11 @@ void InstallUseHooks() {  // sampler thread, once
 void LoadOptions() {
   const std::wstring ini = IniPath();
   g_show_actions = GetPrivateProfileIntW(L"Puppet", L"ShowActions", 1, ini.c_str()) != 0;
-  g_flash = GetPrivateProfileIntW(L"Puppet", L"MuzzleFlash", 1, ini.c_str()) != 0;
+  // 0.12.0: off unless the ini says 1. The flash (an EmitterSpawnable with the weapon's own
+  // muzzle particles, game/puppet.cpp Flash) crashed the game showing the stand-in, inside the
+  // engine's spawn/SetTemplate (exe+0x574674 reading 0x88; two copies on Ross's PC 2026-12-15,
+  // dist\test-0.12.0\log-flash-crash-*). It had never once shown in a log before.
+  g_flash = GetPrivateProfileIntW(L"Puppet", L"MuzzleFlash", 0, ini.c_str()) != 0;
   const UINT share = GetPrivateProfileIntW(L"Money", L"Share", proto::kMoneySharedIncome, ini.c_str());
   g_money_mode = share <= proto::kLastMoneyMode ? static_cast<uint8_t>(share) : proto::kMoneySeparate;
   g_follow = GetPrivateProfileIntW(L"Lobby", L"Follow", 1, ini.c_str()) != 0;
@@ -1486,7 +1490,13 @@ void PlayTick(bool connected, bool hosting, ULONGLONG now) {
                   "from the game's menu");
     }
   }
-  // How the walk goes.
+  // How the walk goes. "loading" ends once we are in Clash in the Clouds (2026-12-15: it stayed
+  // on after the arrival).
+  static bool loading_shown = false;
+  if (loading_shown && (g_own.kind == proto::PlaceKind::Hub || g_own.kind == proto::PlaceKind::Arena)) {
+    loading_shown = false;
+    SetPlayText("");
+  }
   static ready::Step last_step = ready::Step::Idle;
   static uint32_t last_walks = 0;
   const menu::Status ms = menu::GetStatus();
@@ -1497,7 +1507,10 @@ void PlayTick(bool connected, bool hosting, ULONGLONG now) {
     case ready::Step::Main: SetPlayText("starting Clash in the Clouds: the game's main menu..."); break;
     case ready::Step::Dlc: SetPlayText("starting Clash in the Clouds: the DLC screen..."); break;
     case ready::Step::Load:
-    case ready::Step::Done: SetPlayText("loading Clash in the Clouds..."); break;
+    case ready::Step::Done:
+      SetPlayText("loading Clash in the Clouds...");
+      loading_shown = true;
+      break;
     case ready::Step::Failed:
       SetPlayText("could not start Clash in the Clouds: " + ms.why +
                   (ms.message ? std::string() : std::string(". Start it from the game's menu")));

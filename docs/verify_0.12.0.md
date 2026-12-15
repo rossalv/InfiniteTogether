@@ -87,8 +87,11 @@ Not known before this run (each step below says which one it answers):
 16. Host at the armory door. Find the door: `list XReactiveInterpActor` (the one in
     `DLCA_ZEP_Armory_Game`), `get =<its path> Location`. Put the host's player ~150 units in
     front of it, facing it; `get pc ButtonUseTarget` must name the door (answers 5).
-17. Host uses the door: `call pc XCore.XPlayerController.StartUsingButtonUseTarget`, ~1.6 s
-    later `StopUsingButtonUseTarget`. **Expect:** nothing happens in the game (held). Host log:
+17. Host uses the door: `console StartUsingButtonUseTarget`, ~1.6 s later `console
+    StopUsingButtonUseTarget` (the key binding's path; `call pc ...` goes around the
+    ProcessEvent hooks, so the mod never sees that use and the door works as usual; seen
+    2026-12-15). The door is the `ButtonUseTarget` only after the arena's NextBlueRibbon box has
+    been accepted. **Expect:** nothing happens in the game (held). Host log:
     `[lobby] armory door of ZEP used (wave counter N, not active, 0 left): ready` and "told the
     other player: we are ready for the next wave". Host's corner: "Ready for the next wave.
     Waiting for the other player...". Copy 2's log: "the other player is ready for the next

@@ -234,7 +234,7 @@ void DrawSideSection() {
 
   // What each player holds and does.
   bool show = side::ShowActions();
-  if (ImGui::Checkbox("Show what the other player holds and does (gun in hand, muzzle flash, moves)", &show))
+  if (ImGui::Checkbox("Show what the other player holds and does (gun in hand, moves)", &show))
     side::SetShowActions(show);
   if (!st.sampling) {
     ImGui::TextDisabled("  Your weapons: not read (no body right now)");

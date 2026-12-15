@@ -462,7 +462,7 @@ int main() {
     CHECK(Type::Lobby > kFirstSideType && static_cast<uint8_t>(Type::Lobby) < kLastType);
   }
   {  // Protocol 10: the lobby's Play and the armory's ready-up.
-    CHECK(kVersion == 10);
+    static_assert(kVersion == 10, "protocol 10");  // a CHECK of a constant is MSVC warning C4127 at /W4
     Lobby start;
     start.kind = LobbyKind::Start;
     const auto bs = Encode(start);

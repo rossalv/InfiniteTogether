@@ -777,6 +777,8 @@ int main(int argc, char** argv) {
     }
   }
 
+  static_assert(std::char_traits<char>::length(core::kModVersion) <= it::net::proto::kMaxStr,
+                "Hello carries the mod version: keep it within proto::kMaxStr");
   if (!net::Start({core::kModVersion, hash})) {
     std::fprintf(stderr, "ENet failed to initialize\n");
     return 1;

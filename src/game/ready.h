@@ -88,6 +88,34 @@ inline constexpr uint64_t kSettleMs = 400;       // screen ready and selection o
 inline constexpr int kMaxMoves = 16;
 inline constexpr int kMaxRetries = 2;
 
+// The main menu's own state (XMainMenu.MainMenuState) says a log-in, an error or a promotion is
+// up: View::main_blocked. A game whose 2K badge says ACCOUNT OFFLINE (the second copy on one PC)
+// flips XMMS_Promo <-> XMMS_Ready every frame or two for seconds while its menu works as usual
+// (Ross's PC, 2026-12-15, dist\test-0.12.0\log-play-2.txt: 42 flips in 7 s, Ready never longer
+// than 136 ms, Promo up to 1.1 s at a time). Taken as it is, that kept the walk from settling on
+// the DLC entry: 7 s late, and failed once kMainWaitMs is over. Only a busy state that holds
+// kBusyHoldMs counts.
+inline constexpr uint64_t kBusyHoldMs = 2000;
+struct BusyHold {
+  bool on = false;     // the state says busy now
+  uint64_t since = 0;  // since when (if on)
+  uint32_t flips = 0;  // busy spells shorter than kBusyHoldMs that ended
+
+  // `busy`: what the state says now. Returns whether the main menu counts as busy.
+  bool Update(bool busy, uint64_t now) {
+    if (!busy) {
+      if (on && now - since < kBusyHoldMs) ++flips;
+      on = false;
+      return false;
+    }
+    if (!on) {
+      on = true;
+      since = now;
+    }
+    return now - since >= kBusyHoldMs;
+  }
+};
+
 struct Walk {
   Step step = Step::Idle;
   uint64_t start_ms = 0;

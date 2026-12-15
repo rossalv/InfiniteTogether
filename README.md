@@ -32,7 +32,7 @@ The detailed roadmap, verified findings and open questions are in [PLAN.md](PLAN
 - **Fight a wave together** in The O.P.S. Zeal: the host's game runs the enemies, the joiner's game shows copies that follow them, kills count on both, and the overlay can restart the arena on both PCs.
 
 ### Seen in one game against the test peer, not yet between two PCs (0.9.3 to 0.11.1)
-- The other player in the arena too, with the gun they hold, muzzle flashes, melee swings and casts.
+- The other player in the arena too, with the gun they hold, melee swings and casts (muzzle flashes are off since 0.12.0: they crashed the game).
 - A wave gate: each player starts the wave in their own game, kills made before that are kept.
 - **Lobby panel** at the main menu (Host, Join, names, Ready); from the hub on, the joiner's game follows the host into the arena the host picks.
 - **All four arenas** (The O.P.S. Zeal, Duke and Dimwit Theater, Raven's Dome, Emporia Arcade), with a message when the host picks one that is still locked in the joiner's save.

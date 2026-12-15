@@ -335,6 +335,59 @@ void TestWalkMessages() {
   }
 }
 
+// The main menu's state flipping XMMS_Promo <-> XMMS_Ready every frame (a second copy whose 2K
+// badge says ACCOUNT OFFLINE, Ross's PC 2026-12-15).
+void TestBusyHold() {
+  {
+    rd::BusyHold b;
+    uint64_t t = 0;
+    for (int i = 0; i < 200; ++i, t += 50) CHECK(!b.Update(i % 2 == 0, t));
+    CHECK(b.flips == 100);
+  }
+  {  // a state that holds counts once it has held kBusyHoldMs (also from time 0)
+    rd::BusyHold h;
+    CHECK(!h.Update(true, 0));
+    CHECK(!h.Update(true, rd::kBusyHoldMs - 1));
+    CHECK(h.Update(true, rd::kBusyHoldMs));
+    CHECK(h.Update(true, rd::kBusyHoldMs + 5000));
+    CHECK(!h.Update(false, rd::kBusyHoldMs + 5050) && h.flips == 0);
+    CHECK(!h.Update(true, 20000));  // a new spell starts over
+    CHECK(h.Update(true, 20000 + rd::kBusyHoldMs));
+  }
+  // The walk on the flipping menu: with BusyHold it settles and accepts at once ...
+  {
+    rd::Walk w;
+    rd::BusyHold busy;
+    w.Start(0);
+    int sel = 0;
+    uint64_t accept_at = 0;
+    for (uint64_t t = 0; t < 10000 && !accept_at; t += 50) {
+      rd::View v = MainUp(sel, 2);
+      v.main_blocked = busy.Update((t / 50) % 2 == 0, t);
+      const Cmd c = w.Tick(v, t);
+      if (c == Cmd::MainDown) ++sel;
+      if (c == Cmd::MainAccept) accept_at = t;
+    }
+    CHECK(accept_at > 0 && accept_at < 1500);
+    CHECK(w.step == Step::Dlc);
+  }
+  // ... while the state taken as it is never lets it settle (0.12.0 as first built).
+  {
+    rd::Walk w;
+    w.Start(0);
+    int sel = 0;
+    bool accepted = false;
+    for (uint64_t t = 0; t < 9000 && w.Busy() && !accepted; t += 50) {
+      rd::View v = MainUp(sel, 2);
+      v.main_blocked = (t / 50) % 2 == 0;
+      const Cmd c = w.Tick(v, t);
+      if (c == Cmd::MainDown) ++sel;
+      accepted = c == Cmd::MainAccept;
+    }
+    CHECK(!accepted && sel == 2);
+  }
+}
+
 void TestPanel() {
   CHECK(rd::PlayBlocked(true, true, true, true, true, true, PK::Menu).empty());
   CHECK(!rd::PlayBlocked(false, true, true, true, true, true, PK::Menu).empty());
@@ -491,6 +544,7 @@ int main() {
   TestWalkStuckAndFailures();
   TestWalkDlc();
   TestWalkMessages();
+  TestBusyHold();
   TestPanel();
   TestDoor();
   TestArmory();

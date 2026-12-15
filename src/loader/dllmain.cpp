@@ -61,6 +61,8 @@ DWORD WINAPI InitThread(LPVOID) {
 
   // Network thread (idle until Host/Join from the overlay). The peer must run the same exe.
   net::SetLogger(&NetLog);
+  static_assert(std::char_traits<char>::length(core::kModVersion) <= net::proto::kMaxStr,
+                "Hello carries the mod version: keep it within proto::kMaxStr");
   if (!net::Start({core::kModVersion, st.exe_hash})) LOG_ERROR("Net: failed to start");
   {
     // 0.11.0: how long a joiner tries again by itself after its link dropped ([Net]
