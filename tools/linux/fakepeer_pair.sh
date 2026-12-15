@@ -662,9 +662,10 @@ sc_resumekill() {
   rost=$(cnt "$J" '^roster #[0-9]+ died while the link was down$')
   expect_num "join learns those deaths from the roster" "$rost" -eq "$away"
   expect "$H" "^roster sent: epoch 0, $((5 - before)) alive \\(the session continues\\)\$" "host's roster lists who is left"
-  # By the end the host has killed #2-#5; the join knows all four (and #1 lives).
-  expect_num "host killed 4 in all" "$(cnt "$H" '^death  #[0-9]+ killed by the host$')" -eq 4
-  expect_last "$J" 'enemies 5 \(owned 0\), deaths 4,' "join's final tally: 4 of 5 dead"
+  # By the end the host has killed all five (#1, the shooting target, last: fakepeer 0.11.1);
+  # the join knows every one.
+  expect_num "host killed 5 in all" "$(cnt "$H" '^death  #[0-9]+ killed by the host$')" -eq 5
+  expect_last "$J" 'enemies 5 \(owned 0\), deaths 5,' "join's final tally: 5 of 5 dead"
   expect_last "$J" "roster deaths $rost," "join's tally counts the roster deaths"
 }
 
