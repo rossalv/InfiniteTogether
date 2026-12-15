@@ -526,6 +526,7 @@ std::vector<uint8_t> Encode(const Lobby& m) {
   for (float f : m.loc) w.F32(f);
   w.I32(m.pitch);
   w.I32(m.yaw);
+  w.I32(m.wave);
   return w.Take();
 }
 
@@ -537,7 +538,8 @@ bool Decode(const uint8_t* data, size_t size, Lobby& out) {
     return false;
   for (float& f : out.loc)
     if (!r.F32(f)) return false;
-  if (!r.I32(out.pitch) || !r.I32(out.yaw)) return false;
+  if (!r.I32(out.pitch) || !r.I32(out.yaw) || !r.I32(out.wave) || out.wave < 0 || out.wave > kMaxLobbyWave)
+    return false;
   out.kind = static_cast<LobbyKind>(kind);
   return r.Done();
 }

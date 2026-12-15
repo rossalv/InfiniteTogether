@@ -75,6 +75,13 @@ void SetReady(bool ready);                     // ours; the other PC is told
 bool LobbyPanel();          // [Lobby] Panel (default 1): the panel opens by itself at the main menu
 void SetLobbyPanel(bool on);
 
+// 0.12.0 (game/ready.h). Any thread; the sampler thread acts on the next tick and says what it did
+// in Status::play.
+void Play();      // the host: both games start Clash in the Clouds (both players Ready, both at the menu)
+void GoToHost();  // the joiner: the host is in Clash in the Clouds already; start it here too
+bool WaveReady();  // [Lobby] WaveReady (default 1): in an arena's armory the next wave waits for both
+void SetWaveReady(bool on);
+
 struct Status {
   // The lobby's players.
   std::string own_name, other_name;
@@ -107,6 +114,17 @@ struct Status {
   std::string paintings;               // the arenas whose painting this PC knows, e.g. "ZEP, BW"
   bool connected = false, hosting = false;
   std::string last;                    // newest outcome worth showing
+  // 0.12.0: Play.
+  bool walking = false;                // the game is being taken from the main menu into Clash in the Clouds
+  bool walk_available = true;          // the mod found the game's menu functions (or has not looked yet)
+  std::string play;                    // what Play did, or why it could not ("" = nothing yet)
+  uint64_t play_tick = 0;              // GetTickCount64() when it was set
+  std::string play_blocked;            // the host's Play: "" = it can be pressed, else what it waits for
+  bool can_go_to_host = false;         // the joiner's "Go to the host"
+  // 0.12.0: the armory ready-up. 0 nothing to say, 1 we are ready and wait for the other player,
+  // 2 the other player is ready and we are not, 3 both are ready: the next wave starts.
+  bool armory_on = false;
+  int armory = 0;
 };
 Status GetStatus();
 

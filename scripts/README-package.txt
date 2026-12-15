@@ -7,10 +7,11 @@ waves together in all four arenas: the host's game runs the enemies, the joiner 
 that follow them, and the joiner's hits and kills count on the host. Enemies nearer the joiner
 are handed to the joiner: they shoot or hit the joiner instead of the host. Enemies the host
 possessed, and tear allies, stay with the host.
-Lobby: at the main menu the mod shows its own lobby panel (Host, Join, names, Ready). Each
-player then starts Clash in the Clouds from the game's own menu. From the hub on, the joiner's
-game follows the host into the arena the host picks. Each player starts each wave in their own
-game; the top left corner says who has to start.
+Lobby: at the main menu the mod shows its own lobby panel (Host, Join, names, Ready). When both
+are Ready, the host presses Play and both games start Clash in the Clouds. From the hub on, the
+joiner's game follows the host into the arena the host picks. Wave 1 starts in each game at its
+"Prepare for battle" box; from wave 2 on, the next wave starts once both players have used the
+armory door (using it again a moment later starts without the other player).
 Money: by default what one player earns, the other gets too (F8 > Player tab, "Silver Eagles";
 the host's choice counts). Wallets, purchases and loot stay each player's own.
 Elizabeth: each game keeps its own Elizabeth. When she throws you salts, health or ammo, the
@@ -70,10 +71,15 @@ PLAY
     - Type a name and the host's address (digits only, no ":7777"), press Join.
       Your last address is remembered.
     - "Connected" and the host's name in the list mean it works.
-  Both: press Ready, close the panel (Esc). The host starts Clash in the Clouds from the
-  game's menu; the joiner is told in the top left corner and does the same. In the hub the
+  Both: press Ready. The host presses "Play Clash in the Clouds": both games leave the main
+  menu and load the hub by themselves (hands off the keys until the hub is there). A joiner
+  who comes later, while the host is in Clash in the Clouds already, presses "Go to the host".
+  (Starting Clash in the Clouds from the game's own menu still works too.) In the hub the
   host picks the arena painting; the joiner's game follows by itself (hands off the keys
   for a few seconds). The joiner's own arena paintings only ask the host to go there.
+  In the armory between two waves, each player uses the armory door when done shopping; the
+  next wave starts for both once both have. To go on without the other player, use the door
+  a second time.
   The name is only what you type here. The mod reads no account and uses no online service.
 
   Over the internet, use Tailscale (https://tailscale.com) instead of router port
@@ -88,7 +94,8 @@ TRYING IT ALONE: two copies of the game on one PC
     1. Start the game from Steam. Press Host in the lobby panel, start Clash in the Clouds
        and wait until you stand in the hub.
     2. Only now double-click SecondCopy.cmd: a second game window opens.
-    3. In it press Join with the address 127.0.0.1, then start Clash in the Clouds too.
+    3. In it press Join with the address 127.0.0.1, then "Go to the host" in its lobby panel
+       (or start Clash in the Clouds from its menu).
   Both copies share your saves. If a copy says "Failed to Load Game ... Start new game
   overwriting saved data?": press Esc, NEVER Enter, close that copy and start it again (it
   was started before the other copy entered the hub). SecondCopy.cmd keeps a copy of your

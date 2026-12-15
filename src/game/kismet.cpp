@@ -10,6 +10,7 @@
 #include "core/safe_read.h"
 #include "game/call.h"
 #include "game/game_thread.h"
+#include "game/ready.h"
 #include "ue/layout.h"
 #include "ue/mem.h"
 #include "ue/names.h"
@@ -181,6 +182,23 @@ bool FindRestartRoom(Step& out) {
   return out.found > 0;
 }
 
+bool FindArmoryStart(const std::string& arena, Step& out) {
+  out = Step{};
+  if (arena.empty() || !obj::Ready() || !rf::Ready() || !Resolve()) return false;
+  const std::string path = ready::ArmoryStartPath(arena);
+  const uintptr_t op = obj::FindByPath(path.c_str());
+  if (!op || !obj::IsValid(op) || !rf::IsA(obj::ClassOf(op), g_f.seq_op) ||
+      obj::NameOf(obj::ClassOf(op)) != "XSeqAct_ToggleReactiveActorUse")
+    return false;
+  out.op = op;
+  out.cls = obj::ClassOf(op);
+  out.name = obj::NameOf(op);
+  out.input = ready::kArmoryStartInput;
+  out.path = path;
+  out.found = 1;
+  return true;
+}
+
 bool Fire(const Step& s) {
   static const call::Function* fn = nullptr;
   if (!fn) fn = call::Describe("Engine.SequenceOp.ForceActivateInput");
@@ -190,7 +208,7 @@ bool Fire(const Step& s) {
   }
   // Found a frame or more ago on another thread: the level may have streamed out since.
   if (!s.op || !obj::IsValid(s.op) || obj::ClassOf(s.op) != s.cls || obj::NameOf(s.op) != s.name) {
-    LOG_WARN("[kismet] the restart step %s is gone", s.path.c_str());
+    LOG_WARN("[kismet] the step %s is gone", s.path.c_str());
     return false;
   }
   call::Params p(*fn);

@@ -77,6 +77,13 @@ void DrawBadge() {
   // 0.11.0: what the other player's Elizabeth threw (8 s).
   const game::liz::Status liz = game::liz::GetStatus();
   const bool liz_news = side.connected && !liz.other_line.empty() && tick - liz.other_tick < 8000;
+  // 0.12.0: Play (while the game is on its way, and 15 s after), and the armory ready-up.
+  const bool play_news = !side.play.empty() && (side.walking || tick - side.play_tick < 15000);
+  const char* armory_hint = side.armory == 1 ? "Ready for the next wave. Waiting for the other player to use their "
+                                               "armory door (use yours again to start without them)"
+                            : side.armory == 2 ? "The other player is ready for the next wave: use the armory door"
+                            : side.armory == 3 ? "Both players are ready: the next wave starts"
+                                               : "";
   // Waves start per player: say when one of the two is waiting for the other.
   // Only while both are in an arena, and only once it has lasted (a wave ends on both PCs within
   // a moment of each other).
@@ -160,7 +167,9 @@ void DrawBadge() {
       std::snprintf(link_hint, sizeof(link_hint), "Connected again: the session continues");
     }
   }
-  if (!mismatch && !startup && !notice && !follow && !wave_hint[0] && !link_hint[0] && !liz_news) return;
+  if (!mismatch && !startup && !notice && !follow && !wave_hint[0] && !link_hint[0] && !liz_news && !play_news &&
+      !armory_hint[0])
+    return;
   ImGui::SetNextWindowPos({10, 10});
   ImGui::SetNextWindowBgAlpha(0.6f);
   ImGui::Begin("##it_badge", nullptr,
@@ -173,6 +182,8 @@ void DrawBadge() {
     ImGui::Text("InfiniteTogether loaded%s - F8 for overlay", CopyTag().c_str());
   if (notice) ImGui::TextColored({1.f, 0.8f, 0.3f, 1.f}, "Co-op: %s", side.notice.c_str());
   if (follow) ImGui::Text("Co-op: %s", side.follow.c_str());
+  if (play_news) ImGui::Text("Co-op: %s", side.play.c_str());
+  if (armory_hint[0]) ImGui::TextColored({0.4f, 1.f, 0.4f, 1.f}, "Co-op: %s", armory_hint);
   if (wave_hint[0]) ImGui::TextColored({1.f, 0.8f, 0.3f, 1.f}, "Co-op: %s", wave_hint);
   if (liz_news) ImGui::Text("Co-op: %s", liz.other_line.c_str());
   if (link_hint[0])
@@ -213,6 +224,10 @@ void DrawSideSection() {
   bool lock = side::LockPaintings();
   if (ImGui::Checkbox("When I join: my own arena paintings only ask the host to go there", &lock))
     side::SetLockPaintings(lock);
+  bool wave_ready = side::WaveReady();
+  if (ImGui::Checkbox("Armory: the next wave starts once both players have used the armory door", &wave_ready))
+    side::SetWaveReady(wave_ready);
+  if (!st.play.empty() && tick - st.play_tick < 60000) ImGui::TextWrapped("  Play: %s", st.play.c_str());
   ImGui::TextDisabled("  Arena paintings this PC knows: %s", st.paintings_known ? st.paintings.c_str()
                                                                               : "none yet (learned when the host "
                                                                                 "first takes one)");
@@ -761,8 +776,15 @@ const char* PlaceText(net::proto::PlaceKind kind) {
 
 // Opens the panel once per arrival at the main menu; closes it when the game leaves the menu.
 void UpdateLobbyPanel(const game::side::Status& st) {
-  static bool was_up = false;
+  static bool was_up = false, walked = false;
   if (!g_lobby) g_lobby_by_hand = false;
+  // 0.12.0: Play took the game out of the menu: the panel goes, also if it was opened by hand.
+  // While the walk runs the panel stays: it keeps stray keys away from the game's menu.
+  if (st.walking) walked = true;
+  if (walked && !st.menu_up) {
+    walked = false;
+    if (g_lobby) SetLobbyOpen(false);
+  }
   if (!st.menu_up) {
     if (g_lobby && !g_lobby_by_hand) SetLobbyOpen(false);
   } else if (!was_up && !g_visible && game::side::LobbyPanel()) {
@@ -844,7 +866,7 @@ void DrawLobbyPanel(const game::side::Status& side) {
       if (connected) ImGui::TextUnformatted(PlaceText(side.other_kind));
       ImGui::EndTable();
     }
-    ImGui::BeginDisabled(!connected);
+    ImGui::BeginDisabled(!connected || side.walking);
     if (ImGui::Button(side.own_ready ? "Not ready" : "Ready", {120, 0})) gs::SetReady(!side.own_ready);
     ImGui::EndDisabled();
     ImGui::SameLine();
@@ -852,14 +874,52 @@ void DrawLobbyPanel(const game::side::Status& side) {
       ImGui::TextDisabled("Ready can be pressed once you are connected.");
     } else if (side.own_ready && side.other_ready) {
       ImGui::TextColored(kGreen, "Both players are ready.");
-      ImGui::TextWrapped(we_host ? "Close this panel and start Clash in the Clouds from the game's menu. The other "
-                                   "player is told to do the same, and follows you into every arena you enter."
-                                 : "Close this panel. When the host has started Clash in the Clouds you are told in the "
-                                   "top left corner: start it from the game's menu too. From the hub on, you follow "
-                                   "the host into every arena by yourself.");
     } else {
       ImGui::TextUnformatted(side.own_ready ? "Waiting for the other player to be ready." : "Press Ready when you are.");
     }
+    // 0.12.0: the host's Play takes both games into Clash in the Clouds; a joiner who comes
+    // later goes to the host with one button.
+    if (connected && we_host) {
+      ImGui::BeginDisabled(!side.play_blocked.empty() || side.walking);
+      if (ImGui::Button("Play Clash in the Clouds", {220, 0})) gs::Play();
+      ImGui::EndDisabled();
+      ImGui::SameLine();
+      if (side.walking)
+        ImGui::TextUnformatted("Starting...");
+      else if (!side.play_blocked.empty())
+        ImGui::TextDisabled("Play: %s.", side.play_blocked.c_str());
+      else
+        ImGui::TextColored(kGreen, "Press Play: both games start Clash in the Clouds.");
+      ImGui::TextDisabled("In the hub the other player follows you into every arena you take.");
+    } else if (connected && side.can_go_to_host) {
+      ImGui::BeginDisabled(side.walking);
+      if (ImGui::Button("Go to the host", {220, 0})) gs::GoToHost();
+      ImGui::EndDisabled();
+      ImGui::SameLine();
+      ImGui::TextWrapped("The host is in Clash in the Clouds already: this starts it in your game too.");
+    } else if (connected) {
+      ImGui::TextWrapped(side.own_ready && side.other_ready
+                             ? "When the host presses Play, your game starts Clash in the Clouds by itself. From the "
+                               "hub on, you follow the host into every arena."
+                             : "When both players are ready, the host presses Play and both games start Clash in the "
+                               "Clouds.");
+    }
+    if (connected && !side.walk_available)
+      ImGui::TextColored(kYellow, "The mod cannot use the game's menu here: start Clash in the Clouds from the "
+                                  "game's menu.");
+    if (!side.play.empty() && (side.walking || GetTickCount64() - side.play_tick < 60000))
+      ImGui::TextWrapped("%s", side.play.c_str());
+    // Two copies on one PC share one save (docs/two_copies.md): a copy that starts Clash in the
+    // Clouds after the other copy entered the hub can be offered to start a new game over it.
+    static bool copies = false;
+    static ULONGLONG copies_at = 0;
+    if (GetTickCount64() - copies_at > 1000) {
+      copies_at = GetTickCount64();
+      copies = core::copy::Index() > 1 || core::copy::OthersRunning();
+    }
+    if (copies && connected)
+      ImGui::TextColored(kYellow, "Two copies on this PC: if the game says \"Failed to Load Game\", press Esc, "
+                                  "never Enter.");
     if (!side.notice.empty()) ImGui::TextColored(kYellow, "%s", side.notice.c_str());
     ImGui::Separator();
 

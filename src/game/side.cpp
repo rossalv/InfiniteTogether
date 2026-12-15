@@ -20,9 +20,13 @@
 #include "core/safe_read.h"
 #include "game/arena.h"
 #include "game/call.h"
+#include "game/combat.h"
 #include "game/game_thread.h"
+#include "game/kismet.h"
 #include "game/lobby.h"
+#include "game/menu.h"
 #include "game/money.h"
+#include "game/ready.h"
 #include "net/net.h"
 #include "ue/layout.h"
 #include "ue/mem.h"
@@ -763,6 +767,24 @@ int g_other_wave = 0;
 lobby::Paintings g_paintings;
 bool g_other_known = false;
 
+// 0.12.0: the lobby's Play, and the armory ready-up (game/ready.h; more below).
+std::atomic<bool> g_wave_ready{true};  // [Lobby] WaveReady (default 1)
+// Guarded by g_mu.
+bool g_play_request = false;    // the host pressed Play in the panel (the sampler thread acts on it)
+bool g_go_request = false;      // the joiner pressed "Go to the host"
+std::string g_play_text;        // what Play did, or why it cannot, for the panel and the corner
+uint64_t g_play_tick = 0;
+ready::Armory g_armory;
+bool g_armory_on = false;       // ready-up applies now: both players in this arena (the sampler decides)
+std::string g_armory_arena;     // our arena ("" = not in one)
+std::string g_armory_off;       // an arena whose start step could not be fired: its door works as usual
+ready::Wave g_other_wave_now;   // the other player's game counter, as last heard
+// Sampler thread.
+arena::GameWave g_own_game;           // our game's own wave counter (UpdatePlace)
+ULONGLONG g_start_pending_until = 0;  // the host's Start came before our main menu was up
+int g_wave_ready_sent = -1;           // the WaveReady value last sent this session (-1 = none)
+std::atomic<bool> g_armory_fire_failed{false};  // game thread -> sampler
+
 std::vector<std::string> ScanLevels() {  // sampler thread; walks every object
   std::vector<std::string> out;
   for (uintptr_t o : obj::Snapshot()) {
@@ -1013,6 +1035,7 @@ void UpdatePlace(const PlayerSnapshot& s, ULONGLONG now) {
   static std::string last_map;
   static bool last_pc = false;
   const arena::GameWave gw = s.has_pc ? arena::ReadGameWave(s.pc) : arena::GameWave{};
+  g_own_game = gw;
   const int wave = gw.known ? gw.wave : 0;
   const bool wave_changed = wave != g_own_wave;
   if (wave < g_own_wave) g_money_quiet_until = now + kMoneyQuietMs;  // the arena starts over, or we left it
@@ -1105,7 +1128,26 @@ void HandlePlayer(const proto::Player& m) {
              (m.flags & proto::kPlayerReady) ? "ready" : "not ready");
 }
 
+void OnHostStart(ULONGLONG now);  // below
+
 void HandleLobby(const proto::Lobby& m, bool we_host, uint32_t now_ms) {
+  if (m.kind == proto::LobbyKind::WaveReady) {
+    const bool here = g_own.kind == proto::PlaceKind::Arena && m.arena == g_own.arena;
+    {
+      std::lock_guard lock(g_mu);
+      g_armory.Other(here ? m.wave : 0);
+    }
+    LOG_INFO("[lobby] the other player is %s (arena %s, wave counter %d)%s",
+             m.wave ? "ready for the next wave" : "not ready for a wave", m.arena.empty() ? "-" : m.arena.c_str(),
+             m.wave, here || !m.wave ? "" : "; not our arena, ignored");
+    return;
+  }
+  if (m.kind == proto::LobbyKind::Start) {
+    if (we_host) return;  // only the host starts
+    LOG_INFO("[lobby] the host pressed Play");
+    OnHostStart(GetTickCount64());
+    return;
+  }
   if (m.kind == proto::LobbyKind::Ask) {
     if (we_host)
       SetNotice("The other player would like to go to " + lobby::ArenaLabel(m.arena) +
@@ -1163,7 +1205,7 @@ void MaybeFollow(bool connected, bool we_host, uint32_t now_ms) {
   if (g_own.kind == proto::PlaceKind::Menu) {
     g_goal_tried_visit = g_hub_visit;
     return SetNotice("The host is in Clash in the Clouds, " + lobby::ArenaLabel(p.arena) +
-                     ": start Clash in the Clouds from the game's menu");
+                     ": press \"Go to the host\" in the co-op lobby (or start it from the game's menu)");
   }
   if (g_own.kind != proto::PlaceKind::Hub) return;  // loading, or another arena: wait for the hub
   const std::string label = lobby::ArenaLabel(p.arena);
@@ -1223,19 +1265,72 @@ void HandlePlace(const proto::Place& m, bool we_host) {
   LOG_INFO("[lobby] the other player is %s", lobby::Describe(w, m.wave).c_str());
   const bool other_in_citc = w.kind == proto::PlaceKind::Hub || w.kind == proto::PlaceKind::Arena;
   if (!we_host && other_in_citc && g_own.kind == proto::PlaceKind::Menu)
-    SetNotice("The host is in Clash in the Clouds: start it from the game's menu to join");
+    SetNotice("The host is in Clash in the Clouds: press \"Go to the host\" in the co-op lobby (or start it from "
+              "the game's menu)");
   else if (we_host && w.kind == proto::PlaceKind::Arena && g_own.kind == proto::PlaceKind::Hub)
     SetNotice("The other player is in " + lobby::ArenaLabel(w.arena) + " without you");
   else if (w == g_own || w.kind == proto::PlaceKind::Loading)
     SetNotice("");
 }
 
+// ---- 0.12.0: the lobby's Play, and the armory ready-up: the game thread's part -----------------
+
+void SetPlayText(const std::string& text) {
+  {
+    std::lock_guard lock(g_mu);
+    if (g_play_text == text) return;
+    g_play_text = text;
+    g_play_tick = GetTickCount64();
+  }
+  if (!text.empty()) LOG_INFO("[lobby] play: %s", text.c_str());
+}
+
+ready::Wave WaveOf(const arena::GameWave& g) {
+  ready::Wave w;
+  w.known = g.known;
+  w.active = g.active;
+  w.wave = g.wave;
+  w.left = g.left;
+  return w;
+}
+
+// Game thread, from OnUse: our player uses the armory door. True: the use goes through. The door
+// is told by its path, class and archetype (ready::ArmoryDoorArena); everything else passes.
+bool ArmoryDoor(uintptr_t pc, const std::string& target) {
+  if (target.find("_Armory_Game.") == std::string::npos || r.use_target.offset <= 0) return true;
+  const uintptr_t door = ue::RPtr(pc + static_cast<uintptr_t>(r.use_target.offset));
+  if (!obj::IsValid(door)) return true;
+  const uintptr_t arch = r.archetype.offset > 0 ? ue::RPtr(door + static_cast<uintptr_t>(r.archetype.offset)) : 0;
+  const std::string arena = ready::ArmoryDoorArena(target, obj::NameOf(obj::ClassOf(door)),
+                                                   obj::IsValid(arch) ? obj::PathOf(arch) : std::string());
+  if (arena.empty()) return true;
+  const ready::Wave w = WaveOf(arena::ReadGameWave(pc));
+  const ULONGLONG now = GetTickCount64();
+  ready::Door d = ready::Door::Pass;
+  bool on = false;
+  {
+    std::lock_guard lock(g_mu);
+    on = g_armory_on && g_armory_arena == arena && g_armory_off != arena;
+    d = g_armory.Use(on, w, ready::OtherAhead(w, g_other_wave_now), now);
+  }
+  static ULONGLONG last_call = 0;
+  const bool new_press = !last_call || now - last_call >= ready::kPressGapMs;
+  last_call = now;
+  if (new_press)
+    LOG_INFO("[lobby] armory door of %s used (wave counter %d, %s, %d left): %s", arena.c_str(), w.wave,
+             w.active ? "active" : "not active", w.left, on ? ready::DoorName(d) : "pass (no ready-up here)");
+  return d == ready::Door::Pass || d == ready::Door::Alone;
+}
+
 // Game thread, before our controller's own Use functions run (key presses come through
-// ProcessEvent): as the joiner, a known painting is not used but asked for.
+// ProcessEvent): the armory door waits for both players (0.12.0); as the joiner, a known painting
+// is not used but asked for.
 bool OnUse(uintptr_t self, uintptr_t /*fn*/, void* /*parms*/) {
-  if (self != g_pc.load() || !g_connected || g_we_host || !g_lock) return true;
+  if (self != g_pc.load() || !g_connected) return true;
   const std::string target = UseTargetPath(self);
   if (target.empty()) return true;
+  if (!ArmoryDoor(self, target)) return false;
+  if (g_we_host || !g_lock) return true;
   std::string arena;
   {
     std::lock_guard lock(g_mu);
@@ -1266,7 +1361,8 @@ void InstallUseHooks() {  // sampler thread, once
     const int index = ue::names::IndexOf(name);
     if (index >= 0 && gt::AddEventHook(index, &OnUse) >= 0) ++hooked;
   }
-  LOG_INFO("[lobby] watching %d of the controller's Use functions (a joiner's use of a known painting asks the host)",
+  LOG_INFO("[lobby] watching %d of the controller's Use functions (a joiner's use of a known painting asks the host; "
+           "the armory door waits for both players)",
            hooked);
 }
 
@@ -1280,6 +1376,7 @@ void LoadOptions() {
   g_follow = GetPrivateProfileIntW(L"Lobby", L"Follow", 1, ini.c_str()) != 0;
   g_lock = GetPrivateProfileIntW(L"Lobby", L"LockPaintings", 1, ini.c_str()) != 0;
   g_panel = GetPrivateProfileIntW(L"Lobby", L"Panel", 1, ini.c_str()) != 0;
+  g_wave_ready = GetPrivateProfileIntW(L"Lobby", L"WaveReady", 1, ini.c_str()) != 0;
   {
     wchar_t wide[64] = {};
     GetPrivateProfileStringW(L"Lobby", L"Name", L"", wide, 64, ini.c_str());
@@ -1290,8 +1387,9 @@ void LoadOptions() {
   }
   LoadPaintings();
   LOG_INFO("[side] options: show the other player's actions %d (muzzle flash %d), money %s, follow the host %d, "
-           "joiner's paintings locked %d",
-           g_show_actions.load(), g_flash.load(), money::ModeName(g_money_mode), g_follow.load(), g_lock.load());
+           "joiner's paintings locked %d, armory ready-up %d",
+           g_show_actions.load(), g_flash.load(), money::ModeName(g_money_mode), g_follow.load(), g_lock.load(),
+           g_wave_ready.load());
 }
 void Save(const wchar_t* section, const wchar_t* key, int value) {
   if (!WritePrivateProfileStringW(section, key, std::to_wstring(value).c_str(), IniPath().c_str()))
@@ -1300,6 +1398,170 @@ void Save(const wchar_t* section, const wchar_t* key, int value) {
 
 actions::Detector g_detector;  // sampler thread
 uint32_t g_sent_fires = 0, g_sent_other = 0, g_recv_actions = 0;
+
+// ---- 0.12.0: Play (sampler thread) -------------------------------------------------------------
+bool MenuUp() {
+  std::lock_guard lock(g_mu);
+  return g_menu_up && g_own.kind == proto::PlaceKind::Menu;
+}
+
+// The joiner: the host pressed Play.
+void OnHostStart(ULONGLONG now) {
+  const bool walking = menu::GetStatus().busy;
+  switch (ready::StartAction(g_follow, g_own.kind, MenuUp(), walking)) {
+    case ready::OnStart::Walk:
+      g_start_pending_until = 0;
+      SetPlayText("the host pressed Play: starting Clash in the Clouds");
+      menu::Start("the host pressed Play");
+      break;
+    case ready::OnStart::Wait:
+      g_start_pending_until = now + ready::kStartPendingMs;
+      SetPlayText("the host pressed Play: Clash in the Clouds starts once the game's main menu is up");
+      break;
+    default:
+      g_start_pending_until = 0;
+      if (!g_follow)
+        SetPlayText("the host pressed Play. Following is switched off: start Clash in the Clouds from the game's menu");
+      else if (!walking)
+        LOG_INFO("[lobby] the host's Play is not for us now (we are %s)", lobby::Describe(g_own).c_str());
+      break;
+  }
+}
+
+void PlayTick(bool connected, bool hosting, ULONGLONG now) {
+  bool play = false, go = false;
+  {
+    std::lock_guard lock(g_mu);
+    play = g_play_request;
+    go = g_go_request;
+    g_play_request = g_go_request = false;
+  }
+  const bool menu_up = MenuUp();
+  if (play) {
+    std::string why;
+    {
+      std::lock_guard lock(g_mu);
+      why = ready::PlayBlocked(connected, hosting, menu_up, g_ready, g_other_player_known, g_other_ready,
+                               g_other_known ? g_other.kind : proto::PlaceKind::Unknown);
+    }
+    if (menu::GetStatus().busy) {
+      LOG_INFO("[lobby] Play pressed again: the game is on its way already");
+    } else if (!why.empty()) {
+      SetPlayText("Play: " + why);
+    } else {
+      proto::Lobby m;
+      m.kind = proto::LobbyKind::Start;
+      Send(proto::Encode(m), true);  // first: both games start at the same moment
+      SetPlayText("starting Clash in the Clouds; the other player's game does the same");
+      menu::Start("we pressed Play");
+    }
+  }
+  if (go) {
+    proto::PlaceKind other = proto::PlaceKind::Unknown;
+    {
+      std::lock_guard lock(g_mu);
+      if (g_other_known) other = g_other.kind;
+    }
+    if (menu::GetStatus().busy) {
+      LOG_INFO("[lobby] \"Go to the host\" pressed again: the game is on its way already");
+    } else if (ready::CanGoToHost(connected, hosting, menu_up, other)) {
+      SetPlayText("starting Clash in the Clouds to join the host");
+      menu::Start("we pressed Go to the host");
+    } else {
+      SetPlayText("Go to the host: the host is not in Clash in the Clouds");
+    }
+  }
+  // A Start that came before our main menu was up.
+  if (g_start_pending_until) {
+    const ready::OnStart a = ready::StartAction(g_follow, g_own.kind, menu_up, menu::GetStatus().busy);
+    if (!connected || a == ready::OnStart::Ignore) {
+      g_start_pending_until = 0;
+    } else if (a == ready::OnStart::Walk) {
+      g_start_pending_until = 0;
+      SetPlayText("the host pressed Play: starting Clash in the Clouds");
+      menu::Start("the host pressed Play (our main menu is up now)");
+    } else if (now > g_start_pending_until) {
+      g_start_pending_until = 0;
+      SetPlayText("the host pressed Play, but the game's main menu did not come up: start Clash in the Clouds "
+                  "from the game's menu");
+    }
+  }
+  // How the walk goes.
+  static ready::Step last_step = ready::Step::Idle;
+  static uint32_t last_walks = 0;
+  const menu::Status ms = menu::GetStatus();
+  if (ms.walks == last_walks && ms.step == last_step) return;
+  last_walks = ms.walks;
+  last_step = ms.step;
+  switch (ms.step) {
+    case ready::Step::Main: SetPlayText("starting Clash in the Clouds: the game's main menu..."); break;
+    case ready::Step::Dlc: SetPlayText("starting Clash in the Clouds: the DLC screen..."); break;
+    case ready::Step::Load:
+    case ready::Step::Done: SetPlayText("loading Clash in the Clouds..."); break;
+    case ready::Step::Failed:
+      SetPlayText("could not start Clash in the Clouds: " + ms.why +
+                  (ms.message ? std::string() : std::string(". Start it from the game's menu")));
+      break;
+    default: break;
+  }
+}
+
+// ---- 0.12.0: the armory ready-up (sampler thread) ---------------------------------------------
+void ArmoryTick(bool connected) {
+  const ready::Wave own = WaveOf(g_own_game);
+  ready::Wave other;
+  if (connected) {
+    const combat::Status cs = combat::GetStatus();
+    if (cs.other_game_heard) other = WaveOf(cs.other_game);
+  }
+  const std::string arena = g_own.kind == proto::PlaceKind::Arena ? g_own.arena : std::string();
+  if (g_armory_fire_failed.exchange(false)) {
+    std::lock_guard lock(g_mu);
+    g_armory_off = arena;
+  }
+  bool on = false, fire = false;
+  int own_ready = 0;
+  {
+    std::lock_guard lock(g_mu);
+    if (arena != g_armory_arena) {  // another place: nobody is ready, and every door works again
+      g_armory.Reset();
+      g_armory_off.clear();
+    }
+    on = connected && g_wave_ready && !arena.empty() && g_armory_off != arena && g_other_known &&
+         g_other.kind == proto::PlaceKind::Arena && g_other.arena == arena;
+    g_armory_on = on;
+    g_armory_arena = arena;
+    g_other_wave_now = other;
+    fire = g_armory.Tick(on, own, ready::OtherAhead(own, other));
+    own_ready = g_armory.own;
+  }
+  if (connected && own_ready != g_wave_ready_sent) {
+    proto::Lobby m;
+    m.kind = proto::LobbyKind::WaveReady;
+    m.arena = arena;
+    m.wave = std::clamp(own_ready, 0, static_cast<int>(proto::kMaxLobbyWave));
+    Send(proto::Encode(m), true);
+    if (own_ready || g_wave_ready_sent > 0)
+      LOG_INFO("[lobby] told the other player: %s (wave counter %d)",
+               own_ready ? "we are ready for the next wave" : "we are not ready for a wave", own_ready);
+    g_wave_ready_sent = own_ready;
+  }
+  if (!fire) return;
+  kismet::Step step;
+  if (!kismet::FindArmoryStart(arena, step)) {
+    LOG_WARN("[lobby] both players are ready, but the armory's start step of %s was not found: its door works as "
+             "usual now (use it again)", arena.c_str());
+    std::lock_guard lock(g_mu);
+    g_armory_off = arena;
+    g_armory.Reset();
+    return;
+  }
+  LOG_INFO("[lobby] both players are ready: starting the next wave here (%s, input %d)", step.path.c_str(), step.input);
+  gt::Post([step] {
+    core::crash::last = "side.armory";
+    if (!kismet::Fire(step)) g_armory_fire_failed = true;
+  });
+}
 
 }  // namespace
 
@@ -1310,6 +1572,7 @@ void Tick(const PlayerSnapshot& s) {
     LoadOptions();
   }
   if (!s.ue_ready) return;
+  menu::Tick(s);  // the lobby's Play (0.12.0); needs none of the names below
   if (!Resolve()) {
     net::TakeSide();  // nothing can be done with them
     return;
@@ -1353,7 +1616,10 @@ void Tick(const PlayerSnapshot& s) {
       g_other_ready = false;
       g_ready = false;
       g_tell_player = true;
+      g_armory.Reset();
     }
+    g_wave_ready_sent = -1;  // tell the new session where we are with the armory
+    g_start_pending_until = 0;
     SendPlace();
     if (ns.hosting && g_own.kind == proto::PlaceKind::Arena) SendGoing(g_own.arena);
   } else if (!connected && was_connected) {
@@ -1369,7 +1635,10 @@ void Tick(const PlayerSnapshot& s) {
       g_other_name.clear();
       g_other_ready = false;
       g_ready = false;
+      g_armory.Reset();
     }
+    g_wave_ready_sent = -1;
+    g_start_pending_until = 0;
     Exec(g_follow_run.Cancel("the connection ended"), {});
     g_host_goal_known = false;
     SetNotice("");
@@ -1473,6 +1742,10 @@ void Tick(const PlayerSnapshot& s) {
                     g_follow_run.why);
   }
 
+  // 0.12.0: the lobby's Play, and the armory ready-up.
+  PlayTick(connected, ns.hosting, now);
+  ArmoryTick(connected);
+
   ResolveWantedGear();
   ResolveMeleeClip(now);
 
@@ -1527,6 +1800,23 @@ void Tick(const PlayerSnapshot& s) {
   st.connected = connected;
   st.hosting = ns.hosting;
   st.last = g_last;
+  // 0.12.0.
+  {
+    const menu::Status ms = menu::GetStatus();
+    st.walking = ms.busy;
+    st.walk_available = ms.available || ms.missing == "not resolved yet";
+  }
+  st.play = g_play_text;
+  st.play_tick = g_play_tick;
+  st.play_blocked = ready::PlayBlocked(connected, ns.hosting, st.menu_up, g_ready, g_other_player_known,
+                                       g_other_ready, st.other_kind);
+  st.can_go_to_host = ready::CanGoToHost(connected, ns.hosting, st.menu_up, st.other_kind);
+  st.armory_on = g_armory_on;
+  st.armory = !g_armory_on ? 0
+              : g_armory.own > 0 && (g_armory.other == g_armory.own || g_armory.fired == g_armory.own) ? 3
+              : g_armory.own > 0                                                                   ? 1
+              : g_armory.other > 0 && g_armory.other == g_own_game.wave && !g_own_game.active       ? 2
+                                                                                                   : 0;
 }
 
 uint32_t ShownVersion() { return g_shown_version; }
@@ -1599,6 +1889,20 @@ bool LobbyPanel() { return g_panel; }
 void SetLobbyPanel(bool on) {
   g_panel = on;
   Save(L"Lobby", L"Panel", on);
+}
+
+void Play() {
+  std::lock_guard lock(g_mu);
+  g_play_request = true;
+}
+void GoToHost() {
+  std::lock_guard lock(g_mu);
+  g_go_request = true;
+}
+bool WaveReady() { return g_wave_ready; }
+void SetWaveReady(bool on) {
+  g_wave_ready = on;
+  Save(L"Lobby", L"WaveReady", on);
 }
 
 bool Follow() { return g_follow; }

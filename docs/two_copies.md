@@ -21,6 +21,13 @@ The order matters, because of how the game handles its one Clash in the Clouds s
 4. In the second copy click **Join** with the address `127.0.0.1`, then start Clash in the
    Clouds there too. The two players stand on the same spot at first: walk a few steps.
 
+0.12.0: with the second copy started after the first one entered the hub, its lobby panel
+offers **Go to the host** instead of step 4's menu clicks. **Play** from the lobby (both copies
+at the main menu, both Ready, the host presses Play) starts Clash in the Clouds in both copies at
+the same moment, before either has written a new save; whether the second copy then loads
+cleanly is checked in docs/verify_0.12.0.md (if it says "Failed to Load Game": Esc, restart it,
+Go to the host).
+
 To see both at once, start the copies in windows, side by side:
 
     SecondCopy.cmd -Window 960x540@0,40

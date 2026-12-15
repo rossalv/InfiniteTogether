@@ -82,6 +82,9 @@ void SetCopyMode(int mode);
 // the other player's button. FollowRestarts (default off): also restart when the other PC's
 // arena was reset by the game itself (detected, so less certain). Saved in InfiniteTogether.ini.
 void RequestRestartBoth();
+// 0.12.0, dev command "killwave" (host, tests only): every live enemy the host runs dies, killed
+// by the host's controller, on the next tick.
+void TestKillWave();
 bool AutoRestart();
 void SetAutoRestart(bool on);
 bool FollowRestarts();

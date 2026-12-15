@@ -469,6 +469,7 @@ struct PendingVanish {  // client: our local enemies all vanished, not judged ye
 };
 PendingVanish g_client_vanish;
 std::atomic<bool> g_restart_button{false};  // overlay: "Restart the arena on both PCs"
+std::atomic<bool> g_test_kill{false};       // 0.12.0, dev command "killwave"
 // A restart the other PC asked for, waiting to be run here (sampler thread; see RunRestart).
 bool g_restart_pending = false;
 std::string g_pending_restart_why;
@@ -824,6 +825,27 @@ void HostRestartDetected(const PlayerSnapshot& s, int vanished) {
 void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
   const uintptr_t host_pc = s.pc;
   const ULONGLONG now = GetTickCount64();
+  // 0.12.0, dev command "killwave" (tests of what comes after a wave, such as the armory): every
+  // live enemy that is not our ally dies the way a client's lethal hit kills it (health 0, then
+  // XKilledBy with our controller), so the game counts the kills and the wave as its own.
+  if (g_test_kill.exchange(false)) {
+    std::vector<Ref> refs;
+    for (const Enemy& e : g_enemies)
+      if (e.alive && !e.friendly && Same(e.ref)) refs.push_back(e.ref);
+    LOG_INFO("[combat] killwave: %zu enemies", refs.size());
+    gt::Post([refs, host_pc] {
+      core::crash::last = "combat.killwave";
+      for (const Ref& ref : refs) {
+        if (!Same(ref) || !(Field<float>(ref.ptr, r.health) > 0.f)) continue;
+        Hold(ref.ptr, false);
+        core::SafeWrite(ref.ptr + static_cast<uintptr_t>(r.health.offset), 0.f);
+        if (!r.killed_by || !obj::IsValid(host_pc)) continue;
+        call::Params params(*r.killed_by);
+        params.Set("EventInstigator", static_cast<uint32_t>(host_pc));
+        call::Invoke(ref.ptr, params);
+      }
+    });
+  }
   // 0.9.3, the wave gate: enemies stay with the host until our wave runs unpaused and the
   // client's game says its wave runs too (a client at "Prepare for battle" cannot fight them,
   // and at our own box nothing here moves). Our valve open: the counters are not trusted here.
@@ -3144,6 +3166,7 @@ void SetFollowRestarts(bool on) {
   SaveOpt(L"FollowRestarts", on);
 }
 void RequestRestartBoth() { g_restart_button = true; }
+void TestKillWave() { g_test_kill = true; }
 
 Status GetStatus() {
   std::lock_guard lock(g_mu);

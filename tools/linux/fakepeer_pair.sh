@@ -43,6 +43,11 @@
 #   going      host --place-then arena:zep --going <painting> vs join in the hub: the join gets
 #              the painting, follows after 3 s, and the host sees it in the arena
 #   ask        join --ask zep: the host is asked for the arena
+#   Protocol 10 (0.12.0):
+#   play       both in the main menu and Ready; the host presses Play (--start-after): the join
+#              is told, and both go menu -> loading -> hub by themselves (--follow)
+#   waveready  both in arena ZEP; the join uses its armory door at wave counter 3, the host
+#              answers ready 2 s later (--answer-ready): each side hears the other's ready
 #   reject     join --hash 000...: the exe mismatch is rejected, the host keeps listening
 #   Protocol 9 (0.11.0), a link that can be picked up again:
 #   resume     join --shoot --drop-after 6: its link dies, it connects again by itself within
@@ -77,7 +82,7 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 SCENARIOS=(connect wave ownership restart death request hostrequest gait nogait section player wavewait
-           actions money moneymatch moneysep lobby going ask reject
+           actions money moneymatch moneysep lobby going ask play waveready reject
            resume resumekill hostdrop repeat leave full allies liz skyline)
 ARCH="${IT_PAIR_ARCH:-i686}"
 PORT="${IT_PAIR_PORT:-7777}"
@@ -560,6 +565,29 @@ sc_ask() {
   expect "$J" '^lobby  sent: we ask the host for arena ZEP$' "join asks"
   expect "$H" '^lobby  the other player asks for arena ZEP$' "host is asked"
   expect_none "$J" '^lobby  the ' "join gets no lobby message"
+}
+
+sc_play() {
+  run_pair 26 20 --place menu --name Booker --ready-after 2 --start-after 6 --follow 2 -- \
+    --place menu --name Liz --ready-after 3 --follow 3 || return 0
+  expect_rc 0 0
+  expect "$H" '^lobby  sent: we pressed Play$' "host presses Play"
+  expect "$J" '^lobby  the host pressed Play$' "join is told"
+  expect "$H" '^place  we are in the hub now \(Play: our game is in the hub\)$' "host's game goes to the hub"
+  expect "$J" '^place  we are loading now \(Play: our game loads\)$' "join's game loads"
+  expect "$J" '^place  we are in the hub now \(Play: our game is in the hub\)$' "join's game reaches the hub"
+  expect "$H" '^place  the other player is in the hub$' "host sees the join in the hub"
+  expect "$J" '^place  the other player is in the hub$' "join sees the host in the hub"
+  expect_none "$H" '^lobby  the host pressed Play' "host is not told its own Play"
+}
+
+sc_waveready() {
+  run_pair 18 12 --place arena:zep --answer-ready 2 -- --place arena:zep --follow 0 --wave-ready 3 --wave-ready-after 3 || return 0
+  expect_rc 0 0
+  expect "$J" '^lobby  sent: we are ready for the next wave \(arena ZEP, wave counter 3; --wave-ready\)$' "join uses its door"
+  expect "$H" '^lobby  the other player is ready for the next wave \(arena ZEP, wave counter 3\)$' "host hears it"
+  expect "$H" '^lobby  sent: we are ready for the next wave \(arena ZEP, wave counter 3; --answer-ready\)$' "host answers"
+  expect "$J" '^lobby  the other player is ready for the next wave \(arena ZEP, wave counter 3\)$' "join hears the host"
 }
 
 sc_reject() {

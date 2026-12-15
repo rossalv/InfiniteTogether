@@ -3,7 +3,7 @@
 namespace it::core {
 
 inline constexpr const char* kModName = "InfiniteTogether";
-inline constexpr const char* kModVersion = "0.11.2 (Phase 6, all four arenas, Elizabeth, skylines, rejoin, installer, two copies on one PC)";
+inline constexpr const char* kModVersion = "0.12.0 (Phase 6, all four arenas, Elizabeth, skylines, rejoin, installer, two copies on one PC, Play from the lobby, armory ready-up)";
 
 // The exact BioShockInfinite.exe this build was verified against.
 // Legacy Edition, Steam build 26635214, Changelist 29795, built 2026-11-12.

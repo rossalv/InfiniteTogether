@@ -45,7 +45,7 @@ The detailed roadmap, verified findings and open questions are in [PLAN.md](PLAN
 
 ### Known limits
 - Each game keeps its own Elizabeth, loot, vigor effects, turrets and gun balloons.
-- The joiner starts Clash in the Clouds from the menu by hand, and each player starts each wave in their own game.
+- Play from the lobby and the armory ready-up (0.12.0) are new and not yet seen in the game.
 - Possession is only known to the host's game: the joiner's copy of a possessed enemy still acts as an enemy there.
 - The character's animations are forward only, so it turns to face where it moves.
 
@@ -83,10 +83,12 @@ The log is at `<game>\Binaries\Win32\InfiniteTogether.log`.
    - over the internet: the green `100.x.y.z` (Tailscale) one
 3. **Joiner:** type a name and the host's address, press **Join**. "Connected" and the host's
    name in the list mean it works.
-4. Both press **Ready**, close the panel (Esc) and start **Clash in the Clouds** from the game's
-   menu. In the hub the host takes an arena painting; the joiner's game follows by itself.
-5. In the arena each player starts the wave in their own game; the top left corner says who
-   has to.
+4. Both press **Ready**; the host presses **Play Clash in the Clouds**, and both games go into the
+   hub by themselves. (A joiner who comes later presses **Go to the host**.) In the hub the host
+   takes an arena painting; the joiner's game follows by itself.
+5. Wave 1 starts in each game at its "Prepare for battle" box. In the armory between waves,
+   the next wave starts once both players have used the armory door (a second use starts it
+   without the other player).
 6. If the link drops, the joiner's game tries again by itself for 60 s; after that, **Rejoin**
    in the lobby panel (or F8 > Net) goes back to the same session.
 

@@ -461,6 +461,38 @@ int main() {
     CHECK(!Decode(bnf.data(), bnf.size(), c));
     CHECK(Type::Lobby > kFirstSideType && static_cast<uint8_t>(Type::Lobby) < kLastType);
   }
+  {  // Protocol 10: the lobby's Play and the armory's ready-up.
+    CHECK(kVersion == 10);
+    Lobby start;
+    start.kind = LobbyKind::Start;
+    const auto bs = Encode(start);
+    Lobby c;
+    CHECK(Decode(bs.data(), bs.size(), c) && c.kind == LobbyKind::Start && c.arena.empty() && c.wave == 0);
+    CHECK(Truncations<Lobby>(bs));
+    Lobby ready;
+    ready.kind = LobbyKind::WaveReady;
+    ready.arena = "EMP";
+    ready.wave = 7;
+    const auto br = Encode(ready);
+    CHECK(Decode(br.data(), br.size(), c) && c.kind == LobbyKind::WaveReady && c.arena == "EMP" && c.wave == 7);
+    CHECK(Truncations<Lobby>(br));
+    // The wave is the last field: out of range either way is refused.
+    Lobby big = ready;
+    big.wave = kMaxLobbyWave + 1;
+    const auto bb = Encode(big);
+    CHECK(!Decode(bb.data(), bb.size(), c));
+    Lobby neg = ready;
+    neg.wave = -1;
+    const auto bn = Encode(neg);
+    CHECK(!Decode(bn.data(), bn.size(), c));
+    big.wave = kMaxLobbyWave;
+    const auto bm = Encode(big);
+    CHECK(Decode(bm.data(), bm.size(), c) && c.wave == kMaxLobbyWave);
+    // A protocol 9 Lobby (no wave at its end) is short now.
+    std::vector<uint8_t> old9 = br;
+    old9.resize(old9.size() - 4);
+    CHECK(!Decode(old9.data(), old9.size(), c));
+  }
   {  // Protocol 9: a link that can be picked up again.
     Link a{0xC0FFEE01u};
     const auto b = Encode(a);
@@ -595,7 +627,7 @@ int main() {
   }
   {
     Hello h;
-    CHECK(h.version == 9);
+    CHECK(h.version == 10);
   }
   if (g_fail) {
     std::printf("%d check(s) failed\n", g_fail);

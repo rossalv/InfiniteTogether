@@ -28,6 +28,11 @@
 //   droplink | rejoin | autoreconnect <s> | link   0.11.0: cut the link without a goodbye (as a dead
 //                                      line would), Rejoin, the joiner's retry time, log the link status
 //   liz                                0.11.0: logs what is known of both Elizabeths and their throws
+//   menu | menuwalk | menucancel       0.12.0: log the game's menu screens as the menu walk sees them
+//                                      (game/menu.h) / walk into Clash in the Clouds / stop the walk
+//   ready [0] | play | lobby           0.12.0: the lobby panel's Ready, Play (host) or Go to the host
+//                                      (joiner), and what the panel would show
+//   killwave                           0.12.0, host: every live enemy dies (to reach the armory in tests)
 //
 // Targets: pc | pawn | weapon | =Full.Path | #GObjectsIndex | near:<Class> | first:<Class>
 // Values: numbers, objects (target syntax), names (n:Name), vectors (v:x,y,z), rotators

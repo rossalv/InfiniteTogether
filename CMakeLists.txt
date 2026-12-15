@@ -147,6 +147,12 @@ target_compile_options(lobby_test PRIVATE /W4 /permissive- /utf-8)
 add_test(NAME lobby COMMAND lobby_test)
 set_tests_properties(lobby PROPERTIES TIMEOUT 10)
 
+add_executable(ready_test tests/ready_test.cpp)
+target_include_directories(ready_test PRIVATE src)
+target_compile_options(ready_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME ready COMMAND ready_test)
+set_tests_properties(ready PROPERTIES TIMEOUT 10)
+
 add_executable(resume_test tests/resume_test.cpp src/net/protocol.cpp)
 target_include_directories(resume_test PRIVATE src)
 target_compile_options(resume_test PRIVATE /W4 /permissive- /utf-8)
@@ -211,6 +217,7 @@ add_library(infinitetogether SHARED
   src/game/devcmd.cpp
   src/game/combat.cpp
   src/game/kismet.cpp
+  src/game/menu.cpp
   src/game/steer.cpp
   src/game/arena.cpp
   src/game/side.cpp

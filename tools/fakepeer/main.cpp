@@ -78,6 +78,15 @@
 //            --ask <XXX> --ask-after <s>   join only: ask the host for arena XXX after s seconds
 //            --name <text>    our player's name in the lobby (sent as Player when a session starts)
 //            --ready-after <s>  press Ready s seconds after connecting (default: never)
+//   Protocol 10 (0.12.0, game/ready.h):
+//            --start-after <s>  host only: s seconds after connecting, press Play (Lobby Start);
+//                             with --follow, our place goes menu -> loading -> hub as a real
+//                             game's would. A joiner that gets Start while its place is the menu
+//                             does the same (--follow seconds after it).
+//            --wave-ready <n> --wave-ready-after <s>   either: s seconds after connecting our
+//                             player uses the armory door with the game's counter at n (WaveReady)
+//            --answer-ready <s>  either: s seconds after the other player said it is ready for a
+//                             wave, ours is too, with the same counter (0 = never, the default)
 //   What the other PC says on that side is printed: "action", "money", "place", "lobby" and
 //   "player" lines.
 //            --wave-wait <s>  either mode (0.9.3): for the first s seconds after connecting our
@@ -171,6 +180,8 @@ void Usage() {
       "         --follow <s> (join: follow the host's Going after s seconds; 0 = never)\n"
       "         --ask <XXX> --ask-after <s> (join: ask the host for an arena)\n"
       "         --name <text> --ready-after <s> (the lobby panel: our name, and Ready)\n"
+      "protocol 10: --start-after <s> (host: press Play) --wave-ready <n> --wave-ready-after <s>\n"
+      "         --answer-ready <s> (either: the armory ready-up)\n"
       "protocol 9: --drop-after <s> (either: cut the link once, as a dead line would)\n"
       "         --away <s> (join, with --drop-after: stay away s seconds, then Rejoin)\n"
       "         --repeat-every <n> (join, with --shoot: every n-th hit is sent twice)\n"
@@ -202,6 +213,9 @@ struct SideOpts {
   std::string name;
   int ready_after = -1;
   int toss_every = 0;  // 0.11.0: our fake Elizabeth throws every n seconds (0 = she is not there)
+  int start_after = -1;     // 0.12.0, host: press Play after s seconds (-1 = never)
+  int wave_ready = 0, wave_ready_after = 0;  // our player's armory door, with this counter
+  int answer_ready = 0;     // be ready s seconds after the other player (0 = never)
 };
 
 bool ParsePlace(const std::string& text, it::game::lobby::Where& out) {
@@ -265,6 +279,9 @@ class SideSim {
       next_companion_ = now;
       asked_ = false;
       ready_ = false;
+      started_ = false;
+      wave_ready_sent_ = false;
+      answer_at_ = 0;
       SendPlayer();
       // What a real game says when a session starts: what it holds, where it is, its wallet.
       SendAction(p::ActionKind::Equip, p::kHandRight, o_.weapon, nullptr, 0, true);
@@ -324,6 +341,17 @@ class SideSim {
         if (l.kind == p::LobbyKind::Ask) {
           std::printf("lobby  the other player asks for arena %s%s\n", l.arena.c_str(),
                       hosting_ ? "" : " (ignored: we are not the host)");
+        } else if (l.kind == p::LobbyKind::Start) {
+          std::printf("lobby  the host pressed Play%s\n", hosting_ ? " (ignored: we are the host)" : "");
+          if (!hosting_) PlayFollow(now, connected, "the host pressed Play");
+        } else if (l.kind == p::LobbyKind::WaveReady) {
+          std::printf("lobby  the other player is %s (arena %s, wave counter %d)\n",
+                      l.wave ? "ready for the next wave" : "not ready for a wave", l.arena.empty() ? "-" : l.arena.c_str(),
+                      l.wave);
+          if (l.wave > 0 && o_.answer_ready > 0) {
+            answer_at_ = now + static_cast<ULONGLONG>(o_.answer_ready) * 1000;
+            answer_wave_ = l.wave;
+          }
         } else {
           std::printf("lobby  the host is going to arena %s through %s at section %d (%.0f, %.0f, %.0f) pitch %d "
                       "yaw %d%s\n",
@@ -365,6 +393,37 @@ class SideSim {
         own_.kind == p::PlaceKind::Menu) {
       ready_ = true;
       SendPlayer();
+    }
+    // Protocol 10: Play, and the armory ready-up.
+    if (hosting_ && !started_ && o_.start_after >= 0 &&
+        now - session_start_ >= static_cast<ULONGLONG>(o_.start_after) * 1000) {
+      started_ = true;
+      p::Lobby l;
+      l.kind = p::LobbyKind::Start;
+      it::net::SendGame(p::Encode(l), true);
+      std::printf("lobby  sent: we pressed Play\n");
+      PlayFollow(now, connected, "we pressed Play");
+    }
+    if (play_step_ == 1 && now >= play_at_) {
+      play_step_ = 2;
+      play_at_ = now + 3000;
+      lobby::Where next;
+      next.kind = p::PlaceKind::Loading;
+      SetPlace(next, connected, "Play: our game loads");
+    } else if (play_step_ == 2 && now >= play_at_) {
+      play_step_ = 0;
+      lobby::Where next;
+      next.kind = p::PlaceKind::Hub;
+      SetPlace(next, connected, "Play: our game is in the hub");
+    }
+    if (!wave_ready_sent_ && o_.wave_ready > 0 &&
+        now - session_start_ >= static_cast<ULONGLONG>(o_.wave_ready_after) * 1000) {
+      wave_ready_sent_ = true;
+      SendWaveReady(o_.wave_ready, "--wave-ready");
+    }
+    if (answer_at_ && now >= answer_at_) {
+      answer_at_ = 0;
+      SendWaveReady(answer_wave_, "--answer-ready");
     }
     if (!hosting_ && !asked_ && !o_.ask.empty() && now - session_start_ >= static_cast<ULONGLONG>(o_.ask_after) * 1000) {
       asked_ = true;
@@ -530,6 +589,25 @@ class SideSim {
     std::printf("lobby  sent: we are going to arena %s through %s\n", l.arena.c_str(),
                 l.target.empty() ? "(painting not known)" : l.target.c_str());
   }
+  // 0.12.0: Play took our fake game out of the menu (only from the menu, and with --follow).
+  void PlayFollow(ULONGLONG now, bool connected, const char* why) {
+    (void)connected;
+    if (own_.kind != it::net::proto::PlaceKind::Menu || o_.follow_s <= 0) {
+      std::printf("lobby  %s: our place stays %s\n", why, it::game::lobby::Describe(own_).c_str());
+      return;
+    }
+    play_step_ = 1;
+    play_at_ = now + static_cast<ULONGLONG>(o_.follow_s) * 1000;
+  }
+  void SendWaveReady(int wave, const char* why) {
+    it::net::proto::Lobby l;
+    l.kind = it::net::proto::LobbyKind::WaveReady;
+    l.arena = own_.kind == it::net::proto::PlaceKind::Arena ? own_.arena : std::string();
+    l.wave = wave;
+    it::net::SendGame(it::net::proto::Encode(l), true);
+    std::printf("lobby  sent: we are ready for the next wave (arena %s, wave counter %d; %s)\n",
+                l.arena.empty() ? "-" : l.arena.c_str(), wave, why);
+  }
   void SetPlace(const it::game::lobby::Where& next, bool connected, const char* why) {
     if (next == own_) return;
     own_ = next;
@@ -557,6 +635,9 @@ class SideSim {
   it::net::proto::TossKind toss_kind_ = it::net::proto::TossKind::Unknown;
   ULONGLONG follow_at_ = 0, next_report_ = 0;
   std::string follow_arena_;
+  bool started_ = false, wave_ready_sent_ = false;  // protocol 10
+  int play_step_ = 0, answer_wave_ = 0;
+  ULONGLONG play_at_ = 0, answer_at_ = 0;
   uint32_t money_seq_ = 0, fires_sent_ = 0, fires_seen_ = 0, fires_reported_ = 0;
 };
 
@@ -667,6 +748,11 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--name") && i + 1 < argc) side_opts.name = argv[++i];
     else if (!std::strcmp(argv[i], "--ready-after") && i + 1 < argc) side_opts.ready_after = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--toss-every") && i + 1 < argc) side_opts.toss_every = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--start-after") && i + 1 < argc) side_opts.start_after = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--wave-ready") && i + 1 < argc)
+      side_opts.wave_ready = std::clamp(std::atoi(argv[++i]), 0, static_cast<int>(it::net::proto::kMaxLobbyWave));
+    else if (!std::strcmp(argv[i], "--wave-ready-after") && i + 1 < argc) side_opts.wave_ready_after = std::max(0, std::atoi(argv[++i]));
+    else if (!std::strcmp(argv[i], "--answer-ready") && i + 1 < argc) side_opts.answer_ready = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--place") && i + 1 < argc) {
       it::game::lobby::Where w;
       side_opts.place = argv[++i];

@@ -21,6 +21,8 @@
 #include "game/focus.h"
 #include "game/liz.h"
 #include "game/game_thread.h"
+#include "game/menu.h"
+#include "game/side.h"
 #include "game/steer.h"
 #include "net/net.h"
 #include "ue/layout.h"
@@ -502,12 +504,37 @@ void Run(const std::string& line, const PlayerSnapshot& s) {
              !z.other_known ? "not told" : z.other_there ? "there" : "not there", z.other_busy ? " (throwing)" : "",
              z.other_age_ms, z.other_throws[1], z.other_throws[2], z.other_throws[3],
              z.own_line.empty() ? "-" : z.own_line.c_str(), z.other_line.empty() ? "-" : z.other_line.c_str());
+  } else if (w[0] == "menu") {  // 0.12.0: what the menu walk sees now
+    menu::LogScreens();
+    const menu::Status m = menu::GetStatus();
+    LOG_INFO("[dev] menu walk: %s%s%s, step %s%s%s, %u walks", m.available ? "usable" : "not usable",
+             m.available ? "" : ": ", m.missing.c_str(), ready::StepName(m.step), m.why.empty() ? "" : ": ",
+             m.why.c_str(), m.walks);
+  } else if (w[0] == "menuwalk") {  // the walk alone, without the lobby (no message to the other PC)
+    menu::Start("dev command");
+  } else if (w[0] == "menucancel") {
+    menu::Cancel("dev command");
+  } else if (w[0] == "ready") {  // the lobby panel's Ready (ready 0: not ready)
+    side::SetReady(w.size() < 2 || w[1] != "0");
+  } else if (w[0] == "play") {  // the lobby panel's Play (host) / Go to the host (joiner)
+    if (net::GetStatus().hosting) side::Play();
+    else side::GoToHost();
+  } else if (w[0] == "lobby") {
+    const side::Status st = side::GetStatus();
+    LOG_INFO("[dev] lobby: %s, menu up %d, ready %d/%d (other known %d) | play %s | go to host %d | walking %d | "
+             "%s | armory: ready-up %s, state %d",
+             !st.connected ? "not connected" : st.hosting ? "host" : "joiner", st.menu_up, st.own_ready,
+             st.other_ready, st.other_player_known, st.play_blocked.empty() ? "can be pressed" : st.play_blocked.c_str(),
+             st.can_go_to_host, st.walking, st.play.empty() ? "-" : st.play.c_str(), st.armory_on ? "on" : "off",
+             st.armory);
   } else if (w[0] == "console") {
     CmdConsole(line, s);
   } else if (w[0] == "god") {
     CmdGod(w, s);
   } else if (w[0] == "restart") {
     combat::RequestRestartBoth();
+  } else if (w[0] == "killwave") {  // 0.12.0, tests: the host's live enemies die (combat.h)
+    combat::TestKillWave();
   } else if (w[0] == "focus") {  // two copies on one PC: the pause on loss of focus (game/focus.h)
     if (w.size() > 1) focus::SetMode(std::atoi(w[1].c_str()));
     const focus::Status f = focus::GetStatus();

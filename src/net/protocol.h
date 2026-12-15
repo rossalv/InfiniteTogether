@@ -10,7 +10,7 @@
 namespace it::net::proto {
 
 inline constexpr uint32_t kMagic = 0x4F435449;  // "ITCO"
-inline constexpr uint16_t kVersion = 9;          // bump on ANY wire change (3: Phase 5 combat, 4: enemy targets,
+inline constexpr uint16_t kVersion = 10;         // bump on ANY wire change (3: Phase 5 combat, 4: enemy targets,
                                                  // 5: client-owned enemies, velocities, player events,
                                                  // 6: restart request, enemy list reset,
                                                  // 7: enemy gait, section and crouch; the game's own
@@ -18,7 +18,10 @@ inline constexpr uint16_t kVersion = 9;          // bump on ANY wire change (3: 
                                                  // 8: what the players do (Action), money, place, lobby,
                                                  // 9: a link that can be picked up again (Link, Roster),
                                                  //    how a player and an enemy move (rails, air), who
-                                                 //    spawned an enemy and whose side it is on, Elizabeth)
+                                                 //    spawned an enemy and whose side it is on, Elizabeth),
+                                                 // 10: the lobby's Play (both players into Clash in the
+                                                 //    Clouds from the main menu) and the armory's ready-up
+                                                 //    (Lobby Start, WaveReady, Lobby.wave)
 inline constexpr size_t kMaxStr = 96;
 
 // ENet channels.
@@ -345,11 +348,19 @@ struct Place {
 // painting, it tells the joiner which actor that was and where it stood, and the joiner's mod
 // takes the same painting from the same spot. The joiner cannot lead: its own use of a
 // painting is stopped and turned into an Ask.
+//
+// Protocol 10 (game/ready.h): the host's Play in the lobby panel takes both players from the main
+// menu into Clash in the Clouds (Start), and in an arena's armory the next wave starts once both
+// players have used the armory door (WaveReady).
 enum class LobbyKind : uint8_t {
-  Going = 1,  // host -> joiner: the host went (or is) in `arena` through `target`, used from `loc`
-  Ask = 2,    // joiner -> host: the joiner's player tried `target` (the way to `arena`)
+  Going = 1,      // host -> joiner: the host went (or is) in `arena` through `target`, used from `loc`
+  Ask = 2,        // joiner -> host: the joiner's player tried `target` (the way to `arena`)
+  Start = 3,      // host -> joiner: the host pressed Play; its game starts Clash in the Clouds now
+  WaveReady = 4,  // both ways: the sender's player used the armory door of `arena` with its game's wave
+                  // counter at `wave` (0 = not, or no longer, ready). Sent whenever that changes.
 };
-inline constexpr uint8_t kLastLobbyKind = 2;
+inline constexpr uint8_t kLastLobbyKind = 4;
+inline constexpr int32_t kMaxLobbyWave = 1000;
 struct Lobby {
   LobbyKind kind = LobbyKind::Going;
   std::string arena;   // short arena name from its level packages, e.g. "ZEP"
@@ -357,6 +368,7 @@ struct Lobby {
   int8_t section = -1; // floating section of `loc`
   float loc[3] = {};   // where the player stood when using it
   int32_t pitch = 0, yaw = 0;  // where it looked (UE units)
+  int32_t wave = 0;    // WaveReady: the sender's wave counter when it got ready (0..kMaxLobbyWave)
 };
 
 // The sender's player as the lobby shows it. The name is what that player typed into the mod's
