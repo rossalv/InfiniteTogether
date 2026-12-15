@@ -2,7 +2,7 @@ InfiniteTogether {VERSION} - 2-player co-op mod for BioShock Infinite (Steam, Le
 =========================================================================================
 Work in progress: it connects the two games and, in Clash in the Clouds, shows the other
 player as a walking, running character (a stand-in body) with the gun that player holds, in
-the hub and in the arenas. (The muzzle flash is off: it crashed the game in 0.11.x.) The two players fight the host's
+the hub and in the arenas. (The muzzle flash is off by default: up to 0.12.0 it crashed the game.) The two players fight the host's
 waves together in all four arenas: the host's game runs the enemies, the joiner sees copies
 that follow them, and the joiner's hits and kills count on the host. Enemies nearer the joiner
 are handed to the joiner: they shoot or hit the joiner instead of the host. Enemies the host

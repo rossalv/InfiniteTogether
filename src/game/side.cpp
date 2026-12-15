@@ -73,6 +73,7 @@ struct Res {
   Prop comp_mesh;              // SkeletalMeshComponent.SkeletalMesh
   int flash_visual = -1;       // XEffectContainer.VisualEffect, inside MuzzleFlashPrimary
   Prop particle_system;        // XEffectParticle.ParticleSystem
+  Prop particle_group;         // XEffectParticle.ParticleSystemGroup (optional: group A without it)
   Prop set_seqs, seq_name, seq_additive;  // AnimSet.Sequences, AnimSequence.SequenceName / bIsAdditive
   uint32_t additive_mask = 0;
   int clip_fire[3] = {-1, -1, -1}, clip_reload[3] = {-1, -1, -1};  // FName offsets inside a model (see ClipOffset)
@@ -170,6 +171,9 @@ bool Resolve() {
     if (container && rf::FindProp(container, "VisualEffect", visual)) r.flash_visual = visual.offset;
   }
   need(r.particle_cls, "ParticleSystem", r.particle_system);
+  if (!r.particle_cls || !rf::FindProp(r.particle_cls, "ParticleSystemGroup", r.particle_group) ||
+      r.particle_group.offset <= 0 || r.particle_group.elem_size != 1)
+    r.particle_group = Prop{};
   need(r.animset_cls, "Sequences", r.set_seqs);
   r.morph_set_cls = obj::FindByPath("Engine.MorphemeAnimSet", "Class");
   need(r.morph_set_cls, "RigID", r.set_rig);
@@ -444,13 +448,18 @@ std::string ClipList(const std::vector<uintptr_t>& sets, size_t max_names) {
 
 // The particle system inside an effect: the effect itself, or the first one found in what it
 // is made of (XEffectMultiple.Effects, the selectors' branches; a third-person branch first).
-uintptr_t FindParticle(uintptr_t effect, int depth) {
+uintptr_t FindParticle(uintptr_t effect, int depth, uint8_t& group) {
   if (depth > 5 || !obj::IsValid(effect)) return 0;
   const uintptr_t cls = obj::ClassOf(effect);
   if (!rf::IsA(cls, r.effect_cls)) return 0;
   if (r.particle_cls && rf::IsA(cls, r.particle_cls)) {
     const uintptr_t ps = ue::RPtr(effect + static_cast<uintptr_t>(r.particle_system.offset));
-    return obj::IsValid(ps) && rf::IsA(obj::ClassOf(ps), r.psys_cls) ? ps : 0;
+    if (!obj::IsValid(ps) || !rf::IsA(obj::ClassOf(ps), r.psys_cls)) return 0;
+    uint8_t g = 0;
+    if (r.particle_group.offset > 0 && core::SafeRead(effect + static_cast<uintptr_t>(r.particle_group.offset), g) &&
+        g < 3)  // EmitterPool.EParticleSystemGroup: GroupA..GroupC, then EPSG_MAX
+      group = g;
+    return ps;
   }
   std::vector<uintptr_t> first, rest;
   rf::ForEachProp(cls, true, [&](const Prop& p) {
@@ -470,7 +479,7 @@ uintptr_t FindParticle(uintptr_t effect, int depth) {
   });
   for (const auto* list : {&first, &rest})
     for (uintptr_t child : *list)
-      if (const uintptr_t ps = FindParticle(child, depth + 1)) return ps;
+      if (const uintptr_t ps = FindParticle(child, depth + 1, group)) return ps;
   return 0;
 }
 
@@ -503,7 +512,8 @@ Gear ResolveGear(const std::string& weapon) {
   if (g.muzzle[0] > 0 && ue::names::Get(g.muzzle[0]) == "None") g.muzzle[0] = g.muzzle[1] = 0;
   if (r.model_flash.offset > 0 && r.flash_visual >= 0 && r.effect_cls && r.particle_system.offset > 0)
     g.flash = FindParticle(
-        ue::RPtr(model + static_cast<uintptr_t>(r.model_flash.offset) + static_cast<uintptr_t>(r.flash_visual)), 0);
+        ue::RPtr(model + static_cast<uintptr_t>(r.model_flash.offset) + static_cast<uintptr_t>(r.flash_visual)), 0,
+        g.flash_group);
   // The holder's own clips for this weapon: only from sets made for the body's rig.
   const uintptr_t body_set = obj::FindByPath(kBodySet);
   if (r.model_sets.offset > 0 && r.animset_cls) {
@@ -1370,10 +1380,12 @@ void InstallUseHooks() {  // sampler thread, once
 void LoadOptions() {
   const std::wstring ini = IniPath();
   g_show_actions = GetPrivateProfileIntW(L"Puppet", L"ShowActions", 1, ini.c_str()) != 0;
-  // 0.12.0: off unless the ini says 1. The flash (an EmitterSpawnable with the weapon's own
-  // muzzle particles, game/puppet.cpp Flash) crashed the game showing the stand-in, inside the
-  // engine's spawn/SetTemplate (exe+0x574674 reading 0x88; two copies on Ross's PC 2026-12-15,
-  // dist\test-0.12.0\log-flash-crash-*). It had never once shown in a log before.
+  // Off unless the ini says 1 (since 0.12.0). Up to 0.12.0 the flash was a spawned
+  // EmitterSpawnable, which crashed the game showing the stand-in inside Actor.Spawn
+  // (exe+0x574674 reading 0x88: the copied particle component started with no Template; two
+  // copies on Ross's PC 2026-12-15). 0.12.1 plays it from the game's own effect pool instead
+  // (game/puppet.cpp Flash, docs/muzzle_flash.md); it is turned on by default once that is seen
+  // working in game.
   g_flash = GetPrivateProfileIntW(L"Puppet", L"MuzzleFlash", 0, ini.c_str()) != 0;
   const UINT share = GetPrivateProfileIntW(L"Money", L"Share", proto::kMoneySharedIncome, ini.c_str());
   g_money_mode = share <= proto::kLastMoneyMode ? static_cast<uint8_t>(share) : proto::kMoneySeparate;

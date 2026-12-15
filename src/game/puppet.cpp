@@ -89,7 +89,8 @@ constexpr const char* kFeet[2] = {"GenericHumanLFoot", "GenericHumanRFoot"};
 // body mesh has no socket for it (same naming as the feet above; not seen in game yet).
 constexpr const char* kHandBone = "GenericHumanRHand";
 constexpr uint32_t kFlashGapMs = 90;      // at most ~11 muzzle flashes a second
-constexpr float kFlashLifeS = 1.5f;       // a flash that does not end by itself is removed
+constexpr uint32_t kFlashStopMs = 300;    // a flash whose particles loop forever is stopped after this
+constexpr int kFlashStops = 4;            // such flashes waiting to be stopped (one per kFlashGapMs)
 constexpr ULONGLONG kGunRetryMs = 2000;   // after a gun actor was lost or could not be made
 constexpr int kGearSlots = 3;             // AnimSets slots of the body we may fill with action clips
 
@@ -175,6 +176,7 @@ struct GearState {
   uint32_t fires{}, reloads{}, melees{}, vigors{};
   uint32_t flash_ms{};
   int flash_fails{};
+  int flash_loops{-1};   // its particles loop forever (1) or end by themselves (0); -1 = not read yet
   // A one-shot clip on the body, in place of its gait clip.
   int clip{};            // 0 = none, else an actions::Doing
   uint32_t clip_start{}, clip_ms{};
@@ -267,8 +269,31 @@ struct Resolved {
   Prop comp_mesh;      // SkeletalMeshComponent.SkeletalMesh
   Prop mesh_sockets;   // SkeletalMesh.Sockets
   Prop sock_name;      // SkeletalMeshSocket.SocketName
-  uintptr_t emitter_cls = 0;                     // Engine.EmitterSpawnable (the muzzle flash)
-  const call::Function* set_template = nullptr;  // Engine.EmitterSpawnable.SetTemplate
+  // The muzzle flash (0.12.1, docs/muzzle_flash.md): a particle component from the game's own
+  // effect pool (WorldInfo.MyEmitterPool), the way the game plays its guns' flashes. Up to
+  // 0.12.0 it was a spawned EmitterSpawnable, which crashed the game (see Flash).
+  struct FlashApi {
+    bool ok = false;
+    Prop world_info;              // Actor.WorldInfo
+    Prop my_pool;                 // WorldInfo.MyEmitterPool
+    uintptr_t world_cls = 0, pool_cls = 0, psc_cls = 0, psys_cls = 0;
+    const call::Function* get_pooled = nullptr;  // EmitterPool.GetPooledComponent
+    const call::Function* set_translation = nullptr, *set_rotation = nullptr;  // PrimitiveComponent.*
+    const call::Function* attach = nullptr;      // Actor.AttachComponentToSpecificFloatingSection
+    const call::Function* set_active = nullptr;  // ParticleSystemComponent.SetActive
+    const call::Function* deactivate = nullptr;  // ParticleSystemComponent.DeactivateSystem
+    Prop tmpl, finished, old_pos, velocity;      // ParticleSystemComponent.Template /
+                                                 // __OnSystemFinished__Delegate / OldPosition / PartSysVelocity
+    Prop abs_loc, abs_rot, active;               // PrimitiveComponent.AbsoluteTranslation / AbsoluteRotation,
+    uint32_t abs_loc_mask = 0, abs_rot_mask = 0, active_mask = 0;  // ParticleSystemComponent.bIsActive
+    Prop emitters, lod_levels, required, loops;  // ParticleSystem.Emitters, ParticleEmitter.LODLevels,
+                                                 // ParticleLODLevel.RequiredModule, ParticleModuleRequired.EmitterLoops
+    int32_t finished_name = -1;                  // FName OnParticleSystemFinished
+    // The pool's own OnParticleSystemFinished: the most derived one (XEmitterPool overrides it,
+    // and ProcessEvent calls exactly the UFunction it is given). Found per pool class.
+    uintptr_t give_back_cls = 0;
+    const call::Function* give_back = nullptr;
+  } flash;
 } r;
 
 // A UBoolProperty's bit mask (docs/offsets.md). False unless it is a single bit of a DWORD.
@@ -292,17 +317,22 @@ ActorRef Capture(uintptr_t actor, uintptr_t cls) {
   return a;
 }
 
-// Still the actor we spawned: the live GObjects entry at the same index, with the same name
-// and class, and not destroyed (a destroyed actor stays in GObjects until garbage collection).
-bool Same(const ActorRef& a) {
+// Still the object we captured: the live GObjects entry at the same index, with the same name
+// and class (any object, also a component).
+bool SameObject(const ActorRef& a) {
   if (!a.ptr || !obj::IsValid(a.ptr) || obj::ClassOf(a.ptr) != a.cls) return false;
   const auto& l = ue::L();
   int32_t index = -1, name = 0, number = 0;
-  if (!core::SafeRead(a.ptr + static_cast<uintptr_t>(l.obj_index), index) ||
-      !core::SafeRead(a.ptr + static_cast<uintptr_t>(l.obj_name), name) ||
-      !core::SafeRead(a.ptr + static_cast<uintptr_t>(l.obj_name) + 4, number) ||
-      index != a.index || name != a.name || number != a.number)
-    return false;
+  return core::SafeRead(a.ptr + static_cast<uintptr_t>(l.obj_index), index) &&
+         core::SafeRead(a.ptr + static_cast<uintptr_t>(l.obj_name), name) &&
+         core::SafeRead(a.ptr + static_cast<uintptr_t>(l.obj_name) + 4, number) && index == a.index &&
+         name == a.name && number == a.number;
+}
+
+// Still the actor we spawned: SameObject, and not destroyed (a destroyed actor stays in
+// GObjects until garbage collection).
+bool Same(const ActorRef& a) {
+  if (!SameObject(a)) return false;
   if (r.delete_mask) {
     uint32_t flags = 0;
     if (!core::SafeRead(a.ptr + static_cast<uintptr_t>(r.delete_me.offset), flags) ||
@@ -381,6 +411,63 @@ void ResolveAnim() {
   if (!r.anim_ok) LOG_WARN("Puppet: animation classes/functions not found; the body will not animate");
 }
 
+// The muzzle flash's names (read-only, any thread). Optional: without them no flash is shown.
+void ResolveFlash() {
+  auto& f = r.flash;
+  const auto cls = [](const char* path) { return obj::FindByPath(path, "Class"); };
+  const auto callable = [](const call::Function* fn) { return fn && fn->native_index == 0; };
+  const uintptr_t actor_cls = cls("Engine.Actor");
+  const uintptr_t prim_cls = cls("Engine.PrimitiveComponent");
+  const uintptr_t emitter_cls = cls("Engine.ParticleEmitter");
+  const uintptr_t lod_cls = cls("Engine.ParticleLODLevel");
+  const uintptr_t req_cls = cls("Engine.ParticleModuleRequired");
+  f.world_cls = cls("Engine.WorldInfo");
+  f.pool_cls = cls("Engine.EmitterPool");
+  f.psc_cls = cls("Engine.ParticleSystemComponent");
+  f.psys_cls = cls("Engine.ParticleSystem");
+  f.get_pooled = call::Describe("Engine.EmitterPool.GetPooledComponent");
+  f.set_translation = call::Describe("Engine.PrimitiveComponent.SetTranslation");
+  f.set_rotation = call::Describe("Engine.PrimitiveComponent.SetRotation");
+  f.attach = call::Describe("Engine.Actor.AttachComponentToSpecificFloatingSection");
+  f.set_active = call::Describe("Engine.ParticleSystemComponent.SetActive");
+  f.deactivate = call::Describe("Engine.ParticleSystemComponent.DeactivateSystem");
+  f.finished_name = ue::names::IndexOf("OnParticleSystemFinished");
+  // Looked up here so that GiveBackFn finds them in Describe's cache on the game thread.
+  call::Describe("XCore.XEmitterPool.OnParticleSystemFinished");
+  call::Describe("Engine.EmitterPool.OnParticleSystemFinished");
+  std::string missing;
+  const auto need = [&](uintptr_t owner, const char* name, Prop& p, const char* type) {
+    if (owner && ue::reflection::FindProp(owner, name, p) && p.offset > 0 && p.type == type) return true;
+    missing += std::string(missing.empty() ? "" : ", ") + name;
+    return false;
+  };
+  const auto need_bool = [&](uintptr_t owner, const char* name, Prop& p, uint32_t& mask) {
+    if (owner && ue::reflection::FindBool(owner, name, p, mask) && p.offset > 0) return true;
+    missing += std::string(missing.empty() ? "" : ", ") + name;
+    return false;
+  };
+  bool ok = need(actor_cls, "WorldInfo", f.world_info, "ObjectProperty");
+  ok = need(f.world_cls, "MyEmitterPool", f.my_pool, "ObjectProperty") && ok;
+  ok = need(f.psc_cls, "Template", f.tmpl, "ObjectProperty") && ok;
+  ok = need(f.psc_cls, "__OnSystemFinished__Delegate", f.finished, "DelegateProperty") && f.finished.elem_size == 12 && ok;
+  ok = need(f.psc_cls, "OldPosition", f.old_pos, "StructProperty") && f.old_pos.elem_size == 12 && ok;
+  ok = need(f.psc_cls, "PartSysVelocity", f.velocity, "StructProperty") && f.velocity.elem_size == 12 && ok;
+  ok = need_bool(prim_cls, "AbsoluteTranslation", f.abs_loc, f.abs_loc_mask) && ok;
+  ok = need_bool(prim_cls, "AbsoluteRotation", f.abs_rot, f.abs_rot_mask) && ok;
+  ok = need_bool(f.psc_cls, "bIsActive", f.active, f.active_mask) && ok;
+  ok = need(f.psys_cls, "Emitters", f.emitters, "ArrayProperty") && ok;
+  ok = need(emitter_cls, "LODLevels", f.lod_levels, "ArrayProperty") && ok;
+  ok = need(lod_cls, "RequiredModule", f.required, "ObjectProperty") && ok;
+  ok = need(req_cls, "EmitterLoops", f.loops, "IntProperty") && ok;
+  const bool calls = f.world_cls && f.pool_cls && f.psc_cls && f.psys_cls && callable(f.get_pooled) &&
+                     callable(f.set_translation) && callable(f.set_rotation) && callable(f.attach) &&
+                     callable(f.set_active) && callable(f.deactivate) && f.finished_name > 0;
+  f.ok = ok && calls;
+  if (!f.ok)
+    LOG_WARN("Puppet: the game's effect pool cannot be used (missing: %s%s); no muzzle flash on the other player",
+             missing.empty() ? "" : missing.c_str(), calls ? "" : (missing.empty() ? "functions" : ", functions"));
+}
+
 bool Resolve() {
   if (r.ok) return true;
   r.cls = obj::FindByPath("Engine.SkeletalMeshActorSpawnable", "Class");
@@ -401,8 +488,6 @@ bool Resolve() {
     ue::reflection::FindProp(comp_cls, "SkeletalMesh", r.comp_mesh);
   if (const uintptr_t mesh_cls = obj::FindByPath("Engine.SkeletalMesh", "Class"))
     ue::reflection::FindProp(mesh_cls, "Sockets", r.mesh_sockets);
-  r.emitter_cls = obj::FindByPath("Engine.EmitterSpawnable", "Class");
-  r.set_template = call::Describe("Engine.EmitterSpawnable.SetTemplate");
   // Infinite renamed SetLocation/SetRotation to XSetLocal*AndMoveActor but kept them numbered
   // natives (267/299), which ProcessEvent cannot call. The XSetFloating* pair is unnumbered.
   r.set_loc = call::Describe("Engine.Actor.XSetFloatingLocationAndMoveActor");
@@ -433,6 +518,7 @@ bool Resolve() {
   r.no_collision = NoCollisionType();
   if (actor_cls) ue::reflection::FindProp(actor_cls, "AllComponents", r.components);
   ResolveAnim();
+  ResolveFlash();
   r.ok = props && actor_cls && r.spawn && r.set_mesh && r.set_loc && r.set_rot && r.get_local &&
          r.get_floating && r.get_world && r.get_floating_rot;
   if (!actor_cls || !BoolProp(actor_cls, "bHidden", r.hidden_prop, r.hidden_mask)) r.hidden_mask = 0;
@@ -1199,20 +1285,151 @@ Played PlayClip(Puppet& p, actions::Doing what, uintptr_t set, int32_t clip, uin
   return Played::Yes;
 }
 
-// One flash at the gun: a stock emitter actor with the weapon's own muzzle flash particles,
-// which ends by itself or after kFlashLifeS.
+// ---- the muzzle flash --------------------------------------------------------------------------
+// Up to 0.12.0 a flash was a spawned EmitterSpawnable, and that crashed the game (exe+0x574674,
+// two copies on Ross's PC 2026-12-15): Actor.Spawn copies the class's particle component with no
+// Template and bAutoActivate set, and Infinite's AEmitter::PostBeginPlay then starts the
+// component's "alive" effect through that missing Template, inside Spawn, before SetTemplate
+// could run. The game plays its own guns' flashes from the effect pool every world has
+// (WorldInfo.MyEmitterPool, an XEmitterPool): a pooled component with the template already set.
+// So does this, in the order the PC analysis worked out (docs/muzzle_flash.md).
+//
+// A pooled component may be handed out again by the pool as soon as it was taken back, so it is
+// never kept. The one exception: a flash whose particles loop forever (some guns' flashes do,
+// e.g. the crank gun's) is remembered by GObjects identity for kFlashStopMs and stopped then, if
+// it is still the same component, of the same pool, with the same template, and still running.
+struct FlashStop {
+  bool used{};
+  ActorRef psc;
+  uintptr_t pool{}, tmpl{};
+  uint32_t due{};  // net::NowMs()
+};
+FlashStop g_flash_stops[kFlashStops];
+
+// Whether any emitter of `ps` loops forever (ParticleModuleRequired.EmitterLoops 0 in its first
+// LOD level). Anything unreadable counts as looping: it is then stopped, never left running.
+bool FlashLoops(uintptr_t ps) {
+  const auto& f = r.flash;
+  ue::TArrayRaw list{};
+  if (!core::SafeRead(ps + static_cast<uintptr_t>(f.emitters.offset), list) || list.num > 64 || list.num > list.max ||
+      (list.num && !list.data))
+    return true;
+  for (uint32_t i = 0; i < list.num; ++i) {
+    const uintptr_t emitter = ue::RPtr(list.data + i * 4);
+    if (!emitter) continue;  // an empty slot in the editor's list
+    ue::TArrayRaw lods{};
+    if (!obj::IsValid(emitter) || !core::SafeRead(emitter + static_cast<uintptr_t>(f.lod_levels.offset), lods) ||
+        !lods.num || !lods.data || lods.num > lods.max)
+      return true;
+    const uintptr_t lod = ue::RPtr(lods.data);
+    const uintptr_t required = obj::IsValid(lod) ? ue::RPtr(lod + static_cast<uintptr_t>(f.required.offset)) : 0;
+    int32_t loops = 0;
+    if (!obj::IsValid(required) || !core::SafeRead(required + static_cast<uintptr_t>(f.loops.offset), loops) ||
+        loops <= 0)
+      return true;
+  }
+  return false;
+}
+
+// The effect pool of the world `actor` is in (live, not being destroyed), or 0.
+uintptr_t EffectPool(uintptr_t actor) {
+  const auto& f = r.flash;
+  const uintptr_t world = ue::RPtr(actor + static_cast<uintptr_t>(f.world_info.offset));
+  if (!obj::IsValid(world) || !ue::reflection::IsA(obj::ClassOf(world), f.world_cls)) return 0;
+  const uintptr_t pool = ue::RPtr(world + static_cast<uintptr_t>(f.my_pool.offset));
+  if (!obj::IsValid(pool) || !ue::reflection::IsA(obj::ClassOf(pool), f.pool_cls)) return 0;
+  uint32_t flags = 0;
+  if (r.delete_mask && (!core::SafeRead(pool + static_cast<uintptr_t>(r.delete_me.offset), flags) ||
+                        (flags & r.delete_mask)))
+    return 0;
+  return pool;
+}
+
+// The pool's own OnParticleSystemFinished for its class, the most derived one: ProcessEvent
+// calls exactly the UFunction it is given, and XEmitterPool overrides the stock one (it also
+// keeps the particle lights). Found once per pool class (Describe scans the objects once).
+const call::Function* GiveBackFn(uintptr_t pool) {
+  auto& f = r.flash;
+  const uintptr_t cls = obj::ClassOf(pool);
+  if (cls == f.give_back_cls) return f.give_back;
+  f.give_back_cls = cls;
+  f.give_back = nullptr;
+  for (uintptr_t c = cls; c; c = ue::reflection::SuperOf(c)) {
+    const std::string path = obj::PathOf(c) + ".OnParticleSystemFinished";
+    const call::Function* fn = call::Describe(path.c_str());
+    if (fn && fn->native_index == 0 && !fn->params.empty()) {
+      f.give_back = fn;
+      break;
+    }
+    if (c == f.pool_cls) break;
+  }
+  if (!f.give_back)
+    LOG_WARN("Puppet: %s has no callable OnParticleSystemFinished; muzzle flash components are not given back",
+             obj::PathOf(cls).c_str());
+  return f.give_back;
+}
+
+// Hands a component we took but did not start back to the pool, the way a finished one goes back.
+void GiveBack(uintptr_t pool, uintptr_t psc) {
+  const call::Function* fn = GiveBackFn(pool);
+  if (!fn) return;  // it stays on the pool's active list; the pool reuses its oldest ones
+  call::Params back(*fn);
+  if ((back.Set("PSC", psc) || back.SetAt(0, psc))) call::Invoke(pool, back);
+}
+
+// Once per frame (game thread): stops the looping flashes that are due.
+void StopFlashes(uint32_t now) {
+  const auto& f = r.flash;
+  for (FlashStop& slot : g_flash_stops) {
+    if (!slot.used || static_cast<int32_t>(now - slot.due) < 0) continue;
+    const FlashStop stop = slot;
+    slot = {};
+    uint32_t bits = 0;
+    if (!f.ok || !SameObject(stop.psc) || obj::OuterOf(stop.psc.ptr) != stop.pool ||
+        ue::RPtr(stop.psc.ptr + static_cast<uintptr_t>(f.tmpl.offset)) != stop.tmpl ||
+        !core::SafeRead(stop.psc.ptr + static_cast<uintptr_t>(f.active.offset), bits) || !(bits & f.active_mask))
+      continue;  // over already, or not ours any more
+    core::crash::last = "puppet.flash_stop";
+    call::Params off(*f.deactivate);
+    call::Invoke(stop.psc.ptr, off);  // its particles die out, then the pool takes it back
+  }
+}
+
+// One flash at the gun: the weapon's own muzzle flash particles, from the game's effect pool.
 void Flash(Puppet& p, uint32_t now) {
   GearState& g = p.gear;
-  if (!side::MuzzleFlash() || g.flash_fails >= 3 || !g.placed || !g.info.flash || !Same(g.gun) ||
-      now - g.flash_ms < kFlashGapMs || !obj::IsValid(r.emitter_cls) || !r.set_template ||
-      r.set_template->native_index != 0)
+  const auto& f = r.flash;
+  if (!side::MuzzleFlash() || !f.ok || g.flash_fails >= 3 || !g.placed || !g.info.flash || !Same(g.gun) ||
+      now - g.flash_ms < kFlashGapMs)
     return;
   g.flash_ms = now;
-  if (!obj::IsValid(g.info.flash) || obj::NameOf(obj::ClassOf(g.info.flash)) != "ParticleSystem") {
+  const uintptr_t ps = g.info.flash;
+  if (!obj::IsValid(ps) || !ue::reflection::IsA(obj::ClassOf(ps), f.psys_cls)) {
     g.info.flash = 0;  // unloaded since it was found
     return;
   }
   core::crash::last = "puppet.flash";
+  if (g.flash_loops < 0) {
+    g.flash_loops = FlashLoops(ps) ? 1 : 0;
+    if (g.flash_loops)
+      LOG_INFO("Puppet: the muzzle flash %s does not end by itself; each one is stopped after %u ms",
+               obj::PathOf(ps).c_str(), kFlashStopMs);
+  }
+  FlashStop* stop = nullptr;
+  if (g.flash_loops) {
+    for (FlashStop& slot : g_flash_stops)
+      if (!slot.used) {
+        stop = &slot;
+        break;
+      }
+    if (!stop) return;  // all waiting to be stopped: this shot shows no flash
+  }
+  const auto fail = [&](const char* why) {
+    if (++g.flash_fails == 1) LOG_INFO("Puppet: muzzle flash not shown: %s", why);
+    if (g.flash_fails == 3) LOG_WARN("Puppet: muzzle flash: %s; no more flashes for this gun", why);
+  };
+  const uintptr_t pool = EffectPool(p.body.ptr);
+  if (!pool) return fail("this world has no effect pool");
   Vec at = g.at;
   Rot rot = g.rot;
   if (g.muzzle.ready) {
@@ -1225,28 +1442,74 @@ void Flash(Puppet& p, uint32_t now) {
       rot = mr;
     }
   }
-  call::Params sp(*r.spawn);
-  uintptr_t emitter = 0;
-  if (!sp.Set("SpawnClass", r.emitter_cls) || !sp.Set("SpawnLocation", at) || !sp.Set("SpawnRotation", rot) ||
-      !sp.Set("bNoCollisionFail", 1u) || !sp.Set("FloatingSectionIndex", 0) || !call::Invoke(p.body.ptr, sp) ||
-      !sp.Get("ReturnValue", emitter) || !obj::IsValid(emitter) || obj::ClassOf(emitter) != r.emitter_cls) {
-    if (++g.flash_fails == 3) LOG_WARN("Puppet: muzzle flash emitter could not be spawned; no more flashes for this gun");
-    return;
+  // 1. A component with the flash's template, not started yet.
+  call::Params get(*f.get_pooled);
+  uintptr_t psc = 0;
+  if (!(get.Set("EmitterTemplate", ps) || get.SetAt(0, ps)) || !(get.Set("bAutoActivate", 0u) || get.SetAt(1, 0u)) ||
+      !(get.Set("InParticleSystemGroup", g.info.flash_group) || get.SetAt(2, g.info.flash_group)) ||
+      !call::Invoke(pool, get) || !get.Get("ReturnValue", psc))
+    return fail("the effect pool could not be asked for a component");
+  if (!psc) return fail("the effect pool gave no component");
+  if (!obj::IsValid(psc) || !ue::reflection::IsA(obj::ClassOf(psc), f.psc_cls) || obj::OuterOf(psc) != pool)
+    return fail("the effect pool gave something other than one of its own components");  // not touched
+  // 2. At once: how the pool gets it back when the flash is over (the pool clears this
+  // delegate when it takes a component back, and GetPooledComponent does not set it).
+  struct ScriptDelegate {
+    uint32_t object;
+    int32_t name, number;
+  };
+  static_assert(sizeof(ScriptDelegate) == 12, "FScriptDelegate on Win32: UObject*, FName");
+  const ScriptDelegate done{static_cast<uint32_t>(pool), f.finished_name, 0};
+  if (!core::SafeWrite(psc + static_cast<uintptr_t>(f.finished.offset), done)) {
+    GiveBack(pool, psc);
+    return fail("the component's finish delegate could not be set");
   }
-  // Its end first: whatever the particle system does, the actor goes away.
-  const bool timed = core::SafeWrite(emitter + static_cast<uintptr_t>(r.lifespan.offset), kFlashLifeS);
-  call::Params st(*r.set_template);
-  if (!timed || !(st.Set("NewTemplate", g.info.flash) || st.SetAt(0, g.info.flash)) ||
-      !(st.Set("bDestroyOnFinish", 1u) || st.SetAt(1, 1u)) || !call::Invoke(emitter, st)) {
-    core::SafeWrite(emitter + static_cast<uintptr_t>(r.lifespan.offset), 0.001f);
-    if (++g.flash_fails == 3) LOG_WARN("Puppet: muzzle flash template could not be set; no more flashes for this gun");
-    return;
+  if (ue::RPtr(psc + static_cast<uintptr_t>(f.tmpl.offset)) != ps) {
+    GiveBack(pool, psc);
+    return fail("the effect pool's component has another template");
   }
+  // 3. Where: in world coordinates (the pool's components are), in floating section 0, which is
+  // where the gun's world position is (the old emitter was spawned there too).
+  uint32_t abs_loc = 0, abs_rot = 0;
+  if (!core::SafeRead(psc + static_cast<uintptr_t>(f.abs_loc.offset), abs_loc) || !(abs_loc & f.abs_loc_mask) ||
+      !core::SafeRead(psc + static_cast<uintptr_t>(f.abs_rot.offset), abs_rot) || !(abs_rot & f.abs_rot_mask)) {
+    GiveBack(pool, psc);
+    return fail("the effect pool's components are not placed in world coordinates");
+  }
+  call::Params move(*f.set_translation);
+  call::Params turn(*f.set_rotation);
+  call::Params attach(*f.attach);
+  const Vec still{};
+  if (!(move.Set("NewTranslation", at) || move.SetAt(0, at)) || !(turn.Set("NewRotation", rot) || turn.SetAt(0, rot)) ||
+      !(attach.Set("NewComponent", psc) || attach.SetAt(0, psc)) ||
+      !(attach.Set("SectionIndex", 0) || attach.SetAt(1, 0)) || !call::Invoke(psc, move) || !call::Invoke(psc, turn) ||
+      // A reused component still has the last place it played at: no streak from there.
+      !core::SafeWrite(psc + static_cast<uintptr_t>(f.old_pos.offset), at) ||
+      !core::SafeWrite(psc + static_cast<uintptr_t>(f.velocity.offset), still) || !call::Invoke(pool, attach)) {
+    GiveBack(pool, psc);
+    return fail("the component could not be placed at the gun");
+  }
+  // A looping flash must be found again to be stopped: no start without its identity.
+  const ActorRef ref = stop ? Capture(psc, obj::ClassOf(psc)) : ActorRef{};
+  if (stop && !ref.ptr) {
+    GiveBack(pool, psc);
+    return fail("the component could not be told apart from others");
+  }
+  // 4. Start it.
+  call::Params on(*f.set_active);
+  uint32_t active = 0;
+  if (!(on.Set("bNowActive", 1u) || on.SetAt(0, 1u)) || !call::Invoke(psc, on) ||
+      !core::SafeRead(psc + static_cast<uintptr_t>(f.active.offset), active) || !(active & f.active_mask)) {
+    GiveBack(pool, psc);
+    return fail("the component did not start");
+  }
+  if (stop) *stop = FlashStop{true, ref, pool, ps, now + kFlashStopMs};
   static bool said = false;
   if (!said) {
     said = true;
-    LOG_INFO("Puppet: first muzzle flash: %s at %.0f %.0f %.0f (%s)", obj::PathOf(g.info.flash).c_str(), at.x, at.y,
-             at.z, g.muzzle.ready ? "the gun's muzzle socket" : "the gun itself");
+    LOG_INFO("Puppet: first muzzle flash: %s (group %u%s) from %s at %.0f %.0f %.0f (%s)", obj::PathOf(ps).c_str(),
+             g.info.flash_group, g.flash_loops ? ", stopped after a moment" : "", obj::PathOf(pool).c_str(), at.x,
+             at.y, at.z, g.muzzle.ready ? "the gun's muzzle socket" : "the gun itself");
   }
 }
 
@@ -1296,6 +1559,7 @@ void ShowGear(Puppet& p, uint32_t now) {
     g.known = g.tried = false;
     g.info = {};
     g.flash_fails = 0;
+    g.flash_loops = -1;
     g.next_try = std::max(g.next_try, tick + 150);  // a quick weapon wheel does not spawn every gun on the way
     g.next_ask = 0;
     if (g.weapon.empty()) SetGearNote(p, "");
@@ -1646,6 +1910,7 @@ void DriveFromNet() {
 
 // Game thread, once per frame (gt::AddFrameCallback), not during loading screens.
 void Frame() {
+  StopFlashes(net::NowMs());  // also once the puppet is gone
   if (!current.serial) return;
   if (!Alive(current)) {
     Expire(current);  // whichever part is left
