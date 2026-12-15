@@ -75,6 +75,8 @@ std::vector<GameMsg> TakeGame();
 std::vector<GameMsg> TakeSide();
 // Protocol 9: the messages about Elizabeth (Companion, Toss), read by game/liz.cpp.
 std::vector<GameMsg> TakeCompanion();
+// Protocol 11: the messages about the world's turrets (Turret), read by game/turrets.cpp.
+std::vector<GameMsg> TakeWorld();
 
 struct Status {
   Phase phase = Phase::Idle;

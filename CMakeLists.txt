@@ -177,6 +177,12 @@ target_compile_options(rails_test PRIVATE /W4 /permissive- /utf-8)
 add_test(NAME rails COMMAND rails_test)
 set_tests_properties(rails PROPERTIES TIMEOUT 10)
 
+add_executable(turrets_test tests/turrets_test.cpp)
+target_include_directories(turrets_test PRIVATE src)
+target_compile_options(turrets_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME turrets COMMAND turrets_test)
+set_tests_properties(turrets PROPERTIES TIMEOUT 10)
+
 add_executable(protocol_test tests/protocol_test.cpp src/net/protocol.cpp)
 target_include_directories(protocol_test PRIVATE src)
 target_compile_options(protocol_test PRIVATE /W4 /permissive- /utf-8)
@@ -221,7 +227,8 @@ add_library(infinitetogether SHARED
   src/game/steer.cpp
   src/game/arena.cpp
   src/game/side.cpp
-  src/game/liz.cpp)
+  src/game/liz.cpp
+  src/game/turrets.cpp)
 
 set_target_properties(infinitetogether PROPERTIES OUTPUT_NAME dinput8)
 target_include_directories(infinitetogether PRIVATE src)

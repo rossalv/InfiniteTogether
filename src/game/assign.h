@@ -28,6 +28,11 @@
 //  7. 0.11.0: a pinned enemy (the host player's ally: possessed, or a tear's) stays with the
 //     host. One at the client comes back at once, without hold time; pinned enemies are not
 //     counted for the balance rule.
+//  7b. 0.13.0: a client-pinned enemy (possessed by the client's player in the client's game, so
+//     the client's copy fights for the players and the host's pawn follows it) stays with the
+//     client. One at the host goes to the client at once, without hold time; client-pinned
+//     enemies are not counted for the balance rule either. Rule 2 still takes it back when the
+//     client is not ok, and a host pin (rule 7) wins over it.
 //  8. 0.11.0: a kept enemy (riding a skyline, on whichever PC leads it) does not change hands
 //     while it is kept: a copy let go in mid-air would fall. It still counts for the balance.
 //  9. 0.13.0: while Players::calm is set (a player just came back from the death screen, or the
@@ -58,6 +63,7 @@ struct Enemy {
   uint64_t last_hit_by_host_ms = 0;
   uint64_t last_hit_by_client_ms = 0;
   bool pinned = false;  // rule 7: stays with the host
+  bool pinned_client = false;  // rule 7b: stays with the client
   bool keep = false;    // rule 8: no change of hands now (rule 2 still applies)
 };
 
@@ -109,10 +115,13 @@ inline std::vector<uint16_t> Update(std::vector<Enemy>& enemies, const Players& 
   }
   for (Enemy& e : enemies)
     if (e.alive && e.pinned && !e.keep && e.to_client) set(e, false);
+  for (Enemy& e : enemies)
+    if (e.alive && e.pinned_client && !e.pinned && !e.keep && !e.to_client) set(e, true);
+  const auto pinned = [](const Enemy& e) { return e.pinned || e.pinned_client; };
 
   int n = 0, at_client = 0;
   for (const Enemy& e : enemies)
-    if (e.alive && (!e.pinned || (e.keep && e.to_client))) {
+    if (e.alive && (!pinned(e) || (e.keep && e.to_client))) {
       ++n;
       if (e.to_client) ++at_client;
     }
@@ -124,7 +133,7 @@ inline std::vector<uint16_t> Update(std::vector<Enemy>& enemies, const Players& 
   const float k2 = prm.switch_ratio * prm.switch_ratio;
   const float a2 = prm.aggro_factor * prm.aggro_factor;
   for (Enemy& e : enemies) {
-    if (!e.alive || e.pinned || e.keep || !detail::HoldOver(e, now_ms, prm)) continue;
+    if (!e.alive || pinned(e) || e.keep || !detail::HoldOver(e, now_ms, prm)) continue;
     const int aggro = detail::AggroSide(e, now_ms, prm);
     float dh = detail::Dist2(e.loc, p.host), dc = detail::Dist2(e.loc, p.client);
     if (aggro == 0) dh *= a2;
@@ -149,7 +158,7 @@ inline std::vector<uint16_t> Update(std::vector<Enemy>& enemies, const Players& 
       const float* to = from_client ? p.host : p.client;
       std::vector<Enemy*> cand;
       for (Enemy& e : enemies) {
-        if (!e.alive || e.pinned || e.keep || e.to_client != from_client || !detail::HoldOver(e, now_ms, prm)) continue;
+        if (!e.alive || pinned(e) || e.keep || e.to_client != from_client || !detail::HoldOver(e, now_ms, prm)) continue;
         if (detail::AggroSide(e, now_ms, prm) == (from_client ? 1 : 0)) continue;
         cand.push_back(&e);
       }

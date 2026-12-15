@@ -50,6 +50,7 @@ UNIT_TESTS=(
   "tests/rails_test.cpp"
   "tests/copy_test.cpp"
   "tests/ready_test.cpp"
+  "tests/turrets_test.cpp"
 )
 UNIT_FLAGS=(-std=c++20 -Wall -Wextra -Wpedantic -Isrc)
 # The DLL target's compile definitions (CMakeLists.txt, target infinitetogether).

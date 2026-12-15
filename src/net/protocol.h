@@ -10,7 +10,7 @@
 namespace it::net::proto {
 
 inline constexpr uint32_t kMagic = 0x4F435449;  // "ITCO"
-inline constexpr uint16_t kVersion = 10;         // bump on ANY wire change (3: Phase 5 combat, 4: enemy targets,
+inline constexpr uint16_t kVersion = 11;         // bump on ANY wire change (3: Phase 5 combat, 4: enemy targets,
                                                  // 5: client-owned enemies, velocities, player events,
                                                  // 6: restart request, enemy list reset,
                                                  // 7: enemy gait, section and crouch; the game's own
@@ -21,7 +21,10 @@ inline constexpr uint16_t kVersion = 10;         // bump on ANY wire change (3: 
                                                  //    spawned an enemy and whose side it is on, Elizabeth),
                                                  // 10: the lobby's Play (both players into Clash in the
                                                  //    Clouds from the main menu) and the armory's ready-up
-                                                 //    (Lobby Start, WaveReady, Lobby.wave)
+                                                 //    (Lobby Start, WaveReady, Lobby.wave),
+                                                 // 11: possession on the joiner's game (EnemyAct),
+                                                 //    turrets and gun balloons (Turret), where on a
+                                                 //    skyline (State.rail*)
 inline constexpr size_t kMaxStr = 96;
 
 // ENet channels.
@@ -59,12 +62,17 @@ enum class Type : uint8_t {
                    // starts or is picked up again. A combat message (net::TakeGame).
   Companion = 19,  // unreliable: where the sender's Elizabeth is and what she does (game/liz.h)
   Toss = 20,       // reliable: Elizabeth threw the sender's player something (game/liz.h)
+  // Protocol 11.
+  EnemyAct = 21,   // client -> host, reliable: the client's player possessed (or let go of) its copy
+                   // of a host enemy. A combat message (net::TakeGame).
+  Turret = 22,     // reliable, both ways: what the sender's side did to a turret or gun balloon
+                   // (game/turrets.h). Read by net::TakeWorld.
 };
-inline constexpr uint8_t kLastType = 20;
+inline constexpr uint8_t kLastType = 22;
 inline constexpr Type kFirstSideType = Type::Action;
 // Which reader a received message is queued for (net::TakeGame / TakeSide / TakeCompanion).
 // Hello, Reject, State and Link never reach a queue: the network layer reads them itself.
-enum class Queue : uint8_t { None, Combat, Side, Companion };
+enum class Queue : uint8_t { None, Combat, Side, Companion, World };
 inline constexpr Queue QueueOf(Type t) {
   switch (t) {
     case Type::Hello:
@@ -78,6 +86,7 @@ inline constexpr Queue QueueOf(Type t) {
     case Type::Player: return Queue::Side;
     case Type::Companion:
     case Type::Toss: return Queue::Companion;
+    case Type::Turret: return Queue::World;
     default: return Queue::Combat;
   }
 }
@@ -119,6 +128,15 @@ struct State {
   // pawn's Actor.Physics as read (255 = not read); `move` is the sender's own judgement.
   uint8_t physics = 255;
   uint8_t move = 0;  // kMove*
+  // Protocol 11: where on a skyline, while kMoveRail (game/rails.h, RailTrack). `rail` is the
+  // full path of the rail piece ridden (XPawn.CurrentPathInfo.CurrentPosition.Node, an
+  // XTBarSplineLoftNode placed in the level, so the same in both games); "" = not on one, or not
+  // read, and then nothing below is on the wire.
+  std::string rail;
+  float rail_dist = 0;       // CurrentPosition.SplineDistance: how far along that piece
+  float rail_speed = 0;      // CurrentPathInfo.Speed
+  int8_t rail_section = -1;  // CurrentPosition.PositionOnSpline.SectionIndex
+  float rail_point[3] = {};  // CurrentPosition.PositionOnSpline.LocalVector: the point on the rail
 };
 inline constexpr uint8_t kMoveRail = 1;     // hangs from a skyline (riding it or stopped on it)
 inline constexpr uint8_t kMoveCrouched = 2; // Pawn.bIsCrouched
@@ -296,6 +314,42 @@ struct Roster {
   uint16_t epoch = 0;
   std::vector<uint16_t> ids;  // at most kMaxRosterIds
 };
+
+// ---- Protocol 11: possession on the joiner's game ----------------------------------------------
+// The host's enemies are copies on the joiner's game. When the joiner's player possesses its copy
+// (the Possession vigor), the copy fights for the players in that game only: the joiner says so,
+// and the host's game makes its own pawn of that enemy follow the copy (game/combat.cpp).
+enum class EnemyActKind : uint8_t {
+  Possessed = 1,  // the sender's copy of `id` is on the players' side now; the sender runs it
+  Released = 2,   // it is an enemy again (or died): the host takes it back
+};
+inline constexpr uint8_t kLastEnemyActKind = 2;
+struct EnemyAct {
+  EnemyActKind kind = EnemyActKind::Possessed;
+  uint16_t id = 0;       // the host's net id (never 0)
+  uint32_t time_ms = 0;  // sender's clock
+};
+
+// ---- Protocol 11: turrets and gun balloons -------------------------------------------------------
+// Placed turrets (XTurret actors: the gun balloons and the sandbag guns) are not pawns: each game
+// runs its own, and each fires at its own player only. Each side tells the other what its side
+// did to each one (game/turrets.h): the damage its player (and its player's allies) did, whether
+// it is destroyed there, and whether it fights for the players there (possessed or hacked).
+inline constexpr uint8_t kTurretDead = 1;  // destroyed in the sender's game
+inline constexpr uint8_t kTurretAlly = 2;  // on the players' side in the sender's game
+inline constexpr uint8_t kTurretGone = 4;  // the sender's game does not have it (now): forget it
+inline constexpr uint8_t kTurretKnownFlags = 7;
+struct Turret {
+  std::string path;   // full path of the placed XTurret actor (the same in both games)
+  uint32_t life = 0;  // the sender's instance: a new number each time the sender sees a new one
+  float damage = 0;   // all the health the sender's side took off this instance so far (>= 0)
+  float health = 0, health_max = 0;  // the sender's reading (health_max 0 = not read)
+  uint8_t flags = 0;  // kTurret*
+};
+std::vector<uint8_t> Encode(const EnemyAct& m);
+std::vector<uint8_t> Encode(const Turret& m);
+bool Decode(const uint8_t* data, size_t size, EnemyAct& out);
+bool Decode(const uint8_t* data, size_t size, Turret& out);
 
 // ---- Protocol 8: the players ----------------------------------------------------------------
 // What the sender's own player does with what it holds. The sender reads it from its game

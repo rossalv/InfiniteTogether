@@ -17,6 +17,7 @@
 #include "game/game_thread.h"
 #include "game/gate.h"
 #include "game/liz.h"
+#include "game/turrets.h"
 #include "game/player.h"
 #include "game/puppet.h"
 #include "game/side.h"
@@ -303,6 +304,16 @@ void DrawSideSection() {
                   lz.other_there ? "with them" : "not there", lz.other_busy ? ", throwing" : "", lz.other_throws[1],
                   lz.other_throws[2], lz.other_throws[3]);
     if (!lz.other_line.empty() && tick - lz.other_tick < 20000) ImGui::Text("  %s", lz.other_line.c_str());
+  }
+
+  // 0.13.0: the placed turrets and gun balloons, kept in step with the other game.
+  const game::turrets::Status tu = game::turrets::GetStatus();
+  if (tu.readable && (tu.ours || tu.other_known)) {
+    ImGui::Text("Turrets and gun balloons");
+    ImGui::Text("  Here: %d (%d destroyed, %d on your side, %d holding fire)  |  other game: %d told (%d destroyed, "
+                "%d on their side)",
+                tu.ours, tu.dead, tu.ally, tu.silenced, tu.other_known, tu.other_dead, tu.other_ally);
+    if (!tu.last.empty()) ImGui::TextWrapped("  %s", tu.last.c_str());
   }
 }
 

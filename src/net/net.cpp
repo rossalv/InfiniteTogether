@@ -56,6 +56,7 @@ std::deque<OutMsg> g_out;                    // combat messages to send
 std::deque<GameMsg> g_in;                    // combat messages received (with arrival time)
 std::deque<GameMsg> g_side;                  // player messages received (proto::Queue::Side)
 std::deque<GameMsg> g_companion;             // Elizabeth messages received (proto::Queue::Companion)
+std::deque<GameMsg> g_world;                 // protocol 11: turrets (proto::Queue::World)
 constexpr size_t kMaxQueued = 4096;
 std::atomic<uint32_t> g_auto_ms{60000};      // the joiner tries again by itself this long (0 = never)
 std::atomic<bool> g_test_drop{false};        // TestDropLink
@@ -148,6 +149,7 @@ void CloseHost(uint32_t bye = 0) {
   g_in.clear();
   g_side.clear();
   g_companion.clear();
+  g_world.clear();
   g_status.peer.clear();
   g_status.peer_mod_version.clear();
   g_status.has_remote = false;
@@ -360,6 +362,7 @@ void PeerGone() {
   g_in.clear();
   g_side.clear();
   g_companion.clear();
+  g_world.clear();
 }
 
 // Host: the second connection has shown the id of this hosting run, so it is the player we
@@ -459,7 +462,10 @@ void OnReceive(ENetPeer* peer, const uint8_t* data, size_t size) {
       const proto::Queue which = proto::QueueOf(*type);
       if (which == proto::Queue::None || !t_peer_ok) return;
       std::lock_guard lock(g_mutex);
-      auto& q = which == proto::Queue::Side ? g_side : which == proto::Queue::Companion ? g_companion : g_in;
+      auto& q = which == proto::Queue::Side        ? g_side
+                : which == proto::Queue::Companion ? g_companion
+                : which == proto::Queue::World     ? g_world
+                                                   : g_in;
       if (q.size() >= kMaxQueued) {
         q.pop_front();
         ++g_status.game_dropped;
@@ -740,6 +746,13 @@ std::vector<GameMsg> TakeCompanion() {
   std::lock_guard lock(g_mutex);
   std::vector<GameMsg> out(std::make_move_iterator(g_companion.begin()), std::make_move_iterator(g_companion.end()));
   g_companion.clear();
+  return out;
+}
+
+std::vector<GameMsg> TakeWorld() {
+  std::lock_guard lock(g_mutex);
+  std::vector<GameMsg> out(std::make_move_iterator(g_world.begin()), std::make_move_iterator(g_world.end()));
+  g_world.clear();
   return out;
 }
 

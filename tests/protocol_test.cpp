@@ -462,7 +462,7 @@ int main() {
     CHECK(Type::Lobby > kFirstSideType && static_cast<uint8_t>(Type::Lobby) < kLastType);
   }
   {  // Protocol 10: the lobby's Play and the armory's ready-up.
-    static_assert(kVersion == 10, "protocol 10");  // a CHECK of a constant is MSVC warning C4127 at /W4
+    static_assert(kVersion == 11, "protocol 11");  // a CHECK of a constant is MSVC warning C4127 at /W4
     Lobby start;
     start.kind = LobbyKind::Start;
     const auto bs = Encode(start);
@@ -623,11 +623,95 @@ int main() {
           QueueOf(Type::Place) == Queue::Side && QueueOf(Type::Lobby) == Queue::Side &&
           QueueOf(Type::Player) == Queue::Side);
     CHECK(QueueOf(Type::Companion) == Queue::Companion && QueueOf(Type::Toss) == Queue::Companion);
-    static_assert(Type::Toss == static_cast<Type>(kLastType));
+    CHECK(QueueOf(Type::EnemyAct) == Queue::Combat && QueueOf(Type::Turret) == Queue::World);
+    static_assert(Type::Turret == static_cast<Type>(kLastType));
+  }
+  {  // Protocol 11: the rail spot rides on State, only with a rail.
+    State a;
+    a.seq = 9;
+    a.has_pawn = true;
+    a.move = kMoveRail;
+    a.rail = "DLCA_ZEP_Skylines.TheWorld.PersistentLevel.XTBarSplineLoftNode_17";
+    a.rail_dist = 812.5f;
+    a.rail_speed = 1460.f;
+    a.rail_section = 0;
+    a.rail_point[0] = 49000.f;
+    a.rail_point[2] = 6100.f;
+    const auto b = Encode(a);
+    State c;
+    CHECK(Decode(b.data(), b.size(), c) && c.rail == a.rail && c.rail_dist == 812.5f && c.rail_speed == 1460.f &&
+          c.rail_section == 0 && c.rail_point[0] == 49000.f && c.rail_point[2] == 6100.f);
+    CHECK(Truncations<State>(b));
+    // No rail: one byte more than protocol 10 (the empty string), and the fields stay default.
+    State d;
+    d.rail_dist = 5;  // not on the wire without a rail
+    const auto e = Encode(d);
+    State f;
+    CHECK(Decode(e.data(), e.size(), f) && f.rail.empty() && f.rail_dist == 0 && f.rail_section == -1);
+    CHECK(Truncations<State>(e));
+    a.rail_section = -2;
+    const auto bad = Encode(a);
+    CHECK(!Decode(bad.data(), bad.size(), c));
+    a.rail_section = 0;
+    a.rail_point[1] = std::numeric_limits<float>::infinity();
+    const auto inf = Encode(a);
+    CHECK(!Decode(inf.data(), inf.size(), c));
+  }
+  {  // Protocol 11: possession on the joiner's game.
+    EnemyAct a;
+    a.kind = EnemyActKind::Released;
+    a.id = 42;
+    a.time_ms = 123456;
+    const auto b = Encode(a);
+    EnemyAct c;
+    CHECK(PeekType(b.data(), b.size()) == Type::EnemyAct);
+    CHECK(Decode(b.data(), b.size(), c) && c.kind == EnemyActKind::Released && c.id == 42 && c.time_ms == 123456);
+    CHECK(Truncations<EnemyAct>(b));
+    a.id = 0;
+    const auto zero = Encode(a);
+    CHECK(!Decode(zero.data(), zero.size(), c));
+    a.id = 1;
+    a.kind = static_cast<EnemyActKind>(kLastEnemyActKind + 1);
+    const auto odd = Encode(a);
+    CHECK(!Decode(odd.data(), odd.size(), c));
+    a.kind = static_cast<EnemyActKind>(0);
+    const auto none = Encode(a);
+    CHECK(!Decode(none.data(), none.size(), c));
+  }
+  {  // Protocol 11: turrets.
+    Turret a;
+    a.path = "DLCA_BW_Balloon_A.TheWorld.PersistentLevel.XTurret_0";
+    a.life = 3;
+    a.damage = 250.5f;
+    a.health = 749.5f;
+    a.health_max = 1000.f;
+    a.flags = kTurretDead | kTurretAlly;
+    const auto b = Encode(a);
+    Turret c;
+    CHECK(PeekType(b.data(), b.size()) == Type::Turret);
+    CHECK(Decode(b.data(), b.size(), c) && c.path == a.path && c.life == 3 && c.damage == 250.5f &&
+          c.health == 749.5f && c.health_max == 1000.f && c.flags == (kTurretDead | kTurretAlly));
+    CHECK(Truncations<Turret>(b));
+    Turret bad = a;
+    bad.damage = -1;
+    auto bb = Encode(bad);
+    CHECK(!Decode(bb.data(), bb.size(), c));
+    bad = a;
+    bad.flags = kTurretKnownFlags + 1;
+    bb = Encode(bad);
+    CHECK(!Decode(bb.data(), bb.size(), c));
+    bad = a;
+    bad.path.clear();
+    bb = Encode(bad);
+    CHECK(!Decode(bb.data(), bb.size(), c));
+    bad = a;
+    bad.health_max = -5;
+    bb = Encode(bad);
+    CHECK(!Decode(bb.data(), bb.size(), c));
   }
   {
     Hello h;
-    CHECK(h.version == 10);
+    CHECK(h.version == 11);
   }
   if (g_fail) {
     std::printf("%d check(s) failed\n", g_fail);

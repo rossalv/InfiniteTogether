@@ -29,6 +29,7 @@ struct Status {
   std::string role;  // "off", "host", "client"
   int tracked = 0, alive = 0;
   uint32_t spawns_sent = 0, deaths_sent = 0, hits_applied = 0, hits_refused = 0, kills_by_client = 0;
+  uint32_t client_possessions = 0;  // enemies the joiner possessed (host side, protocol 11)
   uint32_t msgs_received = 0;
   uint32_t fire_blocked = 0;  // client: frozen enemies' shots skipped
   // Client meaning of the shared counters: spawns_sent = host enemies paired with a local pawn,

@@ -299,6 +299,10 @@ struct Enemy {
   uint16_t rank = 0;      // n-th enemy of that spawner
   uint8_t faction = 255;  // FactionID when first seen
   bool friendly = false;  // the host player's ally right now (possessed, or a tear's): kEnemyFriendly
+  // 0.13.0 (protocol 11, EnemyAct): the client's player possessed its copy in the client's game.
+  // It stays with the client (game/assign.h rule 7b), our pawn follows the copy, held and
+  // silent; sent as kEnemyFriendly too.
+  bool client_possessed = false;
   bool riding = false;    // on a skyline or a hook (here, or the client's copy that leads it): kEnemyRiding
   float health_max = 0;
   bool alive = true;
@@ -842,7 +846,7 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
   if (g_test_kill.exchange(false)) {
     std::vector<Ref> refs;
     for (const Enemy& e : g_enemies)
-      if (e.alive && !e.friendly && Same(e.ref)) refs.push_back(e.ref);
+      if (e.alive && !e.friendly && !e.client_possessed && Same(e.ref)) refs.push_back(e.ref);
     LOG_INFO("[combat] killwave: %zu enemies", refs.size());
     gt::Post([refs, host_pc] {
       core::crash::last = "combat.killwave";
@@ -1025,7 +1029,13 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
       SetLast("enemy #%u is %s", e.id, friendly ? "the host's ally now (possessed?): it stays with the host"
                                                  : "an enemy again");
     }
-    if (e.friendly) en.flags |= proto::kEnemyFriendly;
+    // 0.13.0: one the client's player possessed is gone from the client's game's side if the
+    // client goes away, dies or leaves the map: it is ours again.
+    if (e.client_possessed && !client_there) {
+      e.client_possessed = false;
+      SetLast("enemy #%u: the client is gone, its possession of it ends here", e.id);
+    }
+    if (e.friendly || e.client_possessed) en.flags |= proto::kEnemyFriendly;
     // 0.11.0: a skyline rider (ours, or the client's copy that leads it) is not handed over
     // while it rides (game/assign.h rule 8): it stays with whichever game runs it now.
     const bool riding = led_by_client ? e.owned_riding : Riding(e.ref.ptr);
@@ -1060,6 +1070,7 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
       a.last_hit_by_host_ms = live[i]->hit_by_host;
       a.last_hit_by_client_ms = live[i]->hit_by_client;
       a.pinned = live[i]->friendly;
+      a.pinned_client = live[i]->client_possessed;
       a.keep = live[i]->riding;
       in.push_back(a);
     }
@@ -1097,6 +1108,10 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
           hd.section = e.owned_section;
           drive.push_back(hd);
         } else if (now >= e.target_since && now - std::max(e.target_since, e.owned_at) > kNoReportMs) {
+          if (e.client_possessed) {
+            e.client_possessed = false;  // no copy there leads it: the possession is over for us
+            SetLast("enemy #%u: no reports of the client's possessed copy, back to the host", e.id);
+          }
           // Back off before the next try (after 6, 9, 15, 27, then 30 s): a client with no copy of this
           // enemy (not spawned there yet, or out of step) would otherwise get it every 6 s.
           // assign::Update holds an enemy until since_ms + hold, so a since in the future waits.
@@ -1409,6 +1424,28 @@ void HandleClientMessages(uintptr_t pc, const std::string& map) {
       if (proto::Decode(m.data(), m.size(), ev)) HandlePlayerEvent(ev, true, map);
       continue;
     }
+    if (type == proto::Type::EnemyAct) {  // 0.13.0: Possession in the client's game
+      proto::EnemyAct act;
+      if (!proto::Decode(m.data(), m.size(), act)) continue;
+      auto e = std::find_if(g_enemies.begin(), g_enemies.end(), [&](const Enemy& x) { return x.id == act.id && x.alive; });
+      if (e == g_enemies.end()) {
+        LOG_INFO("[combat] the client %s enemy #%u, which is not alive here", act.kind == proto::EnemyActKind::Possessed
+                                                                                 ? "possessed" : "let go of", act.id);
+        continue;
+      }
+      const bool on = act.kind == proto::EnemyActKind::Possessed;
+      if (on == e->client_possessed) continue;
+      e->client_possessed = on;
+      {
+        std::lock_guard lock(g_mu);
+        if (on) ++g_status.client_possessions;
+      }
+      SetLast("enemy #%u %s", e->id,
+              on ? "was possessed by the client's player: it fights for the players there, ours follows it"
+                 : "is no longer possessed by the client's player");
+      if (on) SetNotice("the client's player possessed an enemy (#%u)", e->id);
+      continue;
+    }
     if (type != proto::Type::Hit) continue;  // Fire: cosmetic, later
     proto::Hit h;
     if (!proto::Decode(m.data(), m.size(), h)) continue;
@@ -1506,6 +1543,12 @@ struct Copy {  // sampler thread
   // fight and lead. At our "Prepare for battle" box or in a pause it stays a held copy and we
   // send no reports, so the host's own pawn goes on fighting the host.
   bool ours = false;
+  // Protocol 11: our player possessed our copy of it (its faction is our player's ally here).
+  // We lead it then, whoever it was given to: our game runs its AI as our ally, the host's pawn
+  // follows ours (EnemyAct tells the host). `host_friendly`: the host's player's ally there
+  // (kEnemyFriendly: the host possessed it, or we did and the host knows it).
+  bool possessed = false;
+  bool host_friendly = false;
   uint32_t kill_seq = 0;  // our lethal hit on it (Hit seq; 0 = none), see g_kill_sent
   bool ever_paired = false;
   ULONGLONG dead_at = 0, paired_at = 0;
@@ -1597,6 +1640,29 @@ void SendHit(const proto::Hit& hit) {
   std::lock_guard lock(g_mu);
   g_hit_log.Sent({hit.seq, hit.id, hit.health_damage, hit.shield_damage, hit.flags});
   if (!g_hits_hold) net::SendGame(proto::Encode(hit), true);
+}
+
+// Client, sampler thread (protocol 11): which copies our own player has possessed. A copy
+// whose faction is our player's ally here (foe::Judge) was possessed by us; we lead it from
+// then on (`ours`), so our game runs its AI as our ally and the host's pawn follows ours. The
+// host is told once per change (EnemyAct) and keeps that enemy with us (assign.h rule 7b).
+void TrackPossession(ULONGLONG now) {
+  (void)now;
+  for (auto& [id, c] : g_copies) {
+    bool ally = false;
+    if (!c.dead && c.local.ptr && Same(c.local)) ally = foe::Judge(FoeOf(c.local.ptr)) == foe::Side::Ally;
+    if (ally == c.possessed) continue;
+    c.possessed = ally;
+    proto::EnemyAct act;
+    act.kind = ally ? proto::EnemyActKind::Possessed : proto::EnemyActKind::Released;
+    act.id = id;
+    act.time_ms = net::NowMs();
+    net::SendGame(proto::Encode(act), true);
+    LOG_INFO("[combat] client: enemy #%u %s", id,
+             ally ? "is possessed by our player: we lead it now (host told)"
+                  : "is no longer our player's ally (possession over, dead or gone): host told");
+    if (ally) SetNotice("You possessed enemy #%u", id);
+  }
 }
 
 void Freeze(uintptr_t pawn, bool on) {
@@ -2290,6 +2356,11 @@ void HandleHostMessages(const std::string& map) {
           pose.crouch = c.crouched ? 1.f : 0.f;  // in step with the location
           pose.section = e.section;  // a change of section is a jump, never a blend (interp.h)
           c.track.Push(b.time_ms, recv_ms, pose);
+          const bool hf = (e.flags & proto::kEnemyFriendly) != 0;
+          if (hf != c.host_friendly) {
+            c.host_friendly = hf;
+            if (hf && !c.possessed) SetNotice("The host possessed enemy #%u", e.id);
+          }
           const bool tc = (e.flags & proto::kEnemyTargetsClient) != 0;
           if (tc != c.targets_client) {
             c.targets_client = tc;
@@ -2533,7 +2604,8 @@ void ClientTick(const PlayerSnapshot& s, bool has_pawn, uint32_t session, bool c
       c.kill_seq = k == g_kill_sent.end() ? 0 : k->second;
     }
   }
-  for (auto& [id, c] : g_copies) c.ours = c.targets_client && g_gate.open;
+  TrackPossession(now);
+  for (auto& [id, c] : g_copies) c.ours = (c.targets_client || c.possessed) && g_gate.open;
   // Pre-kills: the host's game has the enemy now. It dies there too (the host applies the hit
   // once its own wave runs), and its entry here never takes one of our pawns.
   for (auto pk = g_prekills.begin(); pk != g_prekills.end();) {

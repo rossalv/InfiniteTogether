@@ -13,6 +13,7 @@
 #include "game/focus.h"
 #include "game/combat.h"
 #include "game/liz.h"
+#include "game/turrets.h"
 
 #include <windows.h>
 
@@ -424,6 +425,7 @@ DWORD WINAPI SamplerThread(LPVOID) {
       combat::Tick(s);
       side::Tick(s);
       liz::Tick(s);
+      turrets::Tick(s);  // 0.13.0: placed turrets and gun balloons kept in step
       focus::Tick();  // two copies on one PC: the one in the background keeps running
       devcmd::Tick(s);
     }

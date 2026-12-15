@@ -20,6 +20,7 @@
 #include "game/combat.h"
 #include "game/focus.h"
 #include "game/liz.h"
+#include "game/turrets.h"
 #include "game/game_thread.h"
 #include "game/menu.h"
 #include "game/side.h"
@@ -512,6 +513,12 @@ void Run(const std::string& line, const PlayerSnapshot& s) {
              !z.other_known ? "not told" : z.other_there ? "there" : "not there", z.other_busy ? " (throwing)" : "",
              z.other_age_ms, z.other_throws[1], z.other_throws[2], z.other_throws[3],
              z.own_line.empty() ? "-" : z.own_line.c_str(), z.other_line.empty() ? "-" : z.other_line.c_str());
+  } else if (w[0] == "turrets") {  // 0.13.0: placed turrets and gun balloons
+    const turrets::Status t = turrets::GetStatus();
+    LOG_INFO("[dev] turrets: readable %d | here %d (destroyed %d, ours %d, holding fire %d) | other game told %d "
+             "(destroyed %d, theirs %d) | health writes %u, holds %u, remote kills %u, sent %u, received %u | last: %s",
+             t.readable, t.ours, t.dead, t.ally, t.silenced, t.other_known, t.other_dead, t.other_ally, t.writes,
+             t.holds, t.kills, t.sent, t.received, t.last.empty() ? "-" : t.last.c_str());
   } else if (w[0] == "menu") {  // 0.12.0: what the menu walk sees now
     menu::LogScreens();
     const menu::Status m = menu::GetStatus();

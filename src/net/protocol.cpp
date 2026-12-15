@@ -132,6 +132,14 @@ std::vector<uint8_t> Encode(const State& m) {
   w.F32(m.health_max);
   w.U8(m.physics);
   w.U8(m.move);
+  // Protocol 11: the rail spot, only with a rail.
+  w.Str(m.rail);
+  if (!m.rail.empty()) {
+    w.F32(m.rail_dist);
+    w.F32(m.rail_speed);
+    w.I8(m.rail_section);
+    for (float f : m.rail_point) w.F32(f);
+  }
   return w.Take();
 }
 
@@ -166,8 +174,54 @@ bool Decode(const uint8_t* data, size_t size, State& out) {
     if (!r.F32(f)) return false;
   for (int32_t& v : out.rot)
     if (!r.I32(v)) return false;
-  return r.F32(out.health) && r.F32(out.health_max) && r.U8(out.physics) && r.U8(out.move) &&
-         (out.move & ~kMoveKnownFlags) == 0 && r.Done();
+  if (!r.F32(out.health) || !r.F32(out.health_max) || !r.U8(out.physics) || !r.U8(out.move) ||
+      (out.move & ~kMoveKnownFlags) != 0 || !r.Str(out.rail))
+    return false;
+  if (!out.rail.empty()) {
+    if (!r.F32(out.rail_dist) || !r.F32(out.rail_speed) || !r.I8(out.rail_section) || out.rail_section < -1)
+      return false;
+    for (float& f : out.rail_point)
+      if (!r.F32(f)) return false;
+  }
+  return r.Done();
+}
+
+// ---- Protocol 11: possession on the joiner's game, turrets ------------------------------------
+
+std::vector<uint8_t> Encode(const EnemyAct& m) {
+  Writer w(Type::EnemyAct);
+  w.U8(static_cast<uint8_t>(m.kind));
+  w.U16(m.id);
+  w.U32(m.time_ms);
+  return w.Take();
+}
+
+bool Decode(const uint8_t* data, size_t size, EnemyAct& out) {
+  Reader r(data, size);
+  uint8_t kind;
+  if (!r.Header(Type::EnemyAct) || !r.U8(kind) || kind < 1 || kind > kLastEnemyActKind || !r.U16(out.id) ||
+      out.id == 0 || !r.U32(out.time_ms))
+    return false;
+  out.kind = static_cast<EnemyActKind>(kind);
+  return r.Done();
+}
+
+std::vector<uint8_t> Encode(const Turret& m) {
+  Writer w(Type::Turret);
+  w.Str(m.path);
+  w.U32(m.life);
+  w.F32(m.damage);
+  w.F32(m.health);
+  w.F32(m.health_max);
+  w.U8(m.flags);
+  return w.Take();
+}
+
+bool Decode(const uint8_t* data, size_t size, Turret& out) {
+  Reader r(data, size);
+  return r.Header(Type::Turret) && r.Str(out.path) && !out.path.empty() && r.U32(out.life) && r.F32(out.damage) &&
+         out.damage >= 0 && r.F32(out.health) && r.F32(out.health_max) && out.health_max >= 0 && r.U8(out.flags) &&
+         (out.flags & ~kTurretKnownFlags) == 0 && r.Done();
 }
 
 // ---- Protocol 9: the link, the roster, Elizabeth ---------------------------------------------

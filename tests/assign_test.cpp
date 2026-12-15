@@ -301,6 +301,41 @@ int main() {
     as::Update(w, p, t0 + 1);
     CHECK(AtClient(w) == 1 && w[4].to_client);  // 5 alive: cap 4 at the host; the nearest extra goes
   }
+  {
+    // Rule 7b (0.13.0): possessed in the client's game. It goes to the client at once (no hold),
+    // stays there whatever the distances, and is not counted for the balance.
+    std::vector<as::Enemy> v{E(1, 10, 0, false, t0), E(2, 20), E(3, 30), E(4, 40)};
+    v[0].pinned_client = true;  // right next to the host, changed just now
+    auto ch = as::Update(v, P(1000), t0 + 1);
+    CHECK(v[0].to_client && ch.size() == 1 && ch[0] == 1);
+    CHECK(!v[1].to_client && !v[2].to_client && !v[3].to_client);  // 3 counted: cap 3 at the host
+    ch = as::Update(v, P(1000), t0 + 10000);
+    CHECK(v[0].to_client && ch.empty());
+    // A host pin wins (both players possessed it, each in their own game).
+    v[0].pinned = true;
+    as::Update(v, P(1000), t0 + 10001);
+    CHECK(!v[0].to_client);
+    v[0].pinned = false;
+    as::Update(v, P(1000), t0 + 10002);
+    CHECK(v[0].to_client);
+    // The client goes away: it comes back like every other (rule 2).
+    as::Update(v, P(1000, false), t0 + 10003);
+    CHECK(!v[0].to_client);
+    // Kept (riding) and client-pinned at the host: it stays until it is down.
+    v[0].keep = true;
+    as::Update(v, P(1000), t0 + 20000);
+    CHECK(!v[0].to_client);
+    v[0].keep = false;
+    as::Update(v, P(1000), t0 + 20001);
+    CHECK(v[0].to_client);
+    // Calm (rule 9) does not hold a client pin back: it is the client's player's doing.
+    std::vector<as::Enemy> w{E(1, 10)};
+    w[0].pinned_client = true;
+    as::Players p = P(1000);
+    p.calm = true;
+    as::Update(w, p, t0);
+    CHECK(w[0].to_client);
+  }
   if (g_failed) return 1;
   std::puts("assign: all checks passed");
   return 0;
