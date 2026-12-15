@@ -67,6 +67,7 @@ struct Res {
   uintptr_t morph_set_cls = 0; // Engine.MorphemeAnimSet
   Prop set_rig, set_bones;     // MorphemeAnimSet.RigID, AnimSet.TrackBoneNames
   Prop tp_arch;                // XWeapon.ThirdPersonModelDefinitionArchetype
+  Prop weapon_type;            // XWeapon.WeaponType (EWeaponType, a byte; optional)
   Prop model_mesh, model_socket, model_muzzle, model_flash, model_sets;  // XWeaponModel.Mesh / AttachmentSocket /
                                // MuzzleSocketName / MuzzleFlashPrimary / OwnerAnimSets
   Prop equipped_socket;        // XWeaponModelThirdPerson.EquippedSocket
@@ -159,6 +160,9 @@ bool Resolve() {
   r.psys_cls = obj::FindByPath("Engine.ParticleSystem", "Class");
   r.animset_cls = obj::FindByPath("Engine.AnimSet", "Class");
   need(r.weapon_cls, "ThirdPersonModelDefinitionArchetype", r.tp_arch);
+  if (!rf::FindProp(r.weapon_cls, "WeaponType", r.weapon_type) || r.weapon_type.offset <= 0 ||
+      r.weapon_type.elem_size != 1)
+    r.weapon_type = Prop{};  // optional: the stand-in then aims every gun like a rifle
   need(r.model_cls, "Mesh", r.model_mesh);
   need(r.model_cls, "AttachmentSocket", r.model_socket);
   need(r.model_cls, "MuzzleSocketName", r.model_muzzle);
@@ -497,6 +501,9 @@ Gear ResolveGear(const std::string& weapon) {
   const uintptr_t model = ue::RPtr(w + static_cast<uintptr_t>(r.tp_arch.offset));
   if (!obj::IsValid(model) || !rf::IsA(obj::ClassOf(model), r.model_cls)) return fail("it has no third-person model");
   g.model = model;
+  if (uint8_t type = 0xFF; r.weapon_type.offset > 0 && core::SafeRead(w + static_cast<uintptr_t>(r.weapon_type.offset), type) &&
+                           type < 16)
+    g.weapon_type = type;
   const uintptr_t comp = ue::RPtr(model + static_cast<uintptr_t>(r.model_mesh.offset));
   const uintptr_t mesh = obj::IsValid(comp) ? ue::RPtr(comp + static_cast<uintptr_t>(r.comp_mesh.offset)) : 0;
   if (!obj::IsValid(mesh) || obj::NameOf(obj::ClassOf(mesh)) != "SkeletalMesh")
@@ -565,9 +572,9 @@ void ResolveWantedGear() {
     if (g.ok) {
       std::string sets;
       for (uintptr_t set : g.owner_sets) sets += (sets.empty() ? "" : ", ") + obj::PathOf(set);
-      LOG_INFO("[side] how to show %s: model %s, mesh %s, held by socket '%s', muzzle '%s', flash %s, holder's clip "
+      LOG_INFO("[side] how to show %s: type %d, model %s, mesh %s, held by socket '%s', muzzle '%s', flash %s, holder's clip "
                "sets [%s], fire clip '%s', reload clip '%s', cast clip '%s'",
-               weapon.c_str(), obj::PathOf(g.model).c_str(), obj::PathOf(g.mesh).c_str(),
+               weapon.c_str(), g.weapon_type, obj::PathOf(g.model).c_str(), obj::PathOf(g.mesh).c_str(),
                ue::names::Get(g.socket[0]).c_str(), g.muzzle[0] > 0 ? ue::names::Get(g.muzzle[0]).c_str() : "",
                g.flash ? obj::PathOf(g.flash).c_str() : "(none found)", sets.c_str(),
                g.clip_fire >= 0 ? ue::names::Get(g.clip_fire).c_str() : "",

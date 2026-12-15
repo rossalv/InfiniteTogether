@@ -750,10 +750,15 @@ void DrawNetTab() {
 // the game's menu waits behind it until it is closed.
 std::atomic<bool> g_lobby{false};
 bool g_lobby_by_hand = false;  // render thread: the player opened it from the overlay; it stays until closed
+// Esc seen by the window procedure while the panel was up; consumed by DrawLobbyPanel. Set from
+// the window message itself, so a click that left an ImGui item active (or the key's owner set)
+// cannot swallow the first press.
+std::atomic<bool> g_lobby_esc{false};
 
 void SetLobbyOpen(bool open) {
   if (g_lobby == open) return;
   g_lobby = open;
+  g_lobby_esc = false;  // an Esc from before the panel opened does not close it
   ImGui::GetIO().MouseDrawCursor = g_visible || g_lobby;
   LOG_INFO("Lobby panel %s", open ? "shown" : "hidden");
 }
@@ -931,6 +936,7 @@ void DrawLobbyPanel(const game::side::Status& side) {
     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !ImGui::IsAnyItemActive()) open = false;
   }
   ImGui::End();
+  if (g_lobby_esc.exchange(false)) open = false;  // one press, also right after a click (see OnEscapeDown)
   if (!open) SetLobbyOpen(false);
 }
 
@@ -955,6 +961,9 @@ void DrawLogTab() {
 
 Status& GetStatus() { return g_status; }
 bool IsVisible() { return g_visible || g_lobby; }
+void OnEscapeDown() {
+  if (g_lobby && !g_visible) g_lobby_esc = true;
+}
 void Toggle() {  // F8
   if (g_lobby) {  // from the lobby panel: on to the full overlay
     g_lobby = false;

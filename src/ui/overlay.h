@@ -16,6 +16,10 @@ Status& GetStatus();
 
 bool IsVisible();
 void Toggle();
+// Window thread (HkWndProc): Esc went down (not a key repeat) while the window has the focus.
+// The lobby panel closes on it in its next frame, whatever ImGui made of the key (0.13.0: after
+// a click in the panel the first Esc was taken by the clicked item, and a second press was needed).
+void OnEscapeDown();
 
 // Called between ImGui::NewFrame() and ImGui::Render() on the render thread.
 void Draw();

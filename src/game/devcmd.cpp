@@ -120,7 +120,15 @@ std::string FormatValue(const Prop& p, const uint8_t* b, int avail) {
   } else if (p.type == "ByteProperty") {
     std::snprintf(buf, sizeof(buf), "%u", b[0]);
   } else if (p.type == "BoolProperty") {
-    std::snprintf(buf, sizeof(buf), "0x%X", static_cast<unsigned>(i32));
+    // A BoolProperty is one bit of a shared DWORD (UBoolProperty::BitMask, docs/offsets.md):
+    // print that bit, then the whole word. Without a readable single-bit mask, the word only.
+    constexpr uintptr_t kBoolMask = 0x58;
+    uint32_t mask = 0;
+    if (obj::IsValid(p.ptr) && core::SafeRead(p.ptr + kBoolMask, mask) && mask && !(mask & (mask - 1)))
+      std::snprintf(buf, sizeof(buf), "%d (bit 0x%X of 0x%X)", (static_cast<uint32_t>(i32) & mask) ? 1 : 0, mask,
+                    static_cast<unsigned>(i32));
+    else
+      std::snprintf(buf, sizeof(buf), "0x%X (bit mask not readable)", static_cast<unsigned>(i32));
   } else if (p.type == "ObjectProperty" || p.type == "ClassProperty" ||
              p.type == "ComponentProperty") {
     const auto o = static_cast<uintptr_t>(static_cast<uint32_t>(i32));

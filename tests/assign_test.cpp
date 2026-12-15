@@ -281,6 +281,26 @@ int main() {
     as::Update(v, P(1000, false), t0 + 6000);
     CHECK(AtClient(v) == 0);
   }
+  {
+    // Rule 9 (0.13.0): calm, right after the death screen or the start of both waves. Nothing
+    // goes to the client, by distance or by balance; enemies still come back to the host.
+    std::vector<as::Enemy> v{E(1, 990), E(2, 980), E(3, 10, 0, true)};
+    as::Players p = P(1000);
+    p.calm = true;
+    const auto ch = as::Update(v, p, t0);
+    CHECK(AtClient(v) == 0);  // #3 came back (nearer the host), #1 and #2 stayed
+    CHECK(ch.size() == 1 && ch[0] == 3);
+    // Balance would give the client 2 of 4 (cap 3 at the host): not while calm.
+    std::vector<as::Enemy> w{E(1, 10), E(2, 20), E(3, 30), E(4, 40), E(5, 50)};
+    as::Update(w, p, t0);
+    CHECK(AtClient(w) == 0);
+    // Calm over: the normal rules at once (the hold time is not restarted by calm).
+    p.calm = false;
+    as::Update(v, p, t0 + 1);
+    CHECK(v[0].to_client && v[1].to_client && !v[2].to_client);  // #3 is held (it just changed)
+    as::Update(w, p, t0 + 1);
+    CHECK(AtClient(w) == 1 && w[4].to_client);  // 5 alive: cap 4 at the host; the nearest extra goes
+  }
   if (g_failed) return 1;
   std::puts("assign: all checks passed");
   return 0;

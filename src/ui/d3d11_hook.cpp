@@ -67,6 +67,7 @@ LRESULT CALLBACK HkWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   }
   // Queue the edge even if the entire press falls between two Present calls.
   if (msg == WM_KEYDOWN && wp == VK_F8 && !(lp & (1L << 30))) g_f8_pressed = true;
+  if (msg == WM_KEYDOWN && wp == VK_ESCAPE && !(lp & (1L << 30)) && GetForegroundWindow() == hwnd) OnEscapeDown();
   if (g_ready && IsVisible()) {
     {
       std::lock_guard<std::recursive_mutex> lock(g_imgui_mu);

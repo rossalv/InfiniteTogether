@@ -30,6 +30,10 @@
 //     counted for the balance rule.
 //  8. 0.11.0: a kept enemy (riding a skyline, on whichever PC leads it) does not change hands
 //     while it is kept: a copy let go in mid-air would fall. It still counts for the balance.
+//  9. 0.13.0: while Players::calm is set (a player just came back from the death screen, or the
+//     waves just started running on both PCs), no enemy goes TO the client. Enemies may still
+//     come back to the host. Seen 2026-12-14: an enemy of the old wave was handed over in the
+//     moment between the death screen and the arena's restart being recognised.
 //
 // Deterministic: time is passed in, enemies are handled in vector order, ties break by id.
 namespace it::game::assign {
@@ -61,6 +65,7 @@ struct Players {
   float host[3] = {};
   float client[3] = {};
   bool client_ok = false;
+  bool calm = false;  // rule 9: no hand-over to the client now
 };
 
 namespace detail {
@@ -126,6 +131,7 @@ inline std::vector<uint16_t> Update(std::vector<Enemy>& enemies, const Players& 
     if (aggro == 1) dc *= a2;
     const bool want = e.to_client ? !(dh < k2 * dc) : (dc < k2 * dh);
     if (want == e.to_client) continue;
+    if (want && p.calm) continue;  // rule 9
     // A plain distance switch must not overload the receiving player; an aggro switch may.
     const bool by_aggro = aggro == (want ? 1 : 0);
     if (prm.balance && !by_aggro && count(want) + 1 > cap) continue;
@@ -137,6 +143,7 @@ inline std::vector<uint16_t> Update(std::vector<Enemy>& enemies, const Players& 
   if (prm.balance) {
     for (int side = 0; side < 2; ++side) {
       const bool from_client = side == 1;
+      if (!from_client && p.calm) continue;  // rule 9: the host keeps its extras for now
       int extra = count(from_client) - cap;
       if (extra <= 0) continue;
       const float* to = from_client ? p.host : p.client;

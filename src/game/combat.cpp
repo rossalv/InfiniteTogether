@@ -462,6 +462,17 @@ gate::Reload g_reload;
 // controller is still the same. Seen 2026-12-14: on the way to the hub the enemies vanished 88 ms
 // BEFORE the new controller showed (host) or 57 ms after it (client). Under kVanishHoldMs.
 constexpr ULONGLONG kRestartDecideMs = 500;
+// 0.13.0, host: after a player comes back (death screen, respawn), or when both waves start
+// running, no enemy is handed to the client for this long (game/assign.h rule 9). Seen
+// 2026-12-14: one enemy of the old wave went to the client between the death screen and the
+// arena restart being recognised (the restart is judged kRestartDecideMs after the vanish).
+constexpr ULONGLONG kCalmMs = 2000;
+ULONGLONG g_calm_until = 0;  // sampler thread
+const char* g_calm_why = "";
+void Calm(ULONGLONG now, const char* why) {
+  g_calm_until = now + kCalmMs;
+  g_calm_why = why;
+}
 struct PendingVanish {  // client: our local enemies all vanished, not judged yet
   ULONGLONG at = 0;
   int count = 0;
@@ -870,6 +881,22 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
   const bool client_there = ns.has_remote && ns.remote.has_pawn && ns.remote.map == s.map &&
                             ns.remote_age_ms < 2000 && ns.remote.health > 0.f;
   const bool client_ok = client_there && waves_on;
+  // Rule 9 (calm): moments in which an enemy of a wave that is about to be reset may still be
+  // alive here. Our own respawn and the client's are noted where they are seen.
+  {
+    static bool was_on = false, was_there = false;
+    if (waves_on && !was_on) Calm(now, "both waves run again");
+    if (client_there && !was_there) Calm(now, "the client is back in this arena");
+    was_on = waves_on;
+    was_there = client_there;
+    static ULONGLONG told_until = 0;
+    if (now < g_calm_until && told_until != g_calm_until && std::any_of(g_enemies.begin(), g_enemies.end(), [](const Enemy& e) {
+          return e.alive;
+        })) {
+      told_until = g_calm_until;
+      LOG_INFO("[combat] hand-overs wait %.1f s (%s)", static_cast<double>(g_calm_until - now) / 1000.0, g_calm_why);
+    }
+  }
   {
     static int told = -1;  // 0 no wait, 1 our wave, 2 the client's
     const bool any = std::any_of(g_enemies.begin(), g_enemies.end(), [](const Enemy& e) { return e.alive; });
@@ -1040,6 +1067,7 @@ void SendStates(const PlayerSnapshot& s, const net::Status& ns) {
     std::memcpy(pl.host, s.location, sizeof(pl.host));
     std::memcpy(pl.client, ns.remote.loc, sizeof(pl.client));
     pl.client_ok = client_ok;
+    pl.calm = now < g_calm_until;
     assign::Update(in, pl, now);
     for (size_t i = 0; i < live.size(); ++i) {
       Enemy& e = *live[i];
@@ -1266,6 +1294,7 @@ void HandlePlayerEvent(const proto::PlayerEvent& ev, bool we_host, const std::st
       break;
     case proto::PlayerEventKind::Respawned:
       SetNotice("the %s player is back", other);
+      if (we_host) Calm(now, "the client came back from its death screen");
       // A client that was gone a long time (death screen, load) may have dropped its copies.
       if (we_host) Announce("the client is back");
       break;
@@ -2726,6 +2755,7 @@ void TrackLife(const PlayerSnapshot& s) {
     SetLast("we died");
     return;
   }
+  Calm(now, "we came back from the death screen");
   const char* pawn = !dead_pawn.ptr                                   ? "pawn at death not known"
                      : (s.pawn == dead_pawn.ptr && Same(dead_pawn))  ? "the same pawn"
                      : Same(dead_pawn)                                ? "a new pawn; the old one still exists"

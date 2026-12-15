@@ -43,7 +43,15 @@ struct Gear {
   std::vector<uintptr_t> owner_sets;
   int32_t clip_fire = -1, clip_reload = -1, clip_cast = -1;
   uintptr_t set_fire = 0, set_reload = 0, set_cast = 0;
+  // 0.13.0: XWeapon.WeaponType (XWeaponEnums.EWeaponType: 0 WT_Plasmid, 1 WT_OneHander,
+  // 2 WT_LightTwoHander, 3 WT_HeavyTwoHander, 4 WT_UberTwoHander, ...); -1 = not read. The
+  // stand-in's armed pose picks its aim clip by it (game/puppet.cpp, "armed pose").
+  int weapon_type = -1;
 };
+// EWeaponType values used by the stand-in.
+constexpr int kWeaponOneHander = 1;
+constexpr int kWeaponLightTwoHander = 2;
+constexpr int kWeaponUberTwoHander = 4;
 // False while it is not resolved yet (the next Tick does it).
 bool GetGear(const std::string& weapon, Gear& out);
 // A melee swing has no third-person weapon: its clip comes from the game's male melee set.

@@ -16,11 +16,27 @@ function Test-PathQuiet([string]$Path) {
   try { return [bool](Test-Path -LiteralPath $Path -ErrorAction Stop) } catch { return $false }
 }
 
+# Windows paths from Steam's registry keys and libraryfolders.vdf, each once: forward slashes
+# turned into backslashes, no trailing backslash, duplicates dropped whatever their letter case
+# (Select-Object -Unique compares case-sensitively).
+function Unique-Path([string[]]$Paths) {
+  $seen = @{}
+  $out = @()
+  foreach ($p in $Paths) {
+    if (-not $p) { continue }
+    $n = ($p.Trim() -replace '/', '\').TrimEnd('\')
+    if ($n -match '^[A-Za-z]:$') { $n += '\' }
+    $k = $n.ToLowerInvariant()
+    if (-not $seen.ContainsKey($k)) { $seen[$k] = $true; $out += $n }
+  }
+  return $out
+}
+
 # Finds "<library>\steamapps\common\BioShock Infinite" in any Steam library on this PC.
 # Order: an explicit -GameDir, then every library listed in Steam's libraryfolders.vdf.
 function Find-GameDir([string]$GameDir) {
   if ($GameDir) {
-    $GameDir = $GameDir.Trim().Trim('"').TrimEnd('\', '/')
+    $GameDir = ($GameDir.Trim().Trim('"') -replace '/', '\').TrimEnd('\')
     # Forgiving: the folder itself, or its Binaries\Win32, or the exe.
     foreach ($up in '', '..\..', '..\..\..') {
       $try = if ($up) { Join-Path $GameDir $up } else { $GameDir }
@@ -29,14 +45,17 @@ function Find-GameDir([string]$GameDir) {
     throw "BioShockInfinite.exe not found under $GameDir\Binaries\Win32. Give the game's main folder, the one that has Binaries and XGame in it."
   }
   $steamRoots = @()
-  foreach ($key in 'HKCU:\Software\Valve\Steam', 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam') {
+  # HKLM first: its InstallPath keeps the folder's real letter case. HKCU's SteamPath is written by
+  # Steam in lower case with forward slashes ("c:/program files (x86)/steam"), which made Check.cmd
+  # show a game folder mixing / and \ (Unique-Path below turns every / into \).
+  foreach ($key in 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam', 'HKCU:\Software\Valve\Steam') {
     $p = Get-ItemProperty $key -ErrorAction SilentlyContinue
-    if ($p.SteamPath) { $steamRoots += $p.SteamPath }
     if ($p.InstallPath) { $steamRoots += $p.InstallPath }
+    if ($p.SteamPath) { $steamRoots += $p.SteamPath }
   }
   $steamRoots += 'C:\Program Files (x86)\Steam'
   $libraries = @()
-  foreach ($root in ($steamRoots | Select-Object -Unique)) {
+  foreach ($root in (Unique-Path $steamRoots)) {
     $libraries += $root
     # [IO.Path]::Combine, not Join-Path: Join-Path fails outright on a drive that is not there.
     $vdf = [IO.Path]::Combine($root, 'steamapps', 'libraryfolders.vdf')
@@ -46,7 +65,7 @@ function Find-GameDir([string]$GameDir) {
       }
     }
   }
-  foreach ($lib in ($libraries | Select-Object -Unique)) {
+  foreach ($lib in (Unique-Path $libraries)) {
     $dir = [IO.Path]::Combine($lib, 'steamapps', 'common', 'BioShock Infinite')
     if (Test-PathQuiet ([IO.Path]::Combine($dir, 'Binaries', 'Win32', 'BioShockInfinite.exe'))) { return $dir }
   }

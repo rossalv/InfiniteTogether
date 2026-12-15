@@ -11,6 +11,8 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "core/log.h"
 #include "core/paths.h"
@@ -151,6 +153,11 @@ struct Anim {
   rails::PoseFilter pose_filter;
   rails::Pose pose{rails::Pose::Ground};
   bool hang_bad{}, fall_bad{};  // the clip did not play on this body: not tried again
+  // 0.13.0, the armed pose: the AnimSets slot InitAnim put the walking set into, the set it
+  // holds now (kLocoSet, or the armed walking set while the other player holds a gun).
+  int loco_slot{-1};
+  uintptr_t loco_base{}, loco_now{};
+  bool armed{}, armed_bad{};
 };
 
 // What the other player holds and does, shown on its puppet (game thread). The gun is the
@@ -181,6 +188,8 @@ struct GearState {
   int clip{};            // 0 = none, else an actions::Doing
   uint32_t clip_start{}, clip_ms{};
   bool melee_bad{};      // the swing clip did not play: not tried again on this puppet
+  uintptr_t aim_set{};   // 0.13.0: the set of the aim pose shown now (while clip is Firing)
+  bool aim_bad{};        // the aim pose did not play: not tried again on this puppet
   int slot[kGearSlots] = {-1, -1, -1};  // the body's AnimSets slots we filled, and with what
   uintptr_t slot_set[kGearSlots]{};
   int slot_next{};
@@ -210,6 +219,12 @@ uint8_t g_remote_move = 0;  // game thread: the other player's proto::State.move
 // 0.11.0: the held poses' clips (sampler thread resolves, game thread plays; 0/-1 = not usable).
 std::atomic<uintptr_t> g_hang_set{0};
 std::atomic<int32_t> g_hang_clip{-1}, g_fall_clip{-1};
+// 0.13.0, the armed pose (see ResolveArmed). [Puppet] ArmedPose, AimPoseMs.
+std::atomic<bool> g_armed_pose{true};
+std::atomic<int> g_aim_pose_ms{133};
+std::atomic<uintptr_t> g_armed_set{0};   // the armed walking set (0 = not loaded or not usable)
+std::atomic<uintptr_t> g_aim_set[2] = {};  // aim clips' sets: [0] one-handed, [1] long guns
+std::atomic<int32_t> g_aim_clip{-1};
 
 void SetLast(const std::string& s) {
   {
@@ -265,6 +280,24 @@ struct Resolved {
   uint32_t delete_mask = 0;
   Prop hidden_prop;    // Actor.bHidden (optional): read back after SetHidden (HidePart)
   uint32_t hidden_mask = 0;
+  // 0.13.0: hiding the mesh component itself (HidePart). Actor.SetHidden left the head's bHidden
+  // clear (0.11.1 log, 2026-12-14): the head stayed in view, parked at our own player.
+  const call::Function* comp_hidden = nullptr;  // PrimitiveComponent.SetHidden (final, unnumbered)
+  Prop hidden_game;                             // PrimitiveComponent.HiddenGame, read back
+  uint32_t hidden_game_mask = 0;
+  // 0.13.0: the head's look (HeadLook): it is lit and shadowed like the body, and wears the
+  // materials of the game's own head attachment. Each part optional.
+  const call::Function* set_material = nullptr;   // MeshComponent.SetMaterial
+  const call::Function* shadow_parent = nullptr;  // PrimitiveComponent.SetShadowParent
+  const call::Function* force_update = nullptr;   // ActorComponent.ForceUpdate
+  Prop mesh_materials;                            // MeshComponent.Materials
+  uintptr_t material_cls = 0;                     // Engine.MaterialInterface
+  struct LightBit {
+    const char* name;
+    Prop prop;
+    uint32_t mask = 0;
+  };
+  std::vector<LightBit> light_bits;               // PrimitiveComponent bools copied body -> head
   // What the other player holds (all optional).
   Prop comp_mesh;      // SkeletalMeshComponent.SkeletalMesh
   Prop mesh_sockets;   // SkeletalMesh.Sockets
@@ -468,6 +501,33 @@ void ResolveFlash() {
              missing.empty() ? "" : missing.c_str(), calls ? "" : (missing.empty() ? "functions" : ", functions"));
 }
 
+// The head's look (see HeadLook). The bools that decide how a primitive is lit and shadowed in
+// this build (it has no light environments and no lighting channels; scriptdb 2026-12-15).
+void ResolveHeadLook() {
+  r.set_material = call::Describe("Engine.MeshComponent.SetMaterial");
+  r.shadow_parent = call::Describe("Engine.PrimitiveComponent.SetShadowParent");
+  r.force_update = call::Describe("Engine.ActorComponent.ForceUpdate");
+  for (const call::Function** f : {&r.set_material, &r.shadow_parent, &r.force_update})
+    if (*f && ((*f)->native_index != 0 || (*f)->params.empty())) *f = nullptr;
+  if (const uintptr_t mesh_comp = obj::FindByPath("Engine.MeshComponent", "Class"))
+    if (!ue::reflection::FindProp(mesh_comp, "Materials", r.mesh_materials) || r.mesh_materials.type != "ArrayProperty")
+      r.mesh_materials = Prop{};
+  r.material_cls = obj::FindByPath("Engine.MaterialInterface", "Class");
+  static constexpr const char* kLightBits[] = {
+      "CastShadow", "bCastDynamicShadow", "bSelfShadowOnly", "bUsePrecomputedShadows", "bForceDirectLightMap",
+      "bForceLightVolumeLighting", "bForceFallbackCubeMapSpecularProbe", "bAdjustCubeMapSpecularFromBakedLights",
+      "bBlendBetweenCubeMapProbes", "AllowPerObjectShadowsAfterWholeSceneRadius", "bAcceptsStaticDecals",
+      "bAcceptsDynamicDecals"};
+  r.light_bits.clear();
+  for (const char* name : kLightBits) {
+    Resolved::LightBit b{name, {}, 0};
+    if (r.primitive && BoolProp(r.primitive, name, b.prop, b.mask)) r.light_bits.push_back(b);
+  }
+  LOG_INFO("Puppet: head look: %zu lighting settings, SetMaterial %s, SetShadowParent %s, ForceUpdate %s",
+           r.light_bits.size(), r.set_material ? "yes" : "no", r.shadow_parent ? "yes" : "no",
+           r.force_update ? "yes" : "no");
+}
+
 bool Resolve() {
   if (r.ok) return true;
   r.cls = obj::FindByPath("Engine.SkeletalMeshActorSpawnable", "Class");
@@ -515,6 +575,10 @@ bool Resolve() {
              "meshes are loaded (the hub)");
   r.set_trace = call::Describe("Engine.PrimitiveComponent.SetTraceBlocking");
   r.primitive = obj::FindByPath("Engine.PrimitiveComponent", "Class");
+  r.comp_hidden = call::Describe("Engine.PrimitiveComponent.SetHidden");
+  if (r.comp_hidden && (r.comp_hidden->native_index != 0 || r.comp_hidden->params.empty())) r.comp_hidden = nullptr;
+  if (!r.primitive || !BoolProp(r.primitive, "HiddenGame", r.hidden_game, r.hidden_game_mask)) r.hidden_game_mask = 0;
+  ResolveHeadLook();
   r.no_collision = NoCollisionType();
   if (actor_cls) ue::reflection::FindProp(actor_cls, "AllComponents", r.components);
   ResolveAnim();
@@ -700,11 +764,16 @@ Vec Turn(Vec v, int32_t yaw) {  // rotate about the up axis
   return {static_cast<float>(v.x * c - v.y * s), static_cast<float>(v.x * s + v.y * c), v.z};
 }
 
-uintptr_t BodyComp(const Puppet& p) {
-  const Prop& prop = r.anim_cls && p.body.cls == r.anim_cls ? r.anim_comp : r.comp;
-  const uintptr_t comp = ue::RPtr(p.body.ptr + static_cast<uintptr_t>(prop.offset));
-  return obj::IsValid(comp) && obj::OuterOf(comp) == p.body.ptr ? comp : 0;
+// The mesh component of one of our parts (the animated body's, or a plain mesh actor's): 0 if
+// it is not there, or is not that actor's own.
+uintptr_t MeshCompOf(const ActorRef& part) {
+  if (!part.ptr) return 0;
+  const Prop& prop = r.anim_cls && part.cls == r.anim_cls ? r.anim_comp : r.comp;
+  if (prop.offset <= 0) return 0;
+  const uintptr_t comp = ue::RPtr(part.ptr + static_cast<uintptr_t>(prop.offset));
+  return obj::IsValid(comp) && obj::OuterOf(comp) == part.ptr ? comp : 0;
 }
+uintptr_t BodyComp(const Puppet& p) { return MeshCompOf(p.body); }
 
 // Where a socket of `comp` is now, in world space: the socket's bone in its current (animated)
 // pose, then the socket's relative transform. Called right after the body was placed, so the
@@ -827,23 +896,124 @@ bool Move(Puppet& p, Vec feet, int32_t yaw, int section = 0) {
   return ok;
 }
 
+// Logged once per object and kind.
+bool FirstTime(uintptr_t what, int kind) {
+  static std::vector<std::pair<uintptr_t, int>> told;
+  if (std::find(told.begin(), told.end(), std::make_pair(what, kind)) != told.end()) return false;
+  if (told.size() > 64) told.clear();
+  told.emplace_back(what, kind);
+  return true;
+}
+
 bool HidePart(const ActorRef& part, bool hidden) {
   call::Params h(*r.set_hidden);
   if (!Same(part) || !h.SetAt(0, static_cast<uint32_t>(hidden ? 1 : 0)) || !call::Invoke(part.ptr, h)) return false;
   // 0.11.1: read Actor.bHidden back. Seen 2026-12-14 (external read): the body's bit flipped,
-  // the head's (a SkeletalMeshActorSpawnable too) stayed as it was. Logged once per actor.
+  // the head's (a SkeletalMeshActorSpawnable; the body is an XReactiveSkeletalMeshActor, whose
+  // XReactiveActor has its own SetHidden) stayed as it was.
   uint32_t flags = 0;
-  if (r.hidden_mask && core::SafeRead(part.ptr + static_cast<uintptr_t>(r.hidden_prop.offset), flags) &&
-      ((flags & r.hidden_mask) != 0) != hidden) {
-    static std::vector<uintptr_t> told;
-    if (std::find(told.begin(), told.end(), part.ptr) == told.end()) {
-      if (told.size() > 64) told.clear();
-      told.push_back(part.ptr);
-      LOG_WARN("Puppet: SetHidden(%d) on %s ran, but its bHidden still reads %d (flags 0x%08X)", hidden ? 1 : 0,
-               obj::NameOf(part.ptr).c_str(), hidden ? 0 : 1, flags);
+  const bool actor_bit_wrong = r.hidden_mask &&
+                               core::SafeRead(part.ptr + static_cast<uintptr_t>(r.hidden_prop.offset), flags) &&
+                               ((flags & r.hidden_mask) != 0) != hidden;
+  if (actor_bit_wrong && FirstTime(part.ptr, 0))
+    LOG_WARN("Puppet: SetHidden(%d) on %s ran, but its bHidden still reads %d (flags 0x%08X)%s", hidden ? 1 : 0,
+             obj::NameOf(part.ptr).c_str(), hidden ? 0 : 1, flags,
+             r.comp_hidden ? "; its mesh component is hidden by itself too" : "");
+  // 0.13.0: the mesh component is hidden (and shown) by itself as well, on every part, the same
+  // way both ways. What is drawn is the component; this does not depend on the actor's bit.
+  if (const uintptr_t comp = MeshCompOf(part); comp && r.comp_hidden) {
+    call::Params c(*r.comp_hidden);
+    if (!c.SetAt(0, static_cast<uint32_t>(hidden ? 1 : 0)) || !call::Invoke(comp, c)) {
+      if (FirstTime(part.ptr, 1)) LOG_WARN("Puppet: PrimitiveComponent.SetHidden on %s failed", obj::NameOf(comp).c_str());
+    } else if (uint32_t bits = 0; r.hidden_game_mask &&
+                                  core::SafeRead(comp + static_cast<uintptr_t>(r.hidden_game.offset), bits) &&
+                                  ((bits & r.hidden_game_mask) != 0) != hidden && FirstTime(part.ptr, 2)) {
+      LOG_WARN("Puppet: PrimitiveComponent.SetHidden(%d) on %s ran, but HiddenGame reads %d", hidden ? 1 : 0,
+               obj::NameOf(comp).c_str(), hidden ? 0 : 1);
     }
   }
   return true;
+}
+
+// ---- the head's look (0.13.0) ----------------------------------------------------------------
+// The stand-in's face looked like a pale mask in the arena light (2026-12-14): the head is a plain
+// SkeletalMeshActorSpawnable with that class's default lighting settings, the body a copy of the
+// game's animated crowd figure. So the head takes the body's lighting and shadow settings, the
+// body as its shadow parent, and the materials of the game's own head attachment for this head
+// (DLCA_Arc_XActorAttachments.DLCA_MaleHead_Toasty, XActorAttachment.Materials) where that
+// archetype is loaded. Everything is logged; [Puppet] HeadLook=0 turns it off.
+constexpr const char* kHeadAttachment = "DLCA_Arc_XActorAttachments.DLCA_MaleHead_Toasty";
+std::atomic<bool> g_head_look{true};
+
+std::string MaterialList(uintptr_t holder, const Prop& arr_prop) {
+  ue::TArrayRaw arr{};
+  if (arr_prop.offset <= 0 || !core::SafeRead(holder + static_cast<uintptr_t>(arr_prop.offset), arr) || arr.num > 32 ||
+      arr.max < arr.num || (arr.num && !arr.data))
+    return "(not readable)";
+  std::string out;
+  for (uint32_t i = 0; i < arr.num; ++i) {
+    const uintptr_t m = ue::RPtr(arr.data + i * 4);
+    out += (i ? ", " : "") + (m && obj::IsValid(m) ? obj::PathOf(m) : std::string("None"));
+  }
+  return out.empty() ? "(none)" : out;
+}
+
+void HeadLook(Puppet& p) {
+  if (!g_head_look || !p.head.ptr) return;
+  const uintptr_t head = MeshCompOf(p.head), body = BodyComp(p);
+  if (!head || !body) return;
+  core::crash::last = "puppet.head_look";
+  // 1. Lighting and shadow settings, bit by bit, from the body's component.
+  std::string copied;
+  for (const auto& b : r.light_bits) {
+    uint32_t from = 0, to = 0;
+    const uintptr_t at = head + static_cast<uintptr_t>(b.prop.offset);
+    if (!core::SafeRead(body + static_cast<uintptr_t>(b.prop.offset), from) || !core::SafeRead(at, to)) continue;
+    const bool want = (from & b.mask) != 0;
+    if (((to & b.mask) != 0) == want) continue;
+    if (core::SafeWrite(at, want ? (to | b.mask) : (to & ~b.mask)))
+      copied += std::string(copied.empty() ? "" : ", ") + b.name + "=" + (want ? "1" : "0");
+  }
+  // 2. The body casts the head's shadow with its own (one shadow, not two).
+  bool shadow = false;
+  if (r.shadow_parent) {
+    call::Params sp(*r.shadow_parent);
+    shadow = sp.SetAt(0, static_cast<uint32_t>(body)) && call::Invoke(head, sp);
+  }
+  // 3. The head attachment's materials, slot by slot (empty slots keep the mesh's own).
+  const std::string before = MaterialList(head, r.mesh_materials);
+  int set = 0;
+  std::string from_att = "not loaded here";
+  if (const uintptr_t att = obj::FindByPath(kHeadAttachment); att && r.set_material && r.material_cls) {
+    Prop att_materials;
+    ue::TArrayRaw arr{};
+    if (ue::reflection::FindProp(obj::ClassOf(att), "Materials", att_materials) && att_materials.type == "ArrayProperty" &&
+        core::SafeRead(att + static_cast<uintptr_t>(att_materials.offset), arr) && arr.num <= 16 && arr.max >= arr.num &&
+        (!arr.num || arr.data)) {
+      from_att = MaterialList(att, att_materials);
+      for (uint32_t i = 0; i < arr.num; ++i) {
+        const uintptr_t m = ue::RPtr(arr.data + i * 4);
+        if (!m || !obj::IsValid(m) || !ue::reflection::IsA(obj::ClassOf(m), r.material_cls)) continue;
+        call::Params sm(*r.set_material);
+        if (sm.Set("ElementIndex", static_cast<int32_t>(i)) && sm.Set("Material", static_cast<uint32_t>(m)) &&
+            call::Invoke(head, sm))
+          ++set;
+      }
+    } else {
+      from_att = "its Materials cannot be read";
+    }
+  }
+  // Bits written directly take effect when the component is attached again.
+  bool updated = false;
+  if (!copied.empty() && r.force_update) {
+    call::Params fu(*r.force_update);
+    updated = fu.SetAt(0, 0u) && call::Invoke(head, fu);
+  }
+  LOG_INFO("Puppet: head look: lighting from the body [%s]%s, shadow parent %s, %d material(s) from %s [%s]; head "
+           "materials before [%s], after [%s]; body materials [%s]",
+           copied.empty() ? "all the same already" : copied.c_str(), updated ? " (component updated)" : "",
+           shadow ? "set" : "not set", set, kHeadAttachment, from_att.c_str(), before.c_str(),
+           MaterialList(head, r.mesh_materials).c_str(), MaterialList(body, r.mesh_materials).c_str());
 }
 
 // Actor.SetHidden on every part. A hidden puppet keeps its meshes and clips loaded: they are
@@ -952,6 +1122,8 @@ bool InitAnim(Puppet& p, uintptr_t loco_set) {
     a.node = 0;
     return false;
   }
+  a.loco_slot = slot;
+  a.loco_base = a.loco_now = loco_set;
   LOG_INFO("Puppet: anim body ready: %s in AnimSets slot %d of %u, node %s", kLocoSet, slot,
            sets.num, obj::FullName(node).c_str());
   return true;
@@ -1039,6 +1211,57 @@ bool ShowPose(Puppet& p, rails::Pose pose) {
   return true;
 }
 
+// ---- the armed pose (0.13.0) -------------------------------------------------------------------
+// Up to 0.12.x the stand-in walked and stood with the unarmed set, so a gun in its right hand
+// hung at the hip, its flash near the floor. Now, while a gun is in its hand, the slot of the
+// body's AnimSets that holds the unarmed walking set holds the game's armed one instead. That
+// set (GenMale_MG_Locomotion_AnimSet: its soldiers' rifle carry) has the same four clip names
+// and ground speeds (210 / 700 / 1050 units/s, recon p1d_clips) and the same rig (checked again
+// by side::BodyClipUsable), and is loaded in all four arenas, not in the hub (there the stand-in
+// keeps the unarmed set). One set for every gun: the game has no armed walk/run for one-handers
+// (GenMale_PI_Locomotion_AnimSet has an idle and one run only). A shot shows an aim pose (see
+// PlayAim). [Puppet] ArmedPose=0 turns both off.
+bool WantArmed(const Puppet& p, rails::Pose pose) {
+  const GearState& g = p.gear;
+  return g_armed_pose && !p.anim.armed_bad && pose == rails::Pose::Ground && !p.hidden && g.gun.ptr && g.placed &&
+         g.hand.ready && g_armed_set.load() != 0;
+}
+
+bool SwapWalkSet(Puppet& p, bool armed) {
+  Anim& a = p.anim;
+  const uintptr_t to = armed ? g_armed_set.load() : a.loco_base;
+  ue::TArrayRaw sets{};
+  uintptr_t in_slot = 0;
+  const auto give_up = [&](const char* why) {
+    a.armed_bad = true;
+    LOG_WARN("Puppet: armed pose off for this stand-in: %s", why);
+    return false;
+  };
+  if (!a.node || !a.comp || !obj::IsValid(a.comp) || a.loco_slot < 0 || !obj::IsValid(to)) return false;
+  if (!core::SafeRead(a.comp + static_cast<uintptr_t>(r.anim_sets.offset), sets) || !sets.data ||
+      a.loco_slot >= static_cast<int>(sets.num) || sets.num > 16 || sets.max < sets.num ||
+      !core::SafeRead(sets.data + static_cast<uint32_t>(a.loco_slot) * 4, in_slot))
+    return give_up("the body's AnimSets cannot be read");
+  if (in_slot != a.loco_now) return give_up("the walking set's slot holds something else now");
+  core::crash::last = "puppet.armed";
+  if (!core::SafeWrite(sets.data + static_cast<uint32_t>(a.loco_slot) * 4, to)) return give_up("the slot cannot be written");
+  a.loco_now = to;
+  const int gait = a.gait >= kIdle && a.gait < kGaits ? a.gait : kIdle;
+  if (!SetGait(a, gait, a.gait == gait ? a.rate : 1.f)) {
+    // Not playable after all: the plain set goes back, and stays.
+    core::SafeWrite(sets.data + static_cast<uint32_t>(a.loco_slot) * 4, a.loco_base);
+    a.loco_now = a.loco_base;
+    a.armed = false;
+    SetGait(a, kIdle, 1.f);
+    return give_up("its clips did not play on the body");
+  }
+  a.armed = armed;
+  LOG_INFO("Puppet: %s (%s in AnimSets slot %d)", armed ? "gun in the hand: armed walking set" : "unarmed walking set again",
+           obj::NameOf(to).c_str(), a.loco_slot);
+  Publish();
+  return true;
+}
+
 // Once per frame after the puppet was (or was not) moved: measure its ground speed and pick
 // the clip and play rate that match it.
 void Animate(Puppet& p, uint32_t now) {
@@ -1072,6 +1295,9 @@ void Animate(Puppet& p, uint32_t now) {
     a.pose = pose;
     LOG_INFO("Puppet: the other player is %s", rails::PoseName(pose));
   }
+  // 0.13.0: a gun in the hand walks and stands with the armed walking set (before a held pose,
+  // which needs the plain walking set back for its fall clip).
+  if (const bool want = WantArmed(p, pose); want != a.armed && !p.gear.clip) SwapWalkSet(p, want);
   if (pose != rails::Pose::Ground && ShowPose(p, pose)) return;
   // A one-shot action clip plays to its end; only a swing keeps playing while the body moves.
   if (GearState& g = p.gear; g.clip) {
@@ -1282,6 +1508,64 @@ Played PlayClip(Puppet& p, actions::Doing what, uintptr_t set, int32_t clip, uin
   g.clip = static_cast<int>(what);
   g.clip_start = now;
   g.clip_ms = static_cast<uint32_t>(std::min(len, max_s) * 1000.f);
+  return Played::Yes;
+}
+
+// Takes `set` out of the AnimSets slots this puppet's gear filled (the two aim sets have clips of
+// the same name: only one of them may be in the body's sets at a time).
+void DropSet(Puppet& p, uintptr_t set) {
+  Anim& a = p.anim;
+  GearState& g = p.gear;
+  ue::TArrayRaw sets{};
+  if (!set || !a.comp || !obj::IsValid(a.comp) ||
+      !core::SafeRead(a.comp + static_cast<uintptr_t>(r.anim_sets.offset), sets) || !sets.data || sets.num > 16 ||
+      sets.max < sets.num)
+    return;
+  for (int i = 0; i < kGearSlots; ++i) {
+    uintptr_t in_slot = 0;
+    if (g.slot_set[i] != set || g.slot[i] < 0 || g.slot[i] >= static_cast<int>(sets.num) ||
+        !core::SafeRead(sets.data + static_cast<uint32_t>(g.slot[i]) * 4, in_slot) || in_slot != set)
+      continue;
+    if (core::SafeWrite(sets.data + static_cast<uint32_t>(g.slot[i]) * 4, uintptr_t{0})) {
+      g.slot_set[i] = 0;
+      g.slot[i] = -1;
+    }
+  }
+}
+
+// 0.13.0: a shot while standing with the armed walking set shows the gun's aim pose: one frame
+// ([Puppet] AimPoseMs, default the middle) of the game's AimPoses_untitled strip (0.27 s, 9
+// frames), held still for 0.6 s after the last shot. Guns the game holds with one hand aim with
+// the pistol's set, the others with the machine gun's (all loaded in the four arenas).
+Played PlayAim(Puppet& p, uint32_t now) {
+  Anim& a = p.anim;
+  GearState& g = p.gear;
+  const int family = g.info.weapon_type == side::kWeaponOneHander ? 0 : 1;
+  const uintptr_t set = g_aim_set[family].load(), other = g_aim_set[1 - family].load();
+  const int32_t clip = g_aim_clip.load();
+  if (!a.armed || g.aim_bad || !set || clip <= 0 || !a.node || !obj::IsValid(a.node)) return Played::NotNow;
+  if (g.clip == static_cast<int>(actions::Doing::Firing) && g.aim_set == set) {
+    g.clip_start = now;  // still aiming: held 0.6 s from this shot
+    return Played::Yes;
+  }
+  if (a.gait == kPoseHang || a.gait == kPoseFall) return Played::NotNow;
+  if (other && other != set) DropSet(p, other);
+  core::crash::last = "puppet.aim";
+  if (!EnsureSet(p, set)) return Played::NotNow;
+  const int32_t name[2] = {clip, 0};
+  call::Params sa(*r.set_anim);
+  if (!sa.Set("Sequence", name) || !call::Invoke(a.node, sa)) return Played::NotNow;
+  a.gait = -1;
+  g.clip = 0;
+  const float len = SeqLength(a.node);
+  const float at = std::clamp(static_cast<float>(g_aim_pose_ms.load()) / 1000.f, 0.f, std::max(len - 0.001f, 0.f));
+  call::Params pa(*r.play_anim);
+  if (len <= 0 || !pa.Set("bLoop", 0u) || !pa.Set("InRate", 0.f) || !pa.Set("StartTime", at) || !call::Invoke(a.node, pa))
+    return Played::BadClip;
+  g.clip = static_cast<int>(actions::Doing::Firing);
+  g.clip_start = now;
+  g.clip_ms = 600;
+  g.aim_set = set;
   return Played::Yes;
 }
 
@@ -1613,6 +1897,12 @@ void ShowGear(Puppet& p, uint32_t now) {
              (g.clip == 0 || g.clip == static_cast<int>(actions::Doing::Firing))) {
     if (PlayClip(p, actions::Doing::Firing, g.info.set_fire, g.info.clip_fire, now, 0.8f) == Played::BadClip)
       g.info.clip_fire = -1;
+  } else if (fires && standing && g.known && g.info.clip_fire <= 0 &&
+             (g.clip == 0 || g.clip == static_cast<int>(actions::Doing::Firing))) {
+    if (PlayAim(p, now) == Played::BadClip) {
+      g.aim_bad = true;
+      LOG_WARN("Puppet: the aim pose did not play on the body; shots show the flash only");
+    }
   }
   if (fires) Flash(p, now);
 }
@@ -1687,6 +1977,7 @@ bool PostSpawn(const PlayerSnapshot& s, const SpawnSpec& spec, bool net_owned, V
     }
     // A head mesh on its own would stay at the body's origin, on the floor (seen 2026-12-11).
     if (next.head.ptr && FitHead(next)) Move(next, centre, face.yaw, section);
+    HeadLook(next);
     next.serial = ++g_serial;
     next.net = net_owned;
     current = next;
@@ -2035,12 +2326,63 @@ void ResolvePoses() {
   }
 }
 
+// 0.13.0, sampler thread: the armed walking set and the aim clips' sets, where they are loaded
+// (the four arenas). Looked up again every 10 s while one is missing; a found one is checked by
+// name (it goes when its map part is unloaded and nothing holds it).
+constexpr const char* kArmedSet = "GenMale_MachineGun_Animations.GenMale_MG_Locomotion_AnimSet";
+constexpr const char* kAimSets[2] = {"GenMale_Pistol_Animations.GenMale_PI_Weapon_AnimSet",
+                                     "GenMale_MachineGun_Animations.GenMale_MG_Weapon_AnimSet"};
+constexpr const char* kAimClip = "AimPoses_untitled";
+bool StillSet(uintptr_t set, const char* path) {
+  const char* dot = std::strrchr(path, '.');
+  return set && obj::IsValid(set) && dot && obj::NameOf(set) == dot + 1;
+}
+void ResolveArmed() {
+  static ULONGLONG next = 0;
+  static int said = -1;
+  const ULONGLONG tick = GetTickCount64();
+  if (!g_armed_pose || tick < next) return;
+  next = tick + 10000;
+  bool all = StillSet(g_armed_set, kArmedSet);
+  for (int i = 0; i < 2; ++i) all = all && StillSet(g_aim_set[i], kAimSets[i]);
+  if (all && g_aim_clip > 0) return;
+  // One pass over GObjects for the three sets (obj::FindByPath would make three).
+  const char* paths[3] = {kArmedSet, kAimSets[0], kAimSets[1]};
+  uintptr_t found[3] = {};
+  for (const uintptr_t o : obj::Snapshot()) {
+    if (!o) continue;
+    const std::string name = obj::NameOf(o);
+    for (int i = 0; i < 3; ++i) {
+      if (found[i] || name != std::strrchr(paths[i], '.') + 1) continue;
+      if (obj::NameOf(obj::ClassOf(o)) == "MorphemeAnimSet" && obj::PathOf(o) == paths[i]) found[i] = o;
+    }
+  }
+  // Armed walking set: all four gait clips, full-body, for the body's rig.
+  uintptr_t armed = found[0];
+  for (int i = 0; armed && i < kGaits; ++i)
+    if (!side::BodyClipUsable(armed, ue::names::IndexOf(kClips[i]))) armed = 0;
+  g_armed_set = armed;
+  const int32_t aim = ue::names::IndexOf(kAimClip);
+  g_aim_clip = aim;
+  for (int i = 0; i < 2; ++i) g_aim_set[i] = aim > 0 && found[i + 1] && side::BodyClipUsable(found[i + 1], aim) ? found[i + 1] : 0;
+  const int now_state = (armed ? 1 : 0) | (g_aim_set[0] ? 2 : 0) | (g_aim_set[1] ? 4 : 0);
+  if (now_state != said) {
+    said = now_state;
+    LOG_INFO("Puppet: armed pose: walking set %s, aim pose one-handed %s, long guns %s",
+             armed ? "ready" : "not loaded here (or not usable)", g_aim_set[0] ? "ready" : "no",
+             g_aim_set[1] ? "ready" : "no");
+  }
+}
+
 void Tick(const PlayerSnapshot& s) {
   static bool loaded = false;
   if (!loaded) {
     loaded = true;
     g_follow = GetPrivateProfileIntW(L"Puppet", L"ShowOtherPlayer", 1,
                                      core::paths::IniPath().c_str()) != 0;
+    g_head_look = GetPrivateProfileIntW(L"Puppet", L"HeadLook", 1, core::paths::IniPath().c_str()) != 0;
+    g_armed_pose = GetPrivateProfileIntW(L"Puppet", L"ArmedPose", 1, core::paths::IniPath().c_str()) != 0;
+    g_aim_pose_ms = GetPrivateProfileIntW(L"Puppet", L"AimPoseMs", 133, core::paths::IniPath().c_str());
   }
   {
     std::lock_guard lock(g_mu);
@@ -2068,6 +2410,7 @@ void Tick(const PlayerSnapshot& s) {
     }
   }
   ResolvePoses();
+  ResolveArmed();
   MaybeSpawnNetPuppet(s);
 }
 
