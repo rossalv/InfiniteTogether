@@ -21,6 +21,7 @@ Read `PLAN.md` first: it holds verified recon facts, the roadmap, open questions
 - On this machine: VS 2022 Community (MSVC 14.38) and CMake 4.4 (`C:\Program Files\CMake\bin\cmake.exe`, via winget) are installed. The user has approved installing dev tools the project needs.
 - Static CRT (`/MT`), `/W4`, warnings matter. Release builds keep PDBs.
 - Third-party code via CMake `FetchContent` pinned to a **tag or commit**: MinHook, Dear ImGui (Win32 + DX11 backends), ENet (Phase 3+). No other dependencies without asking.
+- **Linux cross-build (server):** `scripts/build-linux.sh` builds the same DLL with clang-cl + lld-link against the MSVC CRT/Windows SDK from `xwin` (toolchain: `cmake/clang-cl-xwin.cmake`, output `build-linux/`) and runs the unit tests under 32-bit Wine. MSVC on Windows stays the reference build: before a release, build once with MSVC too.
 - Output DLL name: `dinput8.dll`. It forwards `DirectInput8Create` (and the other standard exports) to `dinput8_chain.dll` if present, else to `%WINDIR%\SysWOW64\dinput8.dll`.
 
 ## Layout
