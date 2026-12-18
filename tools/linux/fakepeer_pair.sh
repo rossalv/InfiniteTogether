@@ -143,6 +143,14 @@ run_pair() {
     sleep 0.1
     waited=$((waited + 1))
   done
+  # The line must be there while the host still runs: a fakepeer whose stderr is buffered
+  # (an old UCRT build) only writes it when it ends, and a join started then finds nobody.
+  if ! kill -0 "$hpid" 2>/dev/null; then
+    say "  the host had already ended when 'Hosting: waiting' showed up (its output is buffered?)"
+    wait "$hpid" || HRC=$?
+    JRC=-1
+    return 1
+  fi
   HOST_UP=yes
   timeout $((js + 60)) wine "$FP" "${jcmd[@]}" >"$J" 2>&1 &
   local jpid=$! xpid=""

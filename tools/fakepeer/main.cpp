@@ -668,8 +668,11 @@ class SideSim {
 
 int main(int argc, char** argv) {
   using namespace it;
-  // Unbuffered, so a test run can read the prints live from a redirected file.
+  // Unbuffered, so a test run can read the prints live from a redirected file. stderr too: the
+  // net log ("[net INF] Hosting: waiting ...") goes there, and the UCRT (MSVC, clang-cl builds)
+  // buffers a redirected stderr fully, so it would only reach the file when fakepeer ends.
   std::setvbuf(stdout, nullptr, _IONBF, 0);
+  std::setvbuf(stderr, nullptr, _IONBF, 0);
   if (argc < 2) {
     Usage();
     return 2;

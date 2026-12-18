@@ -59,9 +59,11 @@ DLL_DEFINES=(-DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE)
 # g++ errors that only mean "MSVC accepts this, mingw does not" (label|extended regex). A file
 # whose every error matches one of these is retried with clang, and if clang cannot parse it
 # either it is reported as "SKIP MSVC-only" instead of FAIL. Any other error is a FAIL.
+# Q matches a quote: g++ in a UTF-8 locale quotes with ‘ ’, in the C locale and clang with '.
+Q="['‘’]"
 MSVC_ONLY=(
-  "SEH __try/__except|'__(try|except|finally)' was not declared|use of undeclared identifier '__(try|except|finally)'"
-  "std::[io]fstream(std::wstring)|basic_[io]?fstream<char>::basic_[io]?fstream\((const )?std::(__cxx11::)?wstring|basic_string<wchar_t>' has no member named 'make_preferred'|no matching constructor for initialization of 'std::[io]?fstream'"
+  "SEH __try/__except|${Q}__(try|except|finally)${Q} was not declared|use of undeclared identifier ${Q}__(try|except|finally)${Q}"
+  "std::[io]fstream(std::wstring)|basic_[io]?fstream<char>::basic_[io]?fstream\((const )?std::(__cxx11::)?wstring|basic_string<wchar_t>${Q} has no member named ${Q}make_preferred${Q}|no matching constructor for initialization of ${Q}std::[io]?fstream${Q}"
 )
 
 # ---- helpers ---------------------------------------------------------------------------------
