@@ -8,6 +8,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -73,13 +74,28 @@ constexpr const char* kGaitNames[kGaits] = {"idle", "walk", "run", "sprint"};
 // full-body loop (riding idles are additive and no base pose); the fall loop is in the walking
 // set itself. Both sets are made for the body's rig and loaded in the hub and every arena
 // (docs/recon/classes_0.11.0.md, "Animation clips"), checked again by side::BodyClipUsable.
-enum { kPoseHang = 10, kPoseFall = 11 };
+// 0.14.0: every skyline clip (rails::RideAnim picks one); Anim::gait = kPoseBase + the Ride.
+constexpr int kPoseBase = 10;
+constexpr int kRides = static_cast<int>(rails::Ride::kCount);
+bool IsHeld(int gait) { return gait > kPoseBase && gait < kPoseBase + kRides; }
 constexpr const char* kSkylineSet = "GenMale_Unarmed_Animations.GenMale_UA_SkyLine_AnimSet";
-constexpr const char* kHangClip = "Tbar_StoppedIdle_untitled";
-constexpr const char* kFallClip = "Falling_Controlled_Base_untitled";
+// Names copied exactly from the set (docs/recon/classes_0.11.0.md 4.1: mixed TBar_/Tbar_). The
+// riding idles (TBar_Additive*RidingIdle) are additive: never played. Only the fall is in the
+// walking set; the others are in kSkylineSet.
+constexpr const char* kRideClipNames[kRides] = {
+    nullptr,                                     // None (the gait)
+    "Tbar_StoppedIdle_untitled",                 // Hang: 2.667 s loop
+    "Tbar_Lean_Poses_untitled",                  // Ride: 0.267 s, 9-frame pose strip, one frame held
+    "TBar_LatchAndSwing_Light_untitled",         // MountLight: 1.067 s once
+    "TBar_LatchAndSwing_Hard_untitled",          // MountHard: 2.4 s once
+    "TBar_DismountBase_untitled",                // Dismount: 0.467 s once
+    "TBarToTBar_Fall_Controlled_Base_untitled",  // RailFall: 3.333 s loop
+    "Falling_Controlled_Base_untitled",          // Fall: 3.0 s loop (walking set)
+};
+bool InLocoSet(rails::Ride r) { return r == rails::Ride::Fall; }
 const char* GaitName(int gait) {
   if (gait >= 0 && gait < kGaits) return kGaitNames[gait];
-  return gait == kPoseHang ? "hang (skyline)" : gait == kPoseFall ? "fall" : "?";
+  return IsHeld(gait) ? rails::RideName(static_cast<rails::Ride>(gait - kPoseBase)) : "?";
 }
 // Ground speed (units/s) at which each moving clip's feet don't slide, at play rate 1.
 // Measured 2026-12-11 with the foot probe (planted foot in component space, CL 29795):
@@ -154,7 +170,11 @@ struct Anim {
   // 0.11.0: a held pose while the other player rides a skyline or is in the air.
   rails::PoseFilter pose_filter;
   rails::Pose pose{rails::Pose::Ground};
-  bool hang_bad{}, fall_bad{};  // the clip did not play on this body: not tried again
+  // 0.14.0: which skyline clip (rails.h RideAnim; a clip that did not play is marked bad there),
+  // the lean frame shown, and the clip kind last logged.
+  rails::RideAnim ride;
+  int ride_frame{-1};
+  rails::Ride ride_logged{rails::Ride::None};
   // 0.13.0, the armed pose: the AnimSets slot InitAnim put the walking set into, the set it
   // holds now (kLocoSet, or the armed walking set while the other player holds a gun).
   int loco_slot{-1};
@@ -234,9 +254,22 @@ struct RailChoice {
 };
 RailChoice g_rail_choice;  // game thread
 std::unordered_map<std::string, bool> g_rail_told;  // game thread: pieces whose result was logged
-// 0.11.0: the held poses' clips (sampler thread resolves, game thread plays; 0/-1 = not usable).
-std::atomic<uintptr_t> g_hang_set{0};
-std::atomic<int32_t> g_hang_clip{-1}, g_fall_clip{-1};
+// 0.14.0: the other player's raw Actor.Physics and CurrentPathInfo.Speed (0 off a rail).
+uint8_t g_remote_physics = 255;  // game thread
+float g_remote_rail_speed = 0;   // game thread
+// 0.11.0/0.14.0: the skyline clips (sampler thread resolves, game thread plays): the skyline set
+// and each clip's FName index, -1 = not usable here. The fall clip's set is the walking set, in
+// the body's walking slot already.
+std::atomic<uintptr_t> g_ride_set{0};
+std::atomic<int32_t> g_ride_clip[kRides] = {-1, -1, -1, -1, -1, -1, -1, -1};
+// The EPhysics value named for the drop from a rail (PHYS_XTBarToGround: 17 in this build, read
+// by name at run time); -1 = not read.
+std::atomic<int> g_drop_physics{-1};
+// [Puppet] RailClips (latch, dismount, rail-to-rail fall; 0 = the 0.13.0 clips) and RideLean
+// (1 lean while riding, -1 the strip mirrored, 0 the stopped idle while riding).
+std::atomic<bool> g_rail_clips{true};
+std::atomic<int> g_ride_lean{1};
+static_assert(kRides == 8, "g_ride_clip's initialiser lists every rails::Ride");
 // 0.13.0, the armed pose (see ResolveArmed). [Puppet] ArmedPose, AimPoseMs.
 std::atomic<bool> g_armed_pose{true};
 std::atomic<int> g_aim_pose_ms{133};
@@ -715,6 +748,18 @@ void Publish() {
     g_status.anim = buf;
   }
   g_status.gear = alive ? current.gear.note : std::string();
+  // 0.14.0: the skyline clip shown ("" = none: the gait).
+  g_status.ride.clear();
+  if (alive && current.anim.node && IsHeld(current.anim.gait)) {
+    const Anim& a = current.anim;
+    char buf[96];
+    if (a.gait == kPoseBase + static_cast<int>(rails::Ride::Ride))
+      std::snprintf(buf, sizeof(buf), "%s, frame %d of %d (turning %.0f deg/s)", GaitName(a.gait), a.ride_frame + 1,
+                    rails::RideAnim::kLeanFrames, a.ride.TurnRate());
+    else
+      std::snprintf(buf, sizeof(buf), "%s", GaitName(a.gait));
+    g_status.ride = buf;
+  }
 }
 
 // Game thread: forget the puppet (after expiring it, or when the engine destroyed it).
@@ -1204,28 +1249,64 @@ void ProbeFeet(Puppet& p, uint32_t now) {
 
 bool EnsureSet(Puppet& p, uintptr_t set);
 
-// 0.11.0: the hang or fall clip on the body instead of a gait (game/rails.h). False if it cannot
-// be shown (not resolved, or the clip does not play on this body): the caller walks instead.
-bool ShowPose(Puppet& p, rails::Pose pose) {
+// 0.14.0: the clips rails::RideAnim may pick now: resolved here and allowed by [Puppet] RailClips.
+uint32_t RideMask() {
+  uint32_t mask = 0;
+  const bool skyline = obj::IsValid(g_ride_set.load());
+  for (int i = 1; i < kRides; ++i) {
+    const auto r = static_cast<rails::Ride>(i);
+    if (g_ride_clip[i].load() > 0 && (skyline || InLocoSet(r))) mask |= rails::RideBit(r);
+  }
+  return g_rail_clips ? mask : (mask & rails::kRideClips013);
+}
+
+// 0.11.0/0.14.0: a skyline clip on the body instead of a gait (game/rails.h RideAnim): a loop
+// (hang idle, the two falls), a one-shot from its start (latch, dismount; its real length goes
+// back to RideAnim), or one held frame of the lean strip (InRate 0 at that frame's time, the way
+// PlayAim holds the aim pose). False if it is not shown: not resolved or no slot now (tried again
+// next frame), or it did not play on this body (marked bad in RideAnim: never tried again).
+bool ShowRide(Puppet& p, const rails::RideOut& o) {
   Anim& a = p.anim;
-  const bool hang = pose == rails::Pose::Hang;
-  const int want = hang ? kPoseHang : kPoseFall;
-  if (a.gait == want) return true;
-  bool& bad = hang ? a.hang_bad : a.fall_bad;
-  const int32_t clip = hang ? g_hang_clip.load() : g_fall_clip.load();
-  const uintptr_t set = hang ? g_hang_set.load() : 0;
-  if (bad || clip <= 0 || (hang && !obj::IsValid(set))) return false;
-  p.gear.clip = 0;  // a held pose ends any one-shot clip
-  if (hang && !EnsureSet(p, set)) return false;  // no slot now: try again next frame
+  const int want = kPoseBase + static_cast<int>(o.clip);
+  const bool lean = o.clip == rails::Ride::Ride;
+  if (a.gait == want && !o.start && (!lean || o.frame == a.ride_frame)) return true;
+  const int32_t clip = g_ride_clip[static_cast<int>(o.clip)].load();
+  const uintptr_t set = InLocoSet(o.clip) ? 0 : g_ride_set.load();
+  if (clip <= 0 || (set && !obj::IsValid(set)) || (!set && !InLocoSet(o.clip)) || !obj::IsValid(a.node)) return false;
+  p.gear.clip = 0;  // a held pose ends any one-shot action clip
+  if (set && !EnsureSet(p, set)) return false;  // no slot now: try again next frame
   core::crash::last = "puppet.pose";
-  if (!SetClipOn(a, clip, 1.f, false)) {
-    bad = true;
-    a.gait = -1;  // whatever the node plays now, a gait goes back on below
-    LOG_WARN("Puppet: the %s clip did not play on the body; the stand-in walks instead", hang ? "hang" : "fall");
+  bool ok = false;
+  float len = 0;
+  if (!rails::IsOneShot(o.clip) && !lean) {
+    ok = SetClipOn(a, clip, 1.f, false);
+  } else {
+    const int32_t name[2] = {clip, 0};
+    call::Params sa(*r.set_anim);
+    if (sa.Set("Sequence", name) && call::Invoke(a.node, sa)) {
+      a.gait = -1;  // whatever happens next, the node no longer plays its gait clip
+      len = SeqLength(a.node);
+      float at = 0, rate = 1.f;
+      if (lean) {
+        rate = 0.f;
+        at = std::clamp(len * static_cast<float>(o.frame) / static_cast<float>(rails::RideAnim::kLeanFrames - 1), 0.f,
+                        std::max(len - 0.001f, 0.f));
+      }
+      call::Params pa(*r.play_anim);
+      ok = len > 0 && pa.Set("bLoop", 0u) && pa.Set("InRate", rate) && pa.Set("StartTime", at) && call::Invoke(a.node, pa);
+    }
+  }
+  if (!ok) {
+    a.ride.Fail(o.clip);
+    a.gait = -1;  // whatever the node plays now, a gait or another clip goes back on
+    LOG_WARN("Puppet: the skyline clip %s (%s) did not play on the body; not tried again on this stand-in",
+             kRideClipNames[static_cast<int>(o.clip)], rails::RideName(o.clip));
     return false;
   }
+  if (rails::IsOneShot(o.clip)) a.ride.SetLength(o.clip, static_cast<uint32_t>(len * 1000.f));
   a.gait = want;
-  a.rate = 1.f;
+  a.rate = lean ? 0.f : 1.f;
+  a.ride_frame = lean ? o.frame : -1;
   Publish();
   return true;
 }
@@ -1314,10 +1395,39 @@ void Animate(Puppet& p, uint32_t now) {
     a.pose = pose;
     LOG_INFO("Puppet: the other player is %s", rails::PoseName(pose));
   }
-  // 0.13.0: a gun in the hand walks and stands with the armed walking set (before a held pose,
-  // which needs the plain walking set back for its fall clip).
-  if (const bool want = WantArmed(p, pose); want != a.armed && !p.gear.clip) SwapWalkSet(p, want);
-  if (pose != rails::Pose::Ground && ShowPose(p, pose)) return;
+  // 0.14.0: which skyline clip (latch, hang idle, lean, dismount, falls; game/rails.h RideAnim).
+  rails::RideOut ride;
+  rails::RideIn in;
+  if (p.net) {
+    a.ride.SetAvailable(RideMask());
+    a.ride.SetLean(g_ride_lean);
+    in.pose = pose;
+    const int drop = g_drop_physics.load();
+    in.drop = drop >= 0 && g_remote_physics == drop;
+    in.hook = (g_remote_move & net::proto::kMoveHook) != 0;
+    in.rail_speed = g_remote_rail_speed;
+    in.vel[0] = a.vel[0];
+    in.vel[1] = a.vel[1];
+    in.now = now;
+    ride = a.ride.Step(in);
+  }
+  // 0.13.0: a gun in the hand walks and stands with the armed walking set (not under a held
+  // pose: the fall clip is in the plain walking set, and a swap would restart the gait clip).
+  if (const bool want = WantArmed(p, pose) && ride.clip == rails::Ride::None; want != a.armed && !p.gear.clip)
+    SwapWalkSet(p, want);
+  // A clip that fails is marked bad in RideAnim; ask again (each try leaves one clip less).
+  bool held = false;
+  for (int tries = 0; tries < kRides && ride.clip != rails::Ride::None; ++tries) {
+    if ((held = ShowRide(p, ride))) break;
+    if (a.ride.Usable(ride.clip)) break;  // not now (no slot, not resolved yet): the gait this frame
+    ride = a.ride.Step(in);
+  }
+  if (const rails::Ride shown = held ? ride.clip : rails::Ride::None; shown != a.ride_logged) {
+    LOG_INFO("Puppet: skyline clip: %s", rails::RideName(shown));
+    a.ride_logged = shown;
+    Publish();
+  }
+  if (held) return;
   // A one-shot action clip plays to its end; only a swing keeps playing while the body moves.
   if (GearState& g = p.gear; g.clip) {
     const bool soft = g.clip != static_cast<int>(actions::Doing::Melee);
@@ -1511,7 +1621,7 @@ Played PlayClip(Puppet& p, actions::Doing what, uintptr_t set, int32_t clip, uin
   Anim& a = p.anim;
   GearState& g = p.gear;
   if (!a.node || !obj::IsValid(a.node) || clip <= 0 || !obj::IsValid(set)) return Played::NotNow;
-  if (a.gait == kPoseHang || a.gait == kPoseFall) return Played::NotNow;  // 0.11.0: a held pose wins
+  if (IsHeld(a.gait)) return Played::NotNow;  // 0.11.0: a held pose (skyline clip) wins
   core::crash::last = "puppet.clip";
   if (!EnsureSet(p, set)) return Played::NotNow;
   const int32_t name[2] = {clip, 0};
@@ -1567,7 +1677,7 @@ Played PlayAim(Puppet& p, uint32_t now) {
     g.clip_start = now;  // still aiming: held 0.6 s from this shot
     return Played::Yes;
   }
-  if (a.gait == kPoseHang || a.gait == kPoseFall) return Played::NotNow;
+  if (IsHeld(a.gait)) return Played::NotNow;
   if (other && other != set) DropSet(p, other);
   core::crash::last = "puppet.aim";
   if (!EnsureSet(p, set)) return Played::NotNow;
@@ -2319,6 +2429,8 @@ void DriveFromNet() {
     if (st.remote_recv_ms != g_track_recv) {
       g_track_recv = st.remote_recv_ms;
       g_remote_move = rs.move;
+      g_remote_physics = rs.physics;
+      g_remote_rail_speed = rs.rail.empty() ? 0.f : rs.rail_speed;
       Pose in{{rs.loc[0], rs.loc[1], rs.loc[2]}, rs.rot[1] & 0xFFFF};
       in.section = to;
       g_track.Push(rs.time_ms, st.remote_recv_ms, in);
@@ -2513,40 +2625,82 @@ void RequestRemove() {
 bool FollowNet() { return g_follow; }
 void SetFollowNet(bool on) { g_follow = on; }
 
-// 0.11.0, sampler thread: the hang and fall clips, looked up again every 5 s while one is not
-// usable or its set went away with the map.
-void ResolvePoses() {
-  static ULONGLONG next = 0;
-  static bool said_hang = false, said_fall = false;
-  const ULONGLONG tick = GetTickCount64();
-  const bool hang_ok = g_hang_clip > 0 && obj::IsValid(g_hang_set);
-  if ((hang_ok && g_fall_clip > 0) || tick < next) return;
-  next = tick + 5000;
-  if (!hang_ok) {
-    g_hang_clip = -1;
-    g_hang_set = 0;
-    const uintptr_t set = obj::FindByPath(kSkylineSet, "MorphemeAnimSet");
-    const int32_t clip = set ? ue::names::IndexOf(kHangClip) : -1;
-    if (set && side::BodyClipUsable(set, clip)) {
-      g_hang_set = set;
-      g_hang_clip = clip;
-      LOG_INFO("Puppet: skyline pose ready: %s of %s", kHangClip, kSkylineSet);
-    } else if (set && !said_hang) {
-      said_hang = true;
-      LOG_WARN("Puppet: %s has no full-body %s for the body's rig (or it is not checked yet): no skyline pose",
-               kSkylineSet, kHangClip);
+// 0.14.0, sampler thread: which EPhysics value is the drop from a rail (PHYS_XTBarToGround), by
+// name, the way game/player.cpp reads the list (UEnum.Names, a TArray of FName at +0x2C:
+// docs/offsets.md "UEnum"). The value itself (17 on CL 29795) is never assumed.
+void ResolveDropPhysics() {
+  static bool said = false;
+  const uintptr_t e = obj::FindByPath("Engine.Actor.EPhysics", "Enum");
+  ue::TArrayRaw names{};
+  if (e && core::SafeRead(e + 0x2C, names) && names.data && names.num && names.num <= 64 && names.max >= names.num) {
+    for (uint32_t i = 0; i < names.num; ++i) {
+      const std::string name = ue::names::Get(ue::RI32(names.data + i * 8u));
+      if (!rails::IsDrop(name)) continue;
+      g_drop_physics = static_cast<int>(i);
+      LOG_INFO("Puppet: the drop from a skyline is EPhysics %u (%s)", i, name.c_str());
+      return;
     }
   }
-  if (g_fall_clip <= 0) {
-    const uintptr_t loco = obj::FindByPath(kLocoSet, "MorphemeAnimSet");
-    const int32_t clip = loco ? ue::names::IndexOf(kFallClip) : -1;
-    if (loco && side::BodyClipUsable(loco, clip)) {
-      g_fall_clip = clip;
-      LOG_INFO("Puppet: fall pose ready: %s", kFallClip);
-    } else if (loco && !said_fall) {
-      said_fall = true;
-      LOG_WARN("Puppet: %s has no full-body %s (or it is not checked yet): no fall pose", kLocoSet, kFallClip);
+  if (!said) {
+    said = true;
+    LOG_WARN("Puppet: no drop value in Engine.Actor.EPhysics: a skyline dismount shows only when the other player "
+             "lands straight from the rail");
+  }
+}
+
+bool StillSet(uintptr_t set, const char* path);
+
+// 0.11.0/0.14.0, sampler thread: the skyline clips (kRideClipNames) and the drop value. Each clip
+// is checked once per set object (side::BodyClipUsable: same rig, in the set); everything is
+// looked up again every 5 s while a set is missing or went away with the map.
+void ResolvePoses() {
+  static ULONGLONG next = 0;
+  static uintptr_t loco_set = 0;
+  static uintptr_t checked_on[kRides] = {};  // the set each clip was last checked in
+  static uintptr_t tried_on[kRides] = {};    // and failed in, how many times
+  static int tries[kRides] = {};
+  static int said[kRides] = {};              // logged: 1 ready, -1 not usable
+  const ULONGLONG tick = GetTickCount64();
+  if (tick < next) return;
+  const uintptr_t sky_now = g_ride_set.load();
+  const bool sky_ok = StillSet(sky_now, kSkylineSet), loco_ok = StillSet(loco_set, kLocoSet);
+  bool settled = g_drop_physics >= 0 && sky_ok && loco_ok;
+  for (int i = 1; settled && i < kRides; ++i)
+    settled = checked_on[i] == (InLocoSet(static_cast<rails::Ride>(i)) ? loco_set : sky_now);
+  if (settled) return;
+  next = tick + 5000;
+  if (g_drop_physics < 0) ResolveDropPhysics();
+  const uintptr_t sky = sky_ok ? sky_now : obj::FindByPath(kSkylineSet, "MorphemeAnimSet");
+  if (!loco_ok) loco_set = obj::FindByPath(kLocoSet, "MorphemeAnimSet");
+  g_ride_set = sky;
+  for (int i = 1; i < kRides; ++i) {
+    const auto ride = static_cast<rails::Ride>(i);
+    const uintptr_t set = InLocoSet(ride) ? loco_set : sky;
+    if (!set) {
+      g_ride_clip[i] = -1;
+      checked_on[i] = 0;
+      continue;
     }
+    if (checked_on[i] == set) continue;
+    checked_on[i] = set;
+    const int32_t clip = ue::names::IndexOf(kRideClipNames[i]);
+    const bool ok = clip > 0 && side::BodyClipUsable(set, clip);
+    g_ride_clip[i] = ok ? clip : -1;
+    // A miss may only mean the rig check is not ready yet: asked again for a minute, then kept.
+    if (!ok) {
+      if (tried_on[i] != set) {
+        tried_on[i] = set;
+        tries[i] = 0;
+      }
+      if (++tries[i] < 12) checked_on[i] = 0;
+    }
+    if (said[i] == (ok ? 1 : -1)) continue;
+    said[i] = ok ? 1 : -1;
+    if (ok)
+      LOG_INFO("Puppet: skyline clip ready: %s (%s)", kRideClipNames[i], rails::RideName(ride));
+    else
+      LOG_WARN("Puppet: %s has no full-body %s for the body's rig (or it is not checked yet): no %s",
+               InLocoSet(ride) ? kLocoSet : kSkylineSet, kRideClipNames[i], rails::RideName(ride));
   }
 }
 
@@ -2607,6 +2761,14 @@ void Tick(const PlayerSnapshot& s) {
     g_head_look = GetPrivateProfileIntW(L"Puppet", L"HeadLook", 1, core::paths::IniPath().c_str()) != 0;
     g_armed_pose = GetPrivateProfileIntW(L"Puppet", L"ArmedPose", 1, core::paths::IniPath().c_str()) != 0;
     g_aim_pose_ms = GetPrivateProfileIntW(L"Puppet", L"AimPoseMs", 133, core::paths::IniPath().c_str());
+    // 0.14.0: the skyline clips. RideLean may be -1, which GetPrivateProfileInt does not return.
+    g_rail_clips = GetPrivateProfileIntW(L"Puppet", L"RailClips", 1, core::paths::IniPath().c_str()) != 0;
+    wchar_t lean[16] = {};
+    GetPrivateProfileStringW(L"Puppet", L"RideLean", L"1", lean, 16, core::paths::IniPath().c_str());
+    const long lean_v = std::wcstol(lean, nullptr, 10);
+    g_ride_lean = lean_v > 0 ? 1 : lean_v < 0 ? -1 : 0;
+    LOG_INFO("Puppet: skyline clips: RailClips=%d (latch, dismount, rail-to-rail fall), RideLean=%d",
+             g_rail_clips ? 1 : 0, g_ride_lean.load());
   }
   {
     std::lock_guard lock(g_mu);

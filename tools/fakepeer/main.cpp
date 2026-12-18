@@ -133,6 +133,10 @@
 //   our player). A real game finds no such piece, or finds that it does not agree, and logs that
 //   its stand-in follows the smoothed position: the fallback. Both modes print the other player's
 //   rail spot ("rail" lines: the piece, the distance, the offset from the rail point).
+// 0.14.0: --rail-drop (either, with --rail): our fake player's State carries the physics values
+//   CL 29795 has (16 PHYS_XTBar on the rail, 17 PHYS_XTBarToGround for the first 0.5 s of the
+//   fall, then 2), so a game watching it plays the skyline clips' dismount. Both modes print a
+//   "still in the air (physics N)" line when the other player's physics changes in the air.
 //   --possess <s> (join): s seconds after the first enemy is ours, our player "possesses" it
 //   (EnemyAct Possessed), and 10 s later the possession ends (Released). Host mode prints every
 //   EnemyAct ("possess" lines) and keeps a possessed enemy with the client, flagged friendly.
@@ -207,7 +211,9 @@ void Usage() {
       "         --riding <n> (host: enemies 1..n ride a skyline 4 s of every 8)\n"
       "0.13.0:  --rail-piece <path> (either, with --rail: the rail piece and spot our player rides)\n"
       "         --possess <s> (join: possess our first enemy s seconds after it is ours, 10 s long)\n"
-      "         --turret <path> --turret-hit <s> (either: our placed turret, and our player's hits on it)");
+      "         --turret <path> --turret-hit <s> (either: our placed turret, and our player's hits on it)\n"
+      "0.14.0:  --rail-drop (either, with --rail: physics 16 while riding, 17 = the drop for the\n"
+      "         first 0.5 s of the fall, then 2)");
 }
 
 // ---- protocol 8: the players' own side --------------------------------------------------------
@@ -700,6 +706,7 @@ int main(int argc, char** argv) {
   int rail = 0;                  // 0.11.0, either: our player rides a skyline this many seconds a cycle
   int riding = 0;                // 0.11.0, host: enemies idx 1..riding ride a skyline 4 s of every 8
   std::string rail_piece;        // 0.13.0, either: the rail piece our player rides (with --rail)
+  bool rail_drop = false;        // 0.14.0, either: real skyline physics values and the drop (with --rail)
   int possess = 0;               // 0.13.0, join: seconds after the first owned enemy, possess it
   std::string turret_path;       // 0.13.0, either: our placed turret
   int turret_hit = 0;            // 0.13.0, either: seconds between our player's hits on it
@@ -767,6 +774,7 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--rail") && i + 1 < argc) rail = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--riding") && i + 1 < argc) riding = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--rail-piece") && i + 1 < argc) rail_piece = argv[++i];
+    else if (!std::strcmp(argv[i], "--rail-drop")) rail_drop = true;
     else if (!std::strcmp(argv[i], "--possess") && i + 1 < argc) possess = std::max(0, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--turret") && i + 1 < argc) turret_path = argv[++i];
     else if (!std::strcmp(argv[i], "--turret-hit") && i + 1 < argc) turret_hit = std::max(0, std::atoi(argv[++i]));
@@ -1757,6 +1765,9 @@ int main(int argc, char** argv) {
     // 0.11.0 --rail: 3 s standing (PHYS_Walking), `rail` s on a skyline 250 units up (kMoveRail;
     // the physics a real skyline ride reads is not known yet, so 255 = not read), then 1 s falling
     // back down (kMoveAir, PHYS_Falling), again.
+    // 0.14.0 --rail-drop: the values CL 29795's EPhysics has (seen in game 2026-12-14, M37-M39):
+    // 16 PHYS_XTBar while riding, 17 PHYS_XTBarToGround for the first 0.5 s of the fall (the
+    // drop: the watcher's stand-in plays the dismount clip), then 2.
     if (rail > 0) {
       namespace p = net::proto;
       const float cycle = 4.0f + static_cast<float>(rail);
@@ -1764,7 +1775,7 @@ int main(int argc, char** argv) {
       if (u < 3.0f) {
         s.physics = 1;
       } else if (u < 3.0f + static_cast<float>(rail)) {
-        s.physics = 255;
+        s.physics = rail_drop ? 16 : 255;
         s.move = p::kMoveRail;
         s.loc[2] += 250.0f;
         if (!rail_piece.empty()) {  // 0.13.0 --rail-piece: the spot on the rail
@@ -1777,7 +1788,7 @@ int main(int argc, char** argv) {
           s.rail_point[2] = s.loc[2] + 90.0f;
         }
       } else {
-        s.physics = 2;
+        s.physics = rail_drop && u < 3.5f + static_cast<float>(rail) ? 17 : 2;
         s.move = p::kMoveAir;
         s.loc[2] += 250.0f * (cycle - u);
       }
@@ -1785,6 +1796,7 @@ int main(int argc, char** argv) {
     {  // 0.11.0: the other player's move changes (skyline, air, ground)
       const net::Status sm = net::GetStatus();
       const int now_move = sm.has_remote && sm.remote.has_pawn ? sm.remote.move : -1;
+      static unsigned air_physics = 255;  // 0.14.0: the physics value last printed in the air
       if (now_move != remote_move && now_move >= 0) {
         namespace p = net::proto;
         const char* what = (now_move & p::kMoveRail)   ? "rides a skyline"
@@ -1793,6 +1805,12 @@ int main(int argc, char** argv) {
                                                        : "is on the ground";
         std::printf("move   the other player %s%s (physics %u)\n", what,
                     (now_move & p::kMoveCrouched) ? ", crouched" : "", static_cast<unsigned>(sm.remote.physics));
+        air_physics = sm.remote.physics;
+      } else if (now_move >= 0 && (now_move & net::proto::kMoveAir) && sm.remote.physics != air_physics) {
+        // 0.14.0: still in the air with another physics value (the drop, 17 PHYS_XTBarToGround,
+        // turning into a plain fall, 2).
+        air_physics = sm.remote.physics;
+        std::printf("move   the other player is still in the air (physics %u)\n", air_physics);
       }
       remote_move = now_move;
       // 0.13.0: the other player's spot on a skyline (protocol 11), when the piece changes and

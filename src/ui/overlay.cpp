@@ -253,6 +253,7 @@ void DrawSideSection() {
     if (!ps.rail.empty())
       ImGui::TextDisabled("  Skyline: %s  |  frames exact %u, smoothed %u", ps.rail.c_str(), ps.rail_exact_frames,
                           ps.rail_smoothed_frames);
+    if (!ps.ride.empty()) ImGui::TextDisabled("  Skyline clip: %s", ps.ride.c_str());
   }
 
   // Money.

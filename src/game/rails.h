@@ -251,4 +251,206 @@ class RailTrack {
   int n_ = 0;
 };
 
+// ---- 0.14.0: the skyline clips (open question 12, second half) -------------------------------
+// Which clip the stand-in's body shows around a skyline or hook, from the pose PoseFilter gives
+// and what else the receiver knows (no protocol change: State.physics, move and rail_speed).
+// The body has one full-body AnimNodeSequence and no additive layer, so this picks ONE clip:
+//  - Into Hang: a one-shot latch (TBar_LatchAndSwing_Hard after a fall of kHardFallMs or more,
+//    else _Light; Hard falls back to Light), then the steady hang.
+//  - Steady Hang: on a hook, or slower than kRideOff..kRideOn (hysteresis), Tbar_StoppedIdle;
+//    riding faster, "Ride": one held frame of the 9-frame strip Tbar_Lean_Poses, picked from the
+//    smoothed turn rate of the stand-in's travel direction (middle frame when straight). Which
+//    end of the strip leans left is not known: `lean` -1 mirrors the choice, 0 never leans.
+//  - Out of Hang to the ground, or with the drop physics (PHYS_XTBarToGround) seen in the last
+//    kDropRecentMs: a one-shot TBar_DismountBase, then the plain fall (or the gait). Out of Hang
+//    into a plain fall (a jump rail -> rail or rail -> hook): the TBarToTBar fall loop for the
+//    whole time in the air, instead of the plain fall.
+//  - A one-shot ends at its length (SetLength with the real one once played), or at once when
+//    the pose no longer fits it (a latch needs Hang, a dismount anything but Hang).
+//  - A clip the caller cannot play is reported with Fail() and never chosen again: Ride falls
+//    back to the hang idle, RailFall to the plain fall, a latch or dismount is skipped, and
+//    without a hang or fall clip the result is None (the gait, as in 0.13.0).
+enum class Ride : uint8_t { None, Hang, Ride, MountLight, MountHard, Dismount, RailFall, Fall, kCount };
+
+inline const char* RideName(Ride r) {
+  switch (r) {
+    case Ride::Hang: return "hang (stopped idle)";
+    case Ride::Ride: return "riding (lean pose)";
+    case Ride::MountLight: return "latch on (light)";
+    case Ride::MountHard: return "latch on (hard)";
+    case Ride::Dismount: return "dismount";
+    case Ride::RailFall: return "rail-to-rail fall";
+    case Ride::Fall: return "fall";
+    default: return "gait";
+  }
+}
+
+constexpr uint32_t RideBit(Ride r) { return 1u << static_cast<unsigned>(r); }
+constexpr uint32_t kRideAll = (1u << static_cast<unsigned>(Ride::kCount)) - 2u;  // all but None
+// What [Puppet] RailClips=0 leaves: the 0.13.0 clips (hang idle, fall) and the lean.
+constexpr uint32_t kRideClips013 = RideBit(Ride::Hang) | RideBit(Ride::Fall) | RideBit(Ride::Ride);
+
+inline bool IsMount(Ride r) { return r == Ride::MountLight || r == Ride::MountHard; }
+inline bool IsOneShot(Ride r) { return IsMount(r) || r == Ride::Dismount; }
+
+struct RideIn {
+  Pose pose = Pose::Ground;  // from PoseFilter
+  bool drop = false;         // the other player's physics is the drop (PHYS_XTBarToGround) now
+  bool hook = false;         // hangs from a freight hook (kMoveHook)
+  float rail_speed = 0;      // CurrentPathInfo.Speed as sent (sign ignored; 0 = not sent)
+  float vel[2] = {};         // the stand-in's smoothed ground velocity, units/s
+  uint32_t now = 0;          // ms
+};
+
+struct RideOut {
+  Ride clip = Ride::None;
+  int frame = -1;      // Ride: the frame of the lean strip (0..kLeanFrames-1)
+  bool start = false;  // a one-shot starts now (play it from its start even if it is shown)
+};
+
+class RideAnim {
+ public:
+  static constexpr uint32_t kHardFallMs = 1000;   // a fall at least this long latches hard
+  static constexpr uint32_t kDropRecentMs = 400;  // the drop physics this recent: a dismount
+  static constexpr float kRideOn = 150.f, kRideOff = 80.f;  // units/s
+  static constexpr int kLeanFrames = 9;
+  static constexpr float kLeanFullDegS = 45.f;   // this turn rate (deg/s) leans fully
+  static constexpr float kTurnTauMs = 250.f;     // smoothing of the turn rate
+  static constexpr float kMinHeadingSpeed = 50.f;  // slower: the travel direction means nothing
+  static constexpr float kFrameHyst = 0.6f;      // frames: a new frame only past this
+
+  // Which clips the caller can play (RideBit mask; the caller's switches and what resolved).
+  void SetAvailable(uint32_t mask) { avail_ = mask; }
+  // [Puppet] RideLean: 1, -1 (mirrored), 0 (no lean: the hang idle while riding).
+  void SetLean(int lean) { lean_ = lean > 0 ? 1 : lean < 0 ? -1 : 0; }
+  // The real length of a one-shot clip (ms), read after it played.
+  void SetLength(Ride r, uint32_t ms) {
+    if (IsOneShot(r) && ms >= 30 && ms <= 10000) len_[static_cast<int>(r)] = ms;
+  }
+  // `r` did not play on this body: never chosen again (until Reset).
+  void Fail(Ride r) {
+    bad_ |= RideBit(r);
+    if (shot_ == r) shot_ = Ride::None;
+  }
+  bool Usable(Ride r) const { return r != Ride::None && (avail_ & RideBit(r)) && !(bad_ & RideBit(r)); }
+  uint32_t Length(Ride r) const { return len_[static_cast<int>(r)]; }
+  float TurnRate() const { return turn_; }  // deg/s, + = yaw growing
+  void Reset() { *this = RideAnim{}; }
+
+  RideOut Step(const RideIn& in) {
+    const uint32_t now = in.now;
+    const uint32_t dt = has_last_ ? now - last_now_ : 0;
+    has_last_ = true;
+    last_now_ = now;
+    Turn(in.vel, dt);
+    if (in.drop) {
+      drop_seen_ = true;
+      drop_ms_ = now;
+    }
+    const bool drop_recent = drop_seen_ && now - drop_ms_ <= kDropRecentMs;
+    if (in.pose != last_pose_) {
+      if (in.pose == Pose::Hang) {
+        rail_fall_ = false;
+        const bool long_fall = last_pose_ == Pose::Fall && now - fall_since_ >= kHardFallMs;
+        Start(long_fall && Usable(Ride::MountHard) ? Ride::MountHard : Ride::MountLight, now);
+      } else if (last_pose_ == Pose::Hang) {
+        rail_fall_ = false;
+        if (in.pose == Pose::Ground || drop_recent) Start(Ride::Dismount, now);
+        else rail_fall_ = true;  // a jump to another rail or a hook
+      } else {
+        rail_fall_ = false;  // ground <-> air: a plain jump or a landing
+      }
+      if (in.pose == Pose::Fall) fall_since_ = now;
+      last_pose_ = in.pose;
+    }
+    if (in.pose == Pose::Fall && in.drop) rail_fall_ = false;  // the drop goes to the ground
+    if (in.pose != Pose::Hang) riding_ = false;
+    RideOut out;
+    if (shot_ != Ride::None) {
+      const bool fits = IsMount(shot_) ? in.pose == Pose::Hang : in.pose != Pose::Hang;
+      if (fits && Usable(shot_) && now - shot_start_ < Length(shot_)) {
+        out.clip = shot_;
+        out.start = shot_new_;
+        shot_new_ = false;
+        frame_ = -1;
+        return out;
+      }
+      shot_ = Ride::None;
+    }
+    switch (in.pose) {
+      case Pose::Hang: {
+        const float rail = std::isfinite(in.rail_speed) ? std::fabs(in.rail_speed) : 0.f;
+        const float speed = std::max(rail, std::hypot(in.vel[0], in.vel[1]));
+        riding_ = !in.hook && speed > (riding_ ? kRideOff : kRideOn);
+        if (riding_ && lean_ != 0 && Usable(Ride::Ride)) {
+          out.clip = Ride::Ride;
+          out.frame = LeanFrame();
+          return out;
+        }
+        if (Usable(Ride::Hang)) out.clip = Ride::Hang;
+        break;
+      }
+      case Pose::Fall:
+        out.clip = rail_fall_ && Usable(Ride::RailFall) ? Ride::RailFall : Usable(Ride::Fall) ? Ride::Fall : Ride::None;
+        break;
+      default:
+        break;
+    }
+    frame_ = -1;
+    return out;
+  }
+
+ private:
+  void Start(Ride r, uint32_t now) {
+    shot_ = Ride::None;
+    if (!Usable(r)) return;  // skipped
+    shot_ = r;
+    shot_start_ = now;
+    shot_new_ = true;
+  }
+
+  // The smoothed turn rate of the travel direction.
+  void Turn(const float vel[2], uint32_t dt) {
+    const float speed = std::hypot(vel[0], vel[1]);
+    const float k = dt > 0 ? 1.f - std::exp(-static_cast<float>(dt) / kTurnTauMs) : 0.f;
+    if (!(speed >= kMinHeadingSpeed)) {  // standing (or NaN): no direction, the lean fades
+      heading_ok_ = false;
+      turn_ += (0.f - turn_) * k;
+      return;
+    }
+    const float h = std::atan2(vel[1], vel[0]) * kDeg;
+    if (heading_ok_ && dt > 0 && dt <= 500) {  // after a stall: a new start, no rate
+      float dh = h - heading_;
+      while (dh > 180.f) dh -= 360.f;
+      while (dh < -180.f) dh += 360.f;
+      const float rate = std::clamp(dh * 1000.f / static_cast<float>(dt), -360.f, 360.f);
+      turn_ += (rate - turn_) * k;
+    }
+    heading_ = h;
+    heading_ok_ = true;
+  }
+
+  int LeanFrame() {
+    const float mid = static_cast<float>(kLeanFrames - 1) / 2.f;
+    const float f = mid + std::clamp(turn_ / kLeanFullDegS, -1.f, 1.f) * mid * static_cast<float>(lean_);
+    if (frame_ < 0 || std::fabs(f - static_cast<float>(frame_)) > kFrameHyst)
+      frame_ = std::clamp(static_cast<int>(std::lround(f)), 0, kLeanFrames - 1);
+    return frame_;
+  }
+
+  static constexpr float kDeg = 57.2957795f;
+  uint32_t avail_ = kRideAll, bad_ = 0;
+  int lean_ = 1;
+  uint32_t len_[static_cast<int>(Ride::kCount)] = {0, 0, 0, 1067, 2400, 467, 0, 0};
+  Pose last_pose_ = Pose::Ground;
+  uint32_t fall_since_ = 0, drop_ms_ = 0, last_now_ = 0;
+  bool drop_seen_ = false, has_last_ = false, rail_fall_ = false, riding_ = false;
+  Ride shot_ = Ride::None;
+  uint32_t shot_start_ = 0;
+  bool shot_new_ = false;
+  bool heading_ok_ = false;
+  float heading_ = 0, turn_ = 0;
+  int frame_ = -1;
+};
+
 }  // namespace it::game::rails

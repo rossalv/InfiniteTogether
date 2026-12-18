@@ -48,6 +48,7 @@ UNIT_TESTS=(
   "tests/foe_test.cpp"
   "tests/liz_test.cpp"
   "tests/rails_test.cpp"
+  "tests/ride_test.cpp"
   "tests/copy_test.cpp"
   "tests/ready_test.cpp"
   "tests/turrets_test.cpp"

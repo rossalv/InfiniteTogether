@@ -177,6 +177,13 @@ target_compile_options(rails_test PRIVATE /W4 /permissive- /utf-8)
 add_test(NAME rails COMMAND rails_test)
 set_tests_properties(rails PROPERTIES TIMEOUT 10)
 
+# 0.14.0: the skyline clips (game/rails.h RideAnim).
+add_executable(ride_test tests/ride_test.cpp)
+target_include_directories(ride_test PRIVATE src)
+target_compile_options(ride_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME ride COMMAND ride_test)
+set_tests_properties(ride PROPERTIES TIMEOUT 10)
+
 add_executable(turrets_test tests/turrets_test.cpp)
 target_include_directories(turrets_test PRIVATE src)
 target_compile_options(turrets_test PRIVATE /W4 /permissive- /utf-8)

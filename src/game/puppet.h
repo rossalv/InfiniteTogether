@@ -55,6 +55,9 @@ struct Status {
   // follows the smoothed position instead); "" = not on a skyline.
   std::string rail;
   uint32_t rail_exact_frames = 0, rail_smoothed_frames = 0;
+  // 0.14.0: the skyline clip on the stand-in now (latch, hang idle, lean frame, dismount, falls;
+  // game/rails.h RideAnim); "" = none (it walks or stands).
+  std::string ride;
 };
 Status GetStatus();
 

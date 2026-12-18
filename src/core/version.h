@@ -6,7 +6,7 @@ inline constexpr const char* kModName = "InfiniteTogether";
 // At most 96 characters (net::proto::kMaxStr): Hello carries it, and a longer one arrives cut
 // short, so two equal builds warned "Peer runs mod ..." at every connect (Ross's PC, 2026-12-15).
 inline constexpr const char* kModVersion =
-    "0.13.0 (1.0 candidate: turrets, possession by the joiner, exact skyline spot, fix list)";
+    "0.14.0 (1.0 candidate: skyline latch, dismount and lean clips on the other player)";
 
 // The exact BioShockInfinite.exe this build was verified against.
 // Legacy Edition, Steam build 26635214, Changelist 29795, built 2026-11-12.

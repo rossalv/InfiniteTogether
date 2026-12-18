@@ -80,6 +80,8 @@
 #              and fires again when the host's comes back; the host's never holds its fire
 #   railspot   0.13.0: the host rides a skyline with a rail piece (--rail-piece): the join gets the
 #              piece, the distance, the speed and the hang under the rail, and when it is off
+#   skyclips   0.14.0: the host rides with the real physics values (--rail-drop): the join sees
+#              16 on the rail, 17 for the drop, 2 in the fall and 1 on the ground, in that order
 #
 # Environment: IT_PAIR_ARCH (i686 = the game's bitness, default; or x86_64), IT_PAIR_PORT
 # (default 7777), FAKEPEER (a fakepeer.exe to use; default: the one check.sh fakepeer builds,
@@ -90,7 +92,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 SCENARIOS=(connect wave ownership restart death request hostrequest gait nogait section player wavewait
            actions money moneymatch moneysep lobby going ask play waveready reject
-           resume resumekill hostdrop repeat leave full allies liz skyline possess turret railspot)
+           resume resumekill hostdrop repeat leave full allies liz skyline possess turret railspot skyclips)
 ARCH="${IT_PAIR_ARCH:-i686}"
 PORT="${IT_PAIR_PORT:-7777}"
 FP="${FAKEPEER:-$OUT/fakepeer/$ARCH/fakepeer.exe}"
@@ -293,6 +295,26 @@ sc_railspot() {
   expect_num "join: rail spot lines while riding" "$(cnt "$J" "^rail   the other player rides $rp")" -ge 3
   expect "$J" '^rail   the other player is off the rail piece$' "join: the host gets off"
   expect_none "$H" '^rail   the other player rides' "host: the join sends no rail piece (none given)"
+}
+
+sc_skyclips() {
+  # The host rides 3 s with the real physics values (--rail-drop): 16 on the rail, 17 for the drop,
+  # then 2, then 1 on the ground. What the watcher's stand-in plays is game-side (puppet.cpp,
+  # rails.h RideAnim, tested in rails_test); this checks that the values it judges by arrive.
+  run_pair 20 16 --rail 3 --rail-drop -- || return 0
+  expect_rc 0 0
+  expect "$J" '^move   the other player rides a skyline \(physics 16\)$' "join: the host rides (PHYS_XTBar)"
+  expect "$J" '^move   the other player is in the air \(physics 17\)$' "join: the host drops (PHYS_XTBarToGround)"
+  expect "$J" '^move   the other player is still in the air \(physics 2\)$' "join: the drop turns into a fall"
+  expect "$J" '^move   the other player is on the ground \(physics 1\)$' "join: the host lands"
+  expect_none "$J" 'physics 255' "join: every value read (none is 'not read')"
+  local r a f g
+  r=$(grep -nE '^move   the other player rides a skyline' "$J" | head -n1 | cut -d: -f1)
+  a=$(awk -v r="${r:-0}" 'NR > r && /^move   the other player is in the air \(physics 17\)/ {print NR; exit}' "$J")
+  f=$(awk -v r="${a:-0}" 'NR > r && /^move   the other player is still in the air \(physics 2\)/ {print NR; exit}' "$J")
+  g=$(awk -v r="${f:-0}" 'NR > r && /^move   the other player is on the ground/ {print NR; exit}' "$J")
+  expect_num "join: rail ($r), drop ($a), fall ($f), ground ($g) in order" \
+    "$(( ${r:-0} > 0 && ${r:-0} < ${a:-0} && ${a:-0} < ${f:-0} && ${f:-0} < ${g:-0} ? 1 : 0 ))" -eq 1
 }
 
 sc_allies() {
