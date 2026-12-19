@@ -110,10 +110,11 @@ int main() {
     CHECK(o.clip == Ride::Dismount && o.start);
     CHECK(g.Step(In(Pose::Ground, t += 500)).clip == Ride::None);  // over: the gait
   }
-  {  // A jump from rail to rail: the TBarToTBar fall for the whole air time, then a latch.
+  {  // A jump from rail to rail: the TBarToTBar fall for the whole air time, then a latch. Only
+     // once this player's game has shown the drop value (so a fall without it is no drop).
     RA m;
     uint32_t t = 0;
-    m.Step(In(Pose::Hang, t));
+    m.Step(In(Pose::Hang, t, 0, 0, 0, true));  // an earlier drop: this game reports PHYS_XTBarToGround
     m.Step(In(Pose::Hang, t += 2000, 900));
     CHECK(m.Step(In(Pose::Fall, t += 16)).clip == Ride::RailFall);
     CHECK(m.Step(In(Pose::Fall, t += 800)).clip == Ride::RailFall);
@@ -122,13 +123,13 @@ int main() {
     RA n;
     n.SetAvailable(rails::kRideAll & ~rails::RideBit(Ride::RailFall));
     t = 0;
-    n.Step(In(Pose::Hang, t));
+    n.Step(In(Pose::Hang, t, 0, 0, 0, true));
     n.Step(In(Pose::Hang, t += 2000));
     CHECK(n.Step(In(Pose::Fall, t += 16)).clip == Ride::Fall);
     // A drop showing up in the air turns the rail fall into the plain one.
     RA d;
     t = 0;
-    d.Step(In(Pose::Hang, t));
+    d.Step(In(Pose::Hang, t, 0, 0, 0, true));
     d.Step(In(Pose::Hang, t += 2000));
     CHECK(d.Step(In(Pose::Fall, t += 16)).clip == Ride::RailFall);
     CHECK(d.Step(In(Pose::Fall, t += 16, 0, 0, 0, true)).clip == Ride::Fall);
@@ -138,12 +139,35 @@ int main() {
     j.Step(In(Pose::Ground, t));
     CHECK(j.Step(In(Pose::Fall, t += 16)).clip == Ride::Fall);
   }
+  {  // The game never showed the drop value (the 2026-12-14 run: a hook drop read 16 -> 2 -> 1):
+     // leaving a rail into the air is a drop, not a jump to another rail: dismount, plain fall.
+    RA m;
+    uint32_t t = 0;
+    m.Step(In(Pose::Hang, t));
+    m.Step(In(Pose::Hang, t += 2000, 900));
+    rails::RideOut o = m.Step(In(Pose::Fall, t += 16));
+    CHECK(o.clip == Ride::Dismount && o.start);
+    CHECK(m.Step(In(Pose::Fall, t += 600)).clip == Ride::Fall);
+    CHECK(m.Step(In(Pose::Ground, t += 500)).clip == Ride::None);
+    // Off a hook: the same, even once the drop value was seen (a hook drop reads 2).
+    RA h;
+    t = 0;
+    h.Step(In(Pose::Hang, t, 0, 0, 0, true, true));
+    h.Step(In(Pose::Hang, t += 2000, 0, 0, 0, false, true));
+    o = h.Step(In(Pose::Fall, t += 16));
+    CHECK(o.clip == Ride::Dismount && o.start);
+    CHECK(h.Step(In(Pose::Fall, t += 600)).clip == Ride::Fall);
+    // From a hook back onto a rail, then off the rail: the rail fall again.
+    CHECK(h.Step(In(Pose::Hang, t += 16)).clip == Ride::MountLight);
+    h.Step(In(Pose::Hang, t += 2000, 900));
+    CHECK(h.Step(In(Pose::Fall, t += 16)).clip == Ride::RailFall);
+  }
   {  // One-shots are cut when the pose no longer fits.
     RA m;
     uint32_t t = 0;
     m.Step(In(Pose::Ground, t));
     CHECK(m.Step(In(Pose::Hang, t += 16)).clip == Ride::MountLight);
-    CHECK(m.Step(In(Pose::Fall, t += 200)).clip == Ride::RailFall);  // off again at once
+    CHECK(m.Step(In(Pose::Fall, t += 200)).clip == Ride::Dismount);  // the latch is cut at once
     RA d;
     t = 0;
     d.Step(In(Pose::Hang, t));
@@ -165,7 +189,7 @@ int main() {
   {  // Failures fall back: Ride -> Hang -> gait; RailFall -> Fall -> gait; one-shots skipped.
     RA m;
     uint32_t t = 0;
-    m.Step(In(Pose::Hang, t));
+    m.Step(In(Pose::Hang, t, 0, 0, 0, true));  // the drop value seen once: a rail fall is possible
     t += 3000;
     CHECK(m.Step(In(Pose::Hang, t += 16, 900)).clip == Ride::Ride);
     m.Fail(Ride::Ride);

@@ -262,9 +262,11 @@ class RailTrack {
 //    smoothed turn rate of the stand-in's travel direction (middle frame when straight). Which
 //    end of the strip leans left is not known: `lean` -1 mirrors the choice, 0 never leans.
 //  - Out of Hang to the ground, or with the drop physics (PHYS_XTBarToGround) seen in the last
-//    kDropRecentMs: a one-shot TBar_DismountBase, then the plain fall (or the gait). Out of Hang
-//    into a plain fall (a jump rail -> rail or rail -> hook): the TBarToTBar fall loop for the
-//    whole time in the air, instead of the plain fall.
+//    kDropRecentMs, or into the air off a hook, or before this player's game ever showed the
+//    drop value: a one-shot TBar_DismountBase, then the plain fall (or the gait). The 2026-12-14
+//    run read a hook drop as 16 -> 2 -> 1 (no 17), so a fall without the drop value only means a
+//    jump rail -> rail or rail -> hook once that game has shown the value for a real drop: then
+//    the TBarToTBar fall loop for the whole time in the air, instead of the plain fall.
 //  - A one-shot ends at its length (SetLength with the real one once played), or at once when
 //    the pose no longer fits it (a latch needs Hang, a dismount anything but Hang).
 //  - A clip the caller cannot play is reported with Fail() and never chosen again: Ride falls
@@ -355,8 +357,12 @@ class RideAnim {
         Start(long_fall && Usable(Ride::MountHard) ? Ride::MountHard : Ride::MountLight, now);
       } else if (last_pose_ == Pose::Hang) {
         rail_fall_ = false;
-        if (in.pose == Pose::Ground || drop_recent) Start(Ride::Dismount, now);
-        else rail_fall_ = true;  // a jump to another rail or a hook
+        // A jump to another rail only when this player's game has shown the drop value before
+        // (so a fall without it is not a drop) and the hang was not a hook: the 2026-12-14 run
+        // read a hook drop as 16 -> 2 -> 1, never 17. Otherwise leaving into the air is a drop.
+        const bool rail_jump = in.pose == Pose::Fall && !drop_recent && drop_seen_ && !hook_;
+        if (rail_jump) rail_fall_ = true;
+        else Start(Ride::Dismount, now);
       } else {
         rail_fall_ = false;  // ground <-> air: a plain jump or a landing
       }
@@ -364,6 +370,7 @@ class RideAnim {
       last_pose_ = in.pose;
     }
     if (in.pose == Pose::Fall && in.drop) rail_fall_ = false;  // the drop goes to the ground
+    if (in.pose == Pose::Hang) hook_ = in.hook;                 // what it hangs from, for leaving it
     if (in.pose != Pose::Hang) riding_ = false;
     RideOut out;
     if (shot_ != Ride::None) {
@@ -444,7 +451,7 @@ class RideAnim {
   uint32_t len_[static_cast<int>(Ride::kCount)] = {0, 0, 0, 1067, 2400, 467, 0, 0};
   Pose last_pose_ = Pose::Ground;
   uint32_t fall_since_ = 0, drop_ms_ = 0, last_now_ = 0;
-  bool drop_seen_ = false, has_last_ = false, rail_fall_ = false, riding_ = false;
+  bool drop_seen_ = false, has_last_ = false, rail_fall_ = false, riding_ = false, hook_ = false;
   Ride shot_ = Ride::None;
   uint32_t shot_start_ = 0;
   bool shot_new_ = false;

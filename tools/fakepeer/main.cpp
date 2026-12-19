@@ -1768,7 +1768,8 @@ int main(int argc, char** argv) {
     // 0.11.0 --rail: 3 s standing (PHYS_Walking), `rail` s on a skyline 250 units up (kMoveRail;
     // the physics a real skyline ride reads is not known yet, so 255 = not read), then 1 s falling
     // back down (kMoveAir, PHYS_Falling), again.
-    // 0.14.0 --rail-drop: the values CL 29795's EPhysics has (seen in game 2026-12-14, M37-M39):
+    // 0.14.0 --rail-drop: the values CL 29795's EPhysics has (2026-12-14, M37-M39: the enum list
+    // read in game, and 16 seen on a hook; 17 itself was never seen, a hook drop read 2):
     // 16 PHYS_XTBar while riding, 17 PHYS_XTBarToGround for the first 0.5 s of the fall (the
     // drop: the watcher's stand-in plays the dismount clip), then 2.
     if (rail > 0) {

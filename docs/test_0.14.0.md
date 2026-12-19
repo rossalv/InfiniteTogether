@@ -18,10 +18,12 @@ What is new (code: `game/rails.h` `RideAnim`, unit test `tests/ride_test.cpp`; `
   faster than about 150 units/s, it holds one frame of `Tbar_Lean_Poses` (9 frames), picked from
   how fast its path turns: the middle frame when straight, an end frame in a tight curve.
   **Which end leans left is not known.**
-- **Getting off.** A drop to the ground (`PHYS_XTBarToGround`), or landing straight from the
-  rail, plays `TBar_DismountBase` once (0.47 s), then the fall or the walk. A jump from one rail
-  to another (or to a hook) shows `TBarToTBar_Fall_Controlled_Base` for the whole time in the
-  air, instead of the plain fall.
+- **Getting off.** A drop to the ground (`PHYS_XTBarToGround`), landing straight from the rail,
+  dropping off a hook, or any jump off before the watched game has ever logged the drop value
+  (17) plays `TBar_DismountBase` once (0.47 s), then the fall or the walk. (0.14.1: the
+  2026-12-14 run read a hook drop as 16 -> 2 -> 1, with no 17.) Only once a real drop has shown
+  17 does a jump from one rail to another (or to a hook) show `TBarToTBar_Fall_Controlled_Base`
+  for the whole time in the air, instead of the plain fall.
 - Any clip that does not play on the stand-in is dropped for that stand-in (log `the skyline clip
   ... did not play`), and a simpler one is used: lean -> hang, rail fall -> fall, no latch or
   dismount.
@@ -69,6 +71,9 @@ Set-up as in docs/test_0.13.0.md Part 0 (copy 1 hosts, copy 2 joins, both in the
     only `PHYS_Falling` (2). Say which: it decides whether the dismount can show for a drop.
 12. If the Zeal has two skylines close together: jump from one to the other in copy 2. **Note:**
     copy 1 shows the arms-up rail-to-rail fall (`rail-to-rail fall`) in the air, then a latch.
+    This needs step 11 to have shown 17 first (in the same session): if copy 2 only ever logs 2,
+    copy 1 shows `dismount`, then `fall`, then the latch instead (0.14.1). Also note copy 2's
+    `Player: physics ...` lines during the jump: whether it goes through 2 at all, or stays 16.
 13. Copy both logs to `dist\test-0.14.0\`. Put the inis back.
 
 ## What to send back
