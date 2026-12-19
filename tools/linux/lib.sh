@@ -94,7 +94,12 @@ wine_ready() {  # sets up the prefix once; returns 1 (with a reason on stdout) i
   fi
   if [[ ! -f "$WINEPREFIX/system.reg" ]]; then
     say "creating wine prefix $WINEPREFIX (first run, ~10 s)"
-    timeout 300 wine wineboot -i >"$OUT/wineboot.log" 2>&1 ||
+    # Debian's `wine wineboot` makes a 32-bit-only prefix (#arch=win32), in which the x86_64
+    # fakepeer fails with "Bad EXE format". With the 64-bit loader installed, make it win64:
+    # that prefix runs the i686 and the x86_64 programs.
+    local arch="${WINEARCH:-}"
+    if [[ -z "$arch" ]] && { command -v wine64 >/dev/null || [[ -x /usr/lib/wine/wine64 ]]; }; then arch=win64; fi
+    env ${arch:+WINEARCH="$arch"} timeout 300 wine wineboot -i >"$OUT/wineboot.log" 2>&1 ||
       { say "wineboot failed, see $OUT/wineboot.log"; return 1; }
   fi
   WINE_READY=yes
