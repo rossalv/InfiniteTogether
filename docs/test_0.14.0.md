@@ -13,7 +13,10 @@ value 17 now shows the dismount and the plain fall, not the arms-up rail-to-rail
 (2) The other player shooting and then jumping or falling no longer loses the stand-in's fall
 clip for good (step 11b). (3) **The lean is off by default** (`RideLean=0`: the hang idle while
 riding): in the first F1 run (0.14.0) the end frame of the lean strip hung the body almost
-horizontal. With `RideLean=1` it only uses the middle three frames (4 to 6 of 9; step 5).
+horizontal. With `RideLean=1` it only uses the middle three frames (4 to 6 of 9), but those are
+far over too (2026-12-19), so `RideLean` is experimental and known bad (step 5: done).
+**In game 2026-12-19 (0.14.1, 2718567, MSVC 0 warnings, ctest 18/18):** F1 with the defaults
+matched step 4 (latch, upright hang, dismount, fall, walk every 8 s, no `did not play`).
 (4) The 3 MSVC warnings of the 0.14.0 build are fixed. The install line says
 `InfiniteTogether 0.14.1 (developer build)`.
 
@@ -40,9 +43,13 @@ What is new (code: `game/rails.h` `RideAnim`, unit test `tests/ride_test.cpp`; `
   dismount.
 
 Switches in `InfiniteTogether.ini`, section `[Puppet]` (they take effect at the next game start):
-- `RailClips=0`: no latch, no dismount, no rail-to-rail fall (the 0.13.0 clips only).
-- `RideLean=0` (default since 0.14.1): no lean, the hang idle while riding. `RideLean=1`: lean in
-  curves; `RideLean=-1`: lean the other way round.
+- `RailClips=0`: no latch, no dismount, no rail-to-rail fall. It does not touch the lean, which
+  only `RideLean` switches (seen 2026-12-19: 0.14.0 with RailClips=0 still showed `riding (lean
+  pose)`, because 0.14.0's default was RideLean=1; with 0.14.1's default the result is the 0.13.0
+  hang and fall).
+- `RideLean=0` (default since 0.14.1): no lean, the hang idle while riding. **`RideLean=1`/`-1`
+  are experimental and known bad** (2026-12-19, in game: every frame of the strip tried, the
+  middle ones included, tips the body 45 to 90 degrees; see step 5). Leave them off.
 - `RideLeanStep` (default 1) and `RideLeanMax` (default 1), with `RideLean` on: the frames used
   are 5 of 9 plus or minus up to `RideLeanMax` steps of `RideLeanStep` frames. 1/1 = frames 4 to 6
   (the middle row, if the strip is a 3 x 3 grid stored row by row); 3/1 = frames 2, 5, 8 (the
@@ -64,7 +71,12 @@ up while it walks its circle, then drops, falls and lands, and does that again e
    - `Puppet: skyline clip: hang (stopped idle)` while it rides (0.14.1: no lean by default):
      does it hang upright under the invisible bar?
    - `Puppet: skyline clip: dismount`: does it let go, then `fall`, then walk again?
-5. **The lean (the open question).** Set `[Puppet] RideLean=1`, restart, join again. The fake
+5. **Done 2026-12-19, result: no usable lean; skip this step.** 0.14.0: frame 9 of 9
+   (`RideLean=1`) hangs the body near horizontal, frame 1 (`RideLean=-1`) nearly upright with one
+   arm up, so the two ends are not mirror images. 0.14.1 `RideLean=1` (frames 4 to 6): one shot
+   near horizontal again, another tilted 45 degrees or more. The strip is no set of small leans
+   (most likely poses the game blends in at a low weight). The lean stays off. Kept for the
+   record, the step as it was: Set `[Puppet] RideLean=1`, restart, join again. The fake
    player circles turning **right** (seen from above, clockwise) at about 109 degrees a second,
    so the stand-in should lean **into** the circle, toward its middle. F8 > Player tab shows
    `Skyline clip: riding (lean pose), frame 6 of 9 (turning 109 deg/s)` or close.
@@ -81,15 +93,15 @@ up while it walks its circle, then drops, falls and lands, and does that again e
    Do the latch and the dismount clips move the body up or down a lot (a jump of half a body
    or more), or float beside the rail? Screenshots help.
 7. Set `[Puppet] RailClips=0`, restart, join again. **Note:** no latch and no dismount (the log
-   says `RailClips=0` at the start), the 0.13.0 hang and fall instead.
+   says `RailClips=0` at the start), the 0.13.0 hang and fall instead (and the hang while riding,
+   with `RideLean` left at 0). (0.14.0, 2026-12-19: no latch/dismount OK.)
 8. Put the ini back (`RailClips`, `RideLean`, `RideLeanStep` and `RideLeanMax` lines removed).
 
 ## Part F2. Two copies, a real skyline (10 min, in The O.P.S. Zeal)
 Set-up as in docs/test_0.13.0.md Part 0 (copy 1 hosts, copy 2 joins, both in the Zeal).
 9. In copy 2, jump onto a skyline from the deck and ride a full round. Watch in copy 1.
    **Note:** latch on (light; hard if copy 2 fell far onto it), then the hang idle while riding
-   (the default). If step 5 found a lean setting that looked right, put it in copy 1's ini and
-   ride again: does the stand-in lean into the curves, the same way as in step 5?
+   (the default, no lean).
 10. In copy 2, ride slowly to a stop if the rail allows it (or hang from a freight hook).
     **Note:** copy 1 shows the still hang (`Skyline clip: hang (stopped idle)`).
 11. In copy 2, jump from the skyline down to the deck. **Note:** copy 1 shows the dismount,
@@ -109,7 +121,6 @@ Set-up as in docs/test_0.13.0.md Part 0 (copy 1 hosts, copy 2 joins, both in the
 
 ## What to send back
 - For each step: matches / looks wrong (one line), and screenshots of anything odd.
-- Step 5 and 9: how far over frame 6 is, the lean direction and axis, and which of
-  `RideLean=-1`, `RideLeanStep=3`, `RideLeanMax=0` or no lean looked best.
+- Step 9: whether the hang under the rail looks right for a whole ride.
 - Step 6: how far the clips move the body from the rail, if they do.
 - Step 11: the physics values copy 2 logged for the jump down.

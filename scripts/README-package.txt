@@ -138,8 +138,8 @@ TROUBLESHOOTING: joiner gets "host unreachable, closed or timed out"
   walking can be switched back in InfiniteTogether.ini: [Puppet] ArmedPose=0 (and its head:
   HeadLook=0). Restart the game after a change there.
   The other player looks odd on a skyline: [Puppet] RailClips=0 turns off the latch-on,
-  dismount and rail-to-rail jump clips. The lean in curves is off by default; RideLean=1 (or
-  -1, the other way) turns on a small lean.
+  dismount and rail-to-rail jump clips. Leave RideLean at 0 (the default): RideLean=1/-1 is an
+  experiment that tips the other player far over on a skyline.
   Money looks wrong: F8 > Player tab > "separate" (the host's choice counts).
   "protocol version": the two PCs run different mod versions. Install the same zip on both.
   Logs: <game>\Binaries\Win32\InfiniteTogether.log on each PC.
