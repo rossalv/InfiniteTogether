@@ -48,7 +48,10 @@ set(_xwin_inc
 string(JOIN " " _xwin_inc_str ${_xwin_inc})
 # MSVC-like behaviour: report as a recent MSVC, keep the standard library's
 # version check quiet, and do not treat clang's own extra warnings as noise.
-set(_cl_flags "${_xwin_inc_str} -fms-compatibility-version=19.38 -Wno-unused-command-line-argument")
+# -Wshadow: MSVC /W4 reports a local hiding a local (C4456) or a global (C4459); clang-cl's /W4
+# does not, so without it those warnings only showed in the MSVC build (0.14.0). MSVC's C4706
+# (assignment in a condition, even in double parentheses) has no clang equivalent.
+set(_cl_flags "${_xwin_inc_str} -fms-compatibility-version=19.38 -Wno-unused-command-line-argument -Wshadow")
 # MinHook uses __stosb/__movsb, which MSVC declares implicitly.
 set(CMAKE_C_FLAGS_INIT   "${_cl_flags} /FIintrin.h")
 set(CMAKE_CXX_FLAGS_INIT "${_cl_flags} /EHsc")
