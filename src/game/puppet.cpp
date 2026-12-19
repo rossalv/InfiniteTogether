@@ -1254,8 +1254,8 @@ uint32_t RideMask() {
   uint32_t mask = 0;
   const bool skyline = obj::IsValid(g_ride_set.load());
   for (int i = 1; i < kRides; ++i) {
-    const auto r = static_cast<rails::Ride>(i);
-    if (g_ride_clip[i].load() > 0 && (skyline || InLocoSet(r))) mask |= rails::RideBit(r);
+    const auto ride = static_cast<rails::Ride>(i);  // not `r`: that is the global resolved-names struct
+    if (g_ride_clip[i].load() > 0 && (skyline || InLocoSet(ride))) mask |= rails::RideBit(ride);
   }
   return g_rail_clips ? mask : (mask & rails::kRideClips013);
 }
@@ -1428,7 +1428,8 @@ void Animate(Puppet& p, uint32_t now) {
   // A clip that fails is marked bad in RideAnim; ask again (each try leaves one clip less).
   bool held = false;
   for (int tries = 0; tries < kRides && ride.clip != rails::Ride::None; ++tries) {
-    if ((held = ShowRide(p, ride))) break;
+    held = ShowRide(p, ride);
+    if (held) break;
     if (a.ride.Usable(ride.clip)) break;  // not now (no slot, not resolved yet): the gait this frame
     ride = a.ride.Step(in);
   }

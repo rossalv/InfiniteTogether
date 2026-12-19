@@ -303,9 +303,10 @@ void Tick(const PlayerSnapshot& s) {
       // a tear's turret before the tear opens) may read 0 health without being destroyed, and
       // telling the other game "destroyed" then would silence a live one there.
       if (r.state.offset > 0) {
-        const uint8_t st = Field<uint8_t>(p, r.state);
-        e.state = st;
-        l.dead = st == kStateDead || (!(l.health > 0.f) && st != 0 && st != 1 && st != kStateDisabled);
+        const uint8_t state = Field<uint8_t>(p, r.state);
+        e.state = state;
+        l.dead = state == kStateDead ||
+                 (!(l.health > 0.f) && state != 0 && state != 1 && state != kStateDisabled);
         if (!l.dead && !(l.health > 0.f)) l.health = 0.f;  // not in play: no damage counted
       } else {
         l.dead = !(l.health > 0.f);
