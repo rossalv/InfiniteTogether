@@ -1273,6 +1273,10 @@ bool ShowRide(Puppet& p, const rails::RideOut& o) {
   const int32_t clip = g_ride_clip[static_cast<int>(o.clip)].load();
   const uintptr_t set = InLocoSet(o.clip) ? 0 : g_ride_set.load();
   if (clip <= 0 || (set && !obj::IsValid(set)) || (!set && !InLocoSet(o.clip)) || !obj::IsValid(a.node)) return false;
+  // The fall clip is only in the plain walking set: while the walking slot still holds the armed
+  // set (the swap back failed or has not happened), not now, and NOT marked bad (it would never
+  // be tried again on this stand-in).
+  if (InLocoSet(o.clip) && a.armed) return false;
   p.gear.clip = 0;  // a held pose ends any one-shot action clip
   if (set && !EnsureSet(p, set)) return false;  // no slot now: try again next frame
   core::crash::last = "puppet.pose";
@@ -1413,7 +1417,13 @@ void Animate(Puppet& p, uint32_t now) {
   }
   // 0.13.0: a gun in the hand walks and stands with the armed walking set (not under a held
   // pose: the fall clip is in the plain walking set, and a swap would restart the gait clip).
-  if (const bool want = WantArmed(p, pose) && ride.clip == rails::Ride::None; want != a.armed && !p.gear.clip)
+  // A one-shot gear clip (the aim pose after a shot, a reload) normally holds the swap off, but
+  // not for a skyline clip, which ends that gear clip anyway (ShowRide): the armed set has no
+  // fall clip (recon sets_data: GenMale_MG/PI_Locomotion_AnimSet lack
+  // Falling_Controlled_Base_untitled), so a jump right after a shot would otherwise find the
+  // armed set in the walking slot.
+  if (const bool want = WantArmed(p, pose) && ride.clip == rails::Ride::None;
+      want != a.armed && (!p.gear.clip || ride.clip != rails::Ride::None))
     SwapWalkSet(p, want);
   // A clip that fails is marked bad in RideAnim; ask again (each try leaves one clip less).
   bool held = false;
