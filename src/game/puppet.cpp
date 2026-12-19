@@ -266,9 +266,10 @@ std::atomic<int32_t> g_ride_clip[kRides] = {-1, -1, -1, -1, -1, -1, -1, -1};
 // by name at run time); -1 = not read.
 std::atomic<int> g_drop_physics{-1};
 // [Puppet] RailClips (latch, dismount, rail-to-rail fall; 0 = the 0.13.0 clips) and RideLean
-// (1 lean while riding, -1 the strip mirrored, 0 the stopped idle while riding).
+// (0, the 0.14.1 default: the stopped idle while riding; 1 lean; -1 the strip mirrored).
 std::atomic<bool> g_rail_clips{true};
-std::atomic<int> g_ride_lean{1};
+std::atomic<int> g_ride_lean{0};
+std::atomic<int> g_ride_lean_step{1}, g_ride_lean_max{1};  // 0.14.1: [Puppet] RideLeanStep, RideLeanMax
 static_assert(kRides == 8, "g_ride_clip's initialiser lists every rails::Ride");
 // 0.13.0, the armed pose (see ResolveArmed). [Puppet] ArmedPose, AimPoseMs.
 std::atomic<bool> g_armed_pose{true};
@@ -1405,6 +1406,7 @@ void Animate(Puppet& p, uint32_t now) {
   if (p.net) {
     a.ride.SetAvailable(RideMask());
     a.ride.SetLean(g_ride_lean);
+    a.ride.SetLeanRange(g_ride_lean_step, g_ride_lean_max);
     in.pose = pose;
     const int drop = g_drop_physics.load();
     in.drop = drop >= 0 && g_remote_physics == drop;
@@ -2775,11 +2777,19 @@ void Tick(const PlayerSnapshot& s) {
     // 0.14.0: the skyline clips. RideLean may be -1, which GetPrivateProfileInt does not return.
     g_rail_clips = GetPrivateProfileIntW(L"Puppet", L"RailClips", 1, core::paths::IniPath().c_str()) != 0;
     wchar_t lean[16] = {};
-    GetPrivateProfileStringW(L"Puppet", L"RideLean", L"1", lean, 16, core::paths::IniPath().c_str());
+    // 0.14.1: no lean by default (the hang idle while riding): in the game the 0.14.0 lean's end
+    // frame hung the body almost horizontal. RideLean=1/-1 turns it on, limited to the frames
+    // RideLeanStep/RideLeanMax allow (default 1/1: frames 3..5 of 0..8, see RideAnim::SetLeanRange).
+    GetPrivateProfileStringW(L"Puppet", L"RideLean", L"0", lean, 16, core::paths::IniPath().c_str());
     const long lean_v = std::wcstol(lean, nullptr, 10);
     g_ride_lean = lean_v > 0 ? 1 : lean_v < 0 ? -1 : 0;
-    LOG_INFO("Puppet: skyline clips: RailClips=%d (latch, dismount, rail-to-rail fall), RideLean=%d",
-             g_rail_clips ? 1 : 0, g_ride_lean.load());
+    g_ride_lean_step = std::clamp(
+        static_cast<int>(GetPrivateProfileIntW(L"Puppet", L"RideLeanStep", 1, core::paths::IniPath().c_str())), 1, 4);
+    g_ride_lean_max = std::clamp(
+        static_cast<int>(GetPrivateProfileIntW(L"Puppet", L"RideLeanMax", 1, core::paths::IniPath().c_str())), 0, 4);
+    LOG_INFO("Puppet: skyline clips: RailClips=%d (latch, dismount, rail-to-rail fall), RideLean=%d "
+             "(RideLeanStep=%d, RideLeanMax=%d)",
+             g_rail_clips ? 1 : 0, g_ride_lean.load(), g_ride_lean_step.load(), g_ride_lean_max.load());
   }
   {
     std::lock_guard lock(g_mu);

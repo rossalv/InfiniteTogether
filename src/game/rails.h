@@ -319,7 +319,17 @@ class RideAnim {
   static constexpr float kLeanFullDegS = 45.f;   // this turn rate (deg/s) leans fully
   static constexpr float kTurnTauMs = 250.f;     // smoothing of the turn rate
   static constexpr float kMinHeadingSpeed = 50.f;  // slower: the travel direction means nothing
-  static constexpr float kFrameHyst = 0.6f;      // frames: a new frame only past this
+  static constexpr float kFrameHyst = 0.6f;      // lean steps: a new one only past this
+
+  // Which frames of the 9-frame strip the lean may use: mid (4) + k * step, k in -max..max.
+  // 0.14.1 default 1, 1 (frames 3..5): in the game (2026-12-19, F1 vs fakepeer) frame 9 of 9
+  // hung the body almost horizontal, so the strip is not a gentle 1-D lean; it is most likely
+  // a 3 x 3 grid like Tbar_Aim_Poses (same 0.267 s / 9 frames), whose middle row is 3..5 if
+  // row-major (step 3 = the middle column 1, 4, 7). step 1, max 4 = all 9 (0.14.0).
+  void SetLeanRange(int step, int max) {
+    lean_step_ = std::clamp(step, 1, 4);
+    lean_max_ = std::clamp(max, 0, (kLeanFrames - 1) / 2 / lean_step_);
+  }
 
   // Which clips the caller can play (RideBit mask; the caller's switches and what resolved).
   void SetAvailable(uint32_t mask) { avail_ = mask; }
@@ -438,10 +448,11 @@ class RideAnim {
   }
 
   int LeanFrame() {
-    const float mid = static_cast<float>(kLeanFrames - 1) / 2.f;
-    const float f = mid + std::clamp(turn_ / kLeanFullDegS, -1.f, 1.f) * mid * static_cast<float>(lean_);
-    if (frame_ < 0 || std::fabs(f - static_cast<float>(frame_)) > kFrameHyst)
-      frame_ = std::clamp(static_cast<int>(std::lround(f)), 0, kLeanFrames - 1);
+    constexpr int mid = (kLeanFrames - 1) / 2;
+    const float k = std::clamp(turn_ / kLeanFullDegS, -1.f, 1.f) * static_cast<float>(lean_max_ * lean_);
+    if (frame_ < 0 || std::fabs(k - static_cast<float>(step_)) > kFrameHyst)
+      step_ = std::clamp(static_cast<int>(std::lround(k)), -lean_max_, lean_max_);
+    frame_ = std::clamp(mid + step_ * lean_step_, 0, kLeanFrames - 1);
     return frame_;
   }
 
@@ -458,6 +469,8 @@ class RideAnim {
   bool heading_ok_ = false;
   float heading_ = 0, turn_ = 0;
   int frame_ = -1;
+  int step_ = 0;                      // the lean step shown (-lean_max_..lean_max_)
+  int lean_step_ = 1, lean_max_ = 1;  // SetLeanRange
 };
 
 }  // namespace it::game::rails

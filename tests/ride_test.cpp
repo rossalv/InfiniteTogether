@@ -214,9 +214,10 @@ int main() {
     CHECK(!s.Usable(Ride::MountLight) && !s.Usable(Ride::None) && s.Usable(Ride::Hang));
   }
   {  // The lean: the frame follows the smoothed turn rate of the travel direction.
-    const auto Ride1 = [&](int lean, float deg_s, int ms) {
+    const auto Ride1 = [&](int lean, float deg_s, int ms, int step = 1, int max = 4) {
       RA m;
       m.SetLean(lean);
+      m.SetLeanRange(step, max);
       uint32_t t = 0;
       m.Step(In(Pose::Hang, t));
       t += 2000;  // the latch is over
@@ -228,6 +229,7 @@ int main() {
       }
       return o;
     };
+    // The whole strip (0.14.0's range: RideLeanStep=1, RideLeanMax=4).
     rails::RideOut o = Ride1(1, 0, 1000);
     CHECK(o.clip == Ride::Ride && o.frame == 4);
     o = Ride1(1, 90, 2000);  // a hard right (yaw growing): fully to the last frame
@@ -240,6 +242,28 @@ int main() {
     CHECK(o.frame == 6);
     o = Ride1(0, 90, 2000);  // RideLean=0: the stopped idle while riding
     CHECK(o.clip == Ride::Hang);
+    // 0.14.1: the default range is the middle row (frames 3..5): frame 8 hung the body flat.
+    {
+      RA d;
+      d.SetLean(1);
+      uint32_t t = 0;
+      d.Step(In(Pose::Hang, t));
+      t += 2000;
+      for (int i = 0; i <= 125; ++i) {
+        const float h = 90.f / 57.2957795f * static_cast<float>(i) * 0.016f;
+        o = d.Step(In(Pose::Hang, t += 16, 1000, 1000 * std::cos(h), 1000 * std::sin(h)));
+      }
+      CHECK(o.clip == Ride::Ride && o.frame == 5);
+    }
+    CHECK(Ride1(1, 90, 2000, 1, 1).frame == 5);
+    CHECK(Ride1(1, -90, 2000, 1, 1).frame == 3);
+    CHECK(Ride1(-1, 90, 2000, 1, 1).frame == 3);
+    CHECK(Ride1(1, 5, 2000, 1, 1).frame == 4);    // a gentle curve stays straight
+    CHECK(Ride1(1, 90, 2000, 3, 1).frame == 7);   // the middle column of a 3 x 3 grid
+    CHECK(Ride1(1, -90, 2000, 3, 1).frame == 1);
+    CHECK(Ride1(1, 90, 2000, 3, 4).frame == 7);   // a step of 3 allows at most one step each way
+    CHECK(Ride1(1, 90, 2000, 1, 0).frame == 4);   // RideLeanMax=0: the middle frame only
+    CHECK(Ride1(1, 90, 2000, 9, 9).frame == 8);   // out of range: clamped to step 4, max 1
     // Wrap-around at +-180 degrees does not look like a fast turn.
     RA w;
     uint32_t t = 0;
